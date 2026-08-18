@@ -9,6 +9,7 @@ pub mod node_api;
 pub mod query;
 pub mod query_response;
 pub mod status;
+pub mod vote;
 pub mod write;
 
 pub use crate::mesh_events::post_mesh_event;
