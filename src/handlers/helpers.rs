@@ -1,6 +1,57 @@
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use git2::Repository;
 use percent_encoding::percent_decode_str;
+
+/// Default Host-label delimiter between repo name and branch slug (`DEPLOY_WEB_AND_CI.md` §8).
+pub const REPO_BRANCH_HOST_DELIM: &str = "--";
+
+/// Repo (and optional Host-derived Git branch) for an HTTP request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostRoute {
+    pub repo: String,
+    /// Git branch name resolved from `{repo}{D}{slug}` when the delimiter is present.
+    pub host_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostRouteError {
+    /// `--` present with an empty repo or branch slug.
+    BadRequest,
+    /// Node subdomain that does not match a bare repo, or a Host branch slug with no ref.
+    NotFound,
+}
+
+impl HostRouteError {
+    pub fn status(self) -> StatusCode {
+        match self {
+            Self::BadRequest => StatusCode::BAD_REQUEST,
+            Self::NotFound => StatusCode::NOT_FOUND,
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::BadRequest => "Malformed Host repo/branch delimiter",
+            Self::NotFound => {
+                "Repository not resolved from Host (use {repo}.{RELAY_PUBLIC_HOSTNAME})"
+            }
+        }
+    }
+}
+
+/// First DNS label under the node FQDN, before repo/branch matching.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeHostLabel {
+    /// Apex, other Host, or multi-label prefix — not `{label}.{node}`.
+    NotSubdomain,
+    /// `{repo}` or `{repo}--{branch}` with both sides non-empty when delimited.
+    Label {
+        repo: String,
+        host_branch: Option<String>,
+    },
+    /// Delimiter present but repo or branch slug is empty.
+    Malformed,
+}
 
 fn normalize_fqdn(s: &str) -> String {
     s.trim().trim_end_matches('.').to_ascii_lowercase()
@@ -44,33 +95,123 @@ pub fn host_is_node_ops_api(node_fqdn: Option<&str>, headers: &HeaderMap) -> boo
     }
 }
 
-/// Extract repo slug from `Host` when it matches `{repo}.{node_fqdn}`.
-/// `repo` must be a single DNS label (no dots). Returns `None` if `host == node_fqdn` (no repo prefix).
+/// Parse `{label}.{node_fqdn}` into repo / optional branch slug. Split on the **last** `--`.
+pub fn parse_node_host_label(host_header: &str, node_fqdn: &str) -> NodeHostLabel {
+    let host = host_without_port(host_header);
+    let node = normalize_fqdn(node_fqdn);
+    if node.is_empty() {
+        return NodeHostLabel::NotSubdomain;
+    }
+    if host == node {
+        return NodeHostLabel::NotSubdomain;
+    }
+    let suffix = format!(".{}", node);
+    if !host.ends_with(&suffix) {
+        return NodeHostLabel::NotSubdomain;
+    }
+    let slug = &host[..host.len() - suffix.len()];
+    if slug.is_empty() || slug.contains('.') {
+        return NodeHostLabel::NotSubdomain;
+    }
+    match slug.rfind(REPO_BRANCH_HOST_DELIM) {
+        Some(idx) => {
+            let repo = &slug[..idx];
+            let branch = &slug[idx + REPO_BRANCH_HOST_DELIM.len()..];
+            if repo.is_empty() || branch.is_empty() {
+                NodeHostLabel::Malformed
+            } else {
+                NodeHostLabel::Label {
+                    repo: repo.to_string(),
+                    host_branch: Some(branch.to_string()),
+                }
+            }
+        }
+        None => NodeHostLabel::Label {
+            repo: slug.to_string(),
+            host_branch: None,
+        },
+    }
+}
+
+/// Extract repo slug from `Host` when it matches `{repo}.{node_fqdn}` (optional `--` branch).
+/// `repo` must be a single DNS label (no dots). Returns `None` if `host == node_fqdn` (no repo prefix),
+/// if the delimiter is malformed, or if the repo side is not in `bare_names`.
 pub fn repo_slug_from_host(
     host_header: &str,
     node_fqdn: &str,
     bare_names: &[String],
 ) -> Option<String> {
-    let host = normalize_fqdn(host_header.split(':').next().unwrap_or(host_header));
-    let node = normalize_fqdn(node_fqdn);
-    if node.is_empty() {
+    match parse_node_host_label(host_header, node_fqdn) {
+        NodeHostLabel::Label { repo, .. } if bare_names.iter().any(|n| n == &repo) => Some(repo),
+        _ => None,
+    }
+}
+
+fn canonical_branch_slug(name: &str) -> String {
+    let mut s = name.to_ascii_lowercase().replace('/', "-");
+    while s.contains("--") {
+        s = s.replace("--", "-");
+    }
+    s.trim_matches('-').to_string()
+}
+
+fn resolve_host_branch_slug(
+    state: &crate::types::AppState,
+    repo_name: &str,
+    slug: &str,
+) -> Option<String> {
+    if slug.is_empty() || slug.contains("..") || slug.contains('/') {
         return None;
     }
-    let suffix = format!(".{}", node);
-    if host == node {
+    let repo = crate::git::open_repo_for_state(state, repo_name)?;
+    if crate::git::repo::branch_ref_exists(&repo, slug) {
+        return Some(slug.to_string());
+    }
+    let want = canonical_branch_slug(slug);
+    if want.is_empty() {
         return None;
     }
-    if !host.ends_with(&suffix) {
-        return None;
+    let mut hits = Vec::new();
+    for name in list_branches(&repo) {
+        if canonical_branch_slug(&name) == want {
+            hits.push(name);
+        }
     }
-    let slug = &host[..host.len() - suffix.len()];
-    if slug.is_empty() || slug.contains('.') {
-        return None;
+    match hits.len() {
+        1 => Some(hits.remove(0)),
+        _ => None,
     }
-    if bare_names.iter().any(|n| n == slug) {
-        Some(slug.to_string())
-    } else {
-        None
+}
+
+/// `{label}.{node}` only: matched repo (+ resolved Host branch), or 400/404. `Ok(None)` = not a node subdomain.
+pub fn node_subdomain_route(
+    state: &crate::types::AppState,
+    node_fqdn: Option<&str>,
+    headers: &HeaderMap,
+) -> Result<Option<HostRoute>, HostRouteError> {
+    let names = crate::git::repo_names_for_state(state);
+    let Some(node) = node_fqdn.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(h) = headers.get("host").and_then(|v| v.to_str().ok()) else {
+        return Ok(None);
+    };
+    match parse_node_host_label(h, node) {
+        NodeHostLabel::NotSubdomain => Ok(None),
+        NodeHostLabel::Malformed => Err(HostRouteError::BadRequest),
+        NodeHostLabel::Label { repo, host_branch } => {
+            if names.is_empty() || !names.iter().any(|n| n == &repo) {
+                return Err(HostRouteError::NotFound);
+            }
+            let host_branch = match host_branch {
+                Some(slug) => Some(
+                    resolve_host_branch_slug(state, &repo, &slug)
+                        .ok_or(HostRouteError::NotFound)?,
+                ),
+                None => None,
+            };
+            Ok(Some(HostRoute { repo, host_branch }))
+        }
     }
 }
 
@@ -80,16 +221,10 @@ pub fn repo_from_host(
     node_fqdn: Option<&str>,
     headers: &HeaderMap,
 ) -> Option<String> {
-    let names = crate::git::repo_names_for_state(state);
-    if names.is_empty() {
-        return None;
+    match node_subdomain_route(state, node_fqdn, headers) {
+        Ok(Some(route)) => Some(route.repo),
+        _ => None,
     }
-    let node = node_fqdn?.trim();
-    if node.is_empty() {
-        return None;
-    }
-    let h = headers.get("host")?.to_str().ok()?;
-    repo_slug_from_host(h, node, &names)
 }
 
 /// Bare name from **`RELAY_DEFAULT_REPO`** (default **`relay-master`**) if that repo exists.
@@ -134,21 +269,27 @@ pub fn host_is_node_apex(node_fqdn: Option<&str>, headers: &HeaderMap) -> bool {
     }
 }
 
-/// Repo for a request `Host`: `{repo}.{node}` subdomain, else a parked domain, else the apex
-/// default (**`RELAY_DEFAULT_REPO`** / **`relay-master`**).
+/// Repo for a request `Host`: `{repo}.{node}` subdomain (optional `--` branch), else a parked
+/// domain, else the apex default (**`RELAY_DEFAULT_REPO`** / **`relay-master`**).
 ///
-/// When parked domains are configured, an unknown `Host` (neither a known subdomain, parked
-/// domain, nor the node apex) resolves to `None` instead of leaking the default apex repo.
-pub fn repo_from_host_or_default(
+/// An unmatched or malformed **node subdomain** (`{label}.{node}`) returns `Err` and must not
+/// fall through to the apex default. When parked domains are configured, an unknown Host
+/// (neither a known subdomain, parked domain, nor the node apex) is `NotFound`.
+pub fn resolve_host_route(
     state: &crate::types::AppState,
     node_fqdn: Option<&str>,
     headers: &HeaderMap,
-) -> Option<String> {
-    if let Some(repo) = repo_from_host(state, node_fqdn, headers) {
-        return Some(repo);
+) -> Result<HostRoute, HostRouteError> {
+    match node_subdomain_route(state, node_fqdn, headers) {
+        Ok(Some(route)) => return Ok(route),
+        Err(e) => return Err(e),
+        Ok(None) => {}
     }
     if let Some(repo) = repo_from_parked_domain(state, headers) {
-        return Some(repo);
+        return Ok(HostRoute {
+            repo,
+            host_branch: None,
+        });
     }
     let has_parked = state
         .parked_domains
@@ -156,9 +297,30 @@ pub fn repo_from_host_or_default(
         .map(|m| !m.is_empty())
         .unwrap_or(false);
     if has_parked && !host_is_node_apex(node_fqdn, headers) {
-        return None;
+        return Err(HostRouteError::NotFound);
     }
-    default_http_repo_from_apex(state)
+    match default_http_repo_from_apex(state) {
+        Some(repo) => Ok(HostRoute {
+            repo,
+            host_branch: None,
+        }),
+        None => Err(HostRouteError::NotFound),
+    }
+}
+
+/// Repo for a request `Host`: `{repo}.{node}` subdomain, else a parked domain, else the apex
+/// default (**`RELAY_DEFAULT_REPO`** / **`relay-master`**).
+///
+/// Unmatched/malformed node subdomains return `None` (fail-closed). Prefer [`resolve_host_route`]
+/// when the caller must distinguish HTTP 400 from 404.
+pub fn repo_from_host_or_default(
+    state: &crate::types::AppState,
+    node_fqdn: Option<&str>,
+    headers: &HeaderMap,
+) -> Option<String> {
+    resolve_host_route(state, node_fqdn, headers)
+        .ok()
+        .map(|r| r.repo)
 }
 
 /// Resolve the branch name from `X-Relay-Branch` header only, defaults to **main**.
@@ -175,12 +337,39 @@ pub fn branch_from(headers: &HeaderMap) -> String {
     crate::types::DEFAULT_BRANCH.to_string()
 }
 
-/// Branch for a request: optional `X-Relay-Branch`, else repo default branch, else **`main`**.
+/// Branch for a request: Host `{repo}--{slug}` when present (wins over `X-Relay-Branch`),
+/// else optional `X-Relay-Branch`, else repo default branch, else **`main`**.
 pub fn branch_for_request(
     headers: &HeaderMap,
     state: &crate::types::AppState,
     repo_name: Option<&str>,
 ) -> String {
+    branch_for_request_with_host(headers, state, repo_name, None)
+}
+
+/// Same as [`branch_for_request`], using a resolved [`HostRoute`].
+pub fn branch_for_route(
+    headers: &HeaderMap,
+    state: &crate::types::AppState,
+    route: &HostRoute,
+) -> String {
+    branch_for_request_with_host(
+        headers,
+        state,
+        Some(route.repo.as_str()),
+        route.host_branch.as_deref(),
+    )
+}
+
+fn branch_for_request_with_host(
+    headers: &HeaderMap,
+    state: &crate::types::AppState,
+    repo_name: Option<&str>,
+    host_branch: Option<&str>,
+) -> String {
+    if let Some(b) = host_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        return b.to_string();
+    }
     if let Some(h) = headers
         .get(crate::types::HEADER_BRANCH)
         .and_then(|v| v.to_str().ok())
@@ -276,5 +465,42 @@ mod tests {
             node,
             &host("clevertree-site.dfw1.relaygateway.net")
         ));
+    }
+
+    #[test]
+    fn parse_node_host_label_splits_on_last_delimiter() {
+        assert_eq!(
+            parse_node_host_label("node1.node-a.local", "node-a.local"),
+            NodeHostLabel::Label {
+                repo: "node1".into(),
+                host_branch: None,
+            }
+        );
+        assert_eq!(
+            parse_node_host_label("node1--master.node-a.local", "node-a.local"),
+            NodeHostLabel::Label {
+                repo: "node1".into(),
+                host_branch: Some("master".into()),
+            }
+        );
+        assert_eq!(
+            parse_node_host_label("my--app--feature-auth.node-a.local", "node-a.local"),
+            NodeHostLabel::Label {
+                repo: "my--app".into(),
+                host_branch: Some("feature-auth".into()),
+            }
+        );
+        assert_eq!(
+            parse_node_host_label("node-a.local", "node-a.local"),
+            NodeHostLabel::NotSubdomain
+        );
+        assert_eq!(
+            parse_node_host_label("--master.node-a.local", "node-a.local"),
+            NodeHostLabel::Malformed
+        );
+        assert_eq!(
+            parse_node_host_label("node1--.node-a.local", "node-a.local"),
+            NodeHostLabel::Malformed
+        );
     }
 }

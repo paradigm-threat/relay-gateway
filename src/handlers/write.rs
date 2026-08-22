@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use anyhow::Result;
 use axum::{
@@ -15,6 +16,29 @@ use tracing::{debug, error};
 use crate::{git, helpers, types::AppState};
 use git::{enforce_publish_origin_fence, enforce_unsigned_http_allowed};
 
+/// One in-flight HTTP ledger write (PUT) per process.
+static WRITE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+fn if_match_sha(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get(axum::http::header::IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().trim_matches('"').trim().to_string())
+        .filter(|s| !s.is_empty() && s != "*")
+}
+
+fn spawn_mesh_after_http_write(repo: &git2::Repository, repo_name: &str, branch: &str, new_sha: &str) {
+    if let Some(cfg) = git::read_relay_config(repo, new_sha) {
+        let slug = crate::notify::normalize_repo_slug(repo_name);
+        crate::peer_notify::spawn_notify_after_push(
+            slug,
+            branch.to_string(),
+            new_sha.to_string(),
+            cfg,
+        );
+    }
+}
+
 /// Handle PUT writes into a repo branch and commit changes.
 pub async fn put_file(
     State(state): State<AppState>,
@@ -24,22 +48,27 @@ pub async fn put_file(
     body: Bytes,
 ) -> impl IntoResponse {
     let decoded = helpers::url_decode(&path).decode_utf8_lossy().to_string();
-    let repo_name = match helpers::repo_from_host_or_default(
+    let route = match helpers::resolve_host_route(
         &state,
         state.node_fqdn.as_deref(),
         &headers,
     ) {
-        Some(r) => r,
-        None => {
+        Ok(r) => r,
+        Err(e) => {
             return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({"error": "Repository not resolved from Host (use {repo}.{RELAY_PUBLIC_HOSTNAME})"})),
+                e.status(),
+                Json(serde_json::json!({"error": e.message()})),
             )
                 .into_response();
         }
     };
-    let branch = helpers::branch_for_request(&headers, &state, Some(repo_name.as_str()));
-    match write_file_to_repo(&state, &repo_name, &branch, &decoded, &body) {
+    let repo_name = route.repo.clone();
+    let branch = helpers::branch_for_route(&headers, &state, &route);
+    let lock = WRITE_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = lock.lock().await;
+    let if_match = if_match_sha(&headers);
+    match write_file_to_repo_if_match(&state, &repo_name, &branch, &decoded, &body, if_match.as_deref())
+    {
         Ok((commit, branch)) => {
             Json(serde_json::json!({"commit": commit, "branch": branch, "path": decoded}))
                 .into_response()
@@ -49,6 +78,12 @@ pub async fn put_file(
             let msg = e.to_string();
             if msg.contains("publish_origin") {
                 (StatusCode::FORBIDDEN, msg).into_response()
+            } else if msg.contains("if-match conflict") {
+                (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"error": msg})),
+                )
+                    .into_response()
             } else if msg.contains("rejected by") || msg.contains("validation failed") {
                 (StatusCode::BAD_REQUEST, msg).into_response()
             } else {
@@ -66,12 +101,13 @@ pub async fn delete_file(
     _query: Option<Query<HashMap<String, String>>>,
 ) -> impl IntoResponse {
     let decoded = helpers::url_decode(&path).decode_utf8_lossy().to_string();
-    let repo_name =
-        match helpers::repo_from_host_or_default(&state, state.node_fqdn.as_deref(), &headers) {
-            Some(r) => r,
-            None => return StatusCode::NOT_FOUND.into_response(),
-        };
-    let branch = helpers::branch_for_request(&headers, &state, Some(repo_name.as_str()));
+    let route = match helpers::resolve_host_route(&state, state.node_fqdn.as_deref(), &headers)
+    {
+        Ok(r) => r,
+        Err(e) => return e.status().into_response(),
+    };
+    let repo_name = route.repo.clone();
+    let branch = helpers::branch_for_route(&headers, &state, &route);
     match delete_file_in_repo(&state, &repo_name, &branch, &decoded) {
         Ok((commit, branch)) => {
             Json(serde_json::json!({"commit": commit, "branch": branch, "path": decoded}))
@@ -98,12 +134,13 @@ pub enum RepoEditError {
     Other(#[from] anyhow::Error),
 }
 
-pub fn write_file_to_repo(
+pub fn write_file_to_repo_if_match(
     state: &AppState,
     repo_name: &str,
     branch: &str,
     path: &str,
     content: &[u8],
+    if_match: Option<&str>,
 ) -> Result<(String, String)> {
     let repo = match git::open_repo_for_state(state, repo_name) {
         Some(r) => r,
@@ -111,6 +148,8 @@ pub fn write_file_to_repo(
             return Err(anyhow::anyhow!("Repository not found"));
         }
     };
+    let git_lock = git::branch_operation_mutex(repo.path().to_path_buf(), branch.to_string());
+    let _git_guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
     enforce_publish_origin_fence(repo.path(), state.node_fqdn.as_deref())
         .map_err(|e| anyhow::anyhow!(e))?;
     let refname = format!("refs/heads/{}", branch);
@@ -143,6 +182,16 @@ pub fn write_file_to_repo(
         anyhow::bail!(
             "HTTP PUT cannot create the first commit on an empty branch; push .relay.yaml via git first"
         );
+    }
+
+    if let Some(expected) = if_match {
+        let actual = parent_commit
+            .as_ref()
+            .map(|c| c.id().to_string())
+            .unwrap_or_default();
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            anyhow::bail!("if-match conflict: current {actual} expected {expected}");
+        }
     }
 
     // Write blob
@@ -252,9 +301,27 @@ pub fn write_file_to_repo(
         };
         // This is usually async in a real post-receive, but for PUT we can just execute or spawn
         let _ = git::execute_repo_hook(&ctx, "post-receive");
+        git::spawn_ensure_indexed(
+            repo.path().to_path_buf(),
+            branch.to_string(),
+            ctx.old_commit.clone(),
+            commit_oid.to_string(),
+        );
+        spawn_mesh_after_http_write(&repo, repo_name, branch, &commit_oid.to_string());
     }
 
     Ok((commit_oid.to_string(), branch.to_string()))
+}
+
+/// Unconditional PUT (no If-Match). Kept so `POST /api/vote` on this branch still compiles.
+pub fn write_file_to_repo(
+    state: &AppState,
+    repo_name: &str,
+    branch: &str,
+    path: &str,
+    content: &[u8],
+) -> Result<(String, String)> {
+    write_file_to_repo_if_match(state, repo_name, branch, path, content, None)
 }
 
 pub fn delete_file_in_repo(
@@ -346,5 +413,33 @@ pub fn delete_file_in_repo(
         repo.commit(Some(&refname), &sig, &sig, &msg, &new_tree, &[])
             .map_err(|e| RepoEditError::Other(e.into()))?
     };
+    let old_commit = parent_commit
+        .as_ref()
+        .map(|c| c.id().to_string())
+        .unwrap_or_else(|| String::from("0000000000000000000000000000000000000000"));
+    git::spawn_ensure_indexed(
+        repo.path().to_path_buf(),
+        branch.to_string(),
+        old_commit,
+        commit_oid.to_string(),
+    );
+    spawn_mesh_after_http_write(&repo, repo_name, branch, &commit_oid.to_string());
     Ok((commit_oid.to_string(), branch.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::if_match_sha;
+    use axum::http::{header::IF_MATCH, HeaderMap, HeaderValue};
+
+    #[test]
+    fn if_match_sha_strips_quotes_and_star() {
+        let mut headers = HeaderMap::new();
+        headers.insert(IF_MATCH, HeaderValue::from_static("\"abcDEF\""));
+        assert_eq!(if_match_sha(&headers).as_deref(), Some("abcDEF"));
+
+        let mut star = HeaderMap::new();
+        star.insert(IF_MATCH, HeaderValue::from_static("*"));
+        assert_eq!(if_match_sha(&star), None);
+    }
 }
