@@ -341,64 +341,148 @@ pub fn drift(cfg: &OpsConfig, fleet: &FleetFile, interactive: bool) -> Result<St
 ///
 /// Peer uses sentinel `-` (not empty string): OpenSSH joins remote argv into a shell string, so an
 /// empty `$1` is dropped and `PORT` shifts into `PEER` (`git://9418:/opt/relay/data/...` hangs).
-const SYNC_REMOTE: &str = r#"set -euo pipefail
-INSTALL=/opt/relay
-SCRIPT="$INSTALL/bin/relay-startup-catalog-sync.sh"
-# Sentinel '-' means no peer (empty args cannot cross ssh argv reliably).
-PEER="${1:--}"
-[[ "$PEER" == "-" ]] && PEER=""
-PORT="${2:-9418}"
-DATA="${3:-/opt/relay/data}"
-if [[ ! -x "$SCRIPT" ]]; then
-  echo "NO_INSTALL: missing $SCRIPT — use Repair/update (Linode seed) on an empty VM, not Synchronize"
-  exit 1
-fi
-echo "catalog-sync begin $(hostname -f 2>/dev/null || hostname)"
-if command -v systemd-run >/dev/null 2>&1; then
-  sudo systemd-run --quiet --wait --collect --pipe \
-    --property=User=relay \
-    --property=EnvironmentFile=-$INSTALL/relay.env \
-    "$SCRIPT"
-else
-  sudo -u relay "$SCRIPT"
-fi
-if [[ -n "$PEER" && -d "$DATA" ]]; then
-  echo "peer-fetch from $PEER"
-  shopt -s nullglob
-  # Catalog-missing repos: create empty bare then fill from peer (no GitLab needed).
-  if command -v curl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    AUTH_JSON=$(curl -fsS -m 30 -X POST http://127.0.0.1:8080/api/config 2>/dev/null || true)
-    if [[ -n "${AUTH_JSON:-}" ]]; then
-      while IFS= read -r name; do
-        [[ -z "$name" ]] && continue
-        bare="$DATA/${name}.git"
-        if [[ ! -d "$bare" ]]; then
-          echo "ensure-bare $name (in catalog, missing locally)"
-          curl -fsS -m 60 -X POST "http://127.0.0.1:8080/api/git/ensure-bare/${name}" \
-            || echo "WARN ensure-bare $name failed"
-        fi
-      done < <(printf '%s' "$AUTH_JSON" | python3 -c 'import json,sys
-try:
-  d=json.load(sys.stdin)
-  for n in (d.get("authorized_repos") or []):
-    if isinstance(n, str) and n.strip():
-      print(n.strip())
-except Exception:
-  pass')
-    fi
-  fi
-  for bare in "$DATA"/*.git; do
-    name=$(basename "$bare" .git)
-    if sudo -u relay git --git-dir="$bare" fetch "git://${PEER}:${PORT}/${name}.git" 'refs/heads/*:refs/heads/*' --prune \
-      || sudo -u relay git --git-dir="$bare" fetch "git://${PEER}:${PORT}/${name}" 'refs/heads/*:refs/heads/*' --prune; then
-      echo "fetched $name from $PEER"
-    else
-      echo "WARN fetch $name from $PEER failed"
-    fi
-  done
-fi
-echo "catalog-sync end"
-"#;
+///
+/// The script (`sync_remote.sh`) exits non-zero when any branch ends `replica_ahead`, `diverged`
+/// or `fetch_failed`, and prints one `SYNC_RESULT` line per branch (see [`parse_sync_results`]).
+const SYNC_REMOTE: &str = include_str!("sync_remote.sh");
+
+/// One `SYNC_RESULT repo=.. branch=.. status=.. local=.. peer=..` line from `sync_remote.sh`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncResult {
+    pub repo: String,
+    pub branch: String,
+    pub status: String,
+    pub local: Option<String>,
+    pub peer: Option<String>,
+}
+
+impl SyncResult {
+    /// Statuses that mean this branch did not align with the peer.
+    pub fn is_failure(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "replica_ahead" | "diverged" | "fetch_failed"
+        )
+    }
+}
+
+pub fn parse_sync_results(text: &str) -> Vec<SyncResult> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("SYNC_RESULT ") else {
+            continue;
+        };
+        let (mut repo, mut branch, mut status, mut local, mut peer) =
+            (None, None, None, None, None);
+        for kv in rest.split_whitespace() {
+            let Some((k, v)) = kv.split_once('=') else {
+                continue;
+            };
+            let v = v.to_string();
+            match k {
+                "repo" => repo = Some(v),
+                "branch" => branch = Some(v),
+                "status" => status = Some(v),
+                "local" if v != "-" => local = Some(v),
+                "peer" if v != "-" => peer = Some(v),
+                _ => {}
+            }
+        }
+        if let (Some(repo), Some(branch), Some(status)) = (repo, branch, status) {
+            out.push(SyncResult {
+                repo,
+                branch,
+                status,
+                local,
+                peer,
+            });
+        }
+    }
+    out
+}
+
+/// Repos the script compared against the peer (`SYNC_REPO repo=<r> branches=<n>` lines).
+pub fn parse_sync_repos(text: &str) -> Vec<String> {
+    let mut v: Vec<String> = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("SYNC_REPO "))
+        .filter_map(|rest| {
+            rest.split_whitespace()
+                .find_map(|kv| kv.strip_prefix("repo=").map(str::to_string))
+        })
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// A branch whose tip on the node still differs from the peer after the sync script returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TipMismatch {
+    pub repo: String,
+    pub branch: String,
+    pub want: String,
+    pub have: Option<String>,
+}
+
+/// Pure comparison. Every peer branch must equal the node's tip, except branches the script
+/// already reported as non-aligned (`results` carries only non-noop rows; failures and
+/// `local_only` are already in the log). Both maps are `(repo, branch) -> sha`.
+pub fn verify_tips(
+    results: &[SyncResult],
+    node_heads: &std::collections::BTreeMap<(String, String), String>,
+    peer_heads: &std::collections::BTreeMap<(String, String), String>,
+) -> Vec<TipMismatch> {
+    let mut out = Vec::new();
+    for ((repo, branch), want) in peer_heads {
+        let reported = results
+            .iter()
+            .any(|r| &r.repo == repo && &r.branch == branch && r.is_failure());
+        if reported {
+            continue;
+        }
+        let have = node_heads.get(&(repo.clone(), branch.clone()));
+        if have != Some(want) {
+            out.push(TipMismatch {
+                repo: repo.clone(),
+                branch: branch.clone(),
+                want: want.clone(),
+                have: have.cloned(),
+            });
+        }
+    }
+    out
+}
+
+/// `git ls-remote --heads git://host:port/repo.git` → `(repo, branch) -> sha`. Empty on any error
+/// (a probe failure must not mask a real sync result).
+fn ls_remote_heads(
+    host: &str,
+    port: &str,
+    repo: &str,
+) -> std::collections::BTreeMap<(String, String), String> {
+    let mut m = std::collections::BTreeMap::new();
+    let url = format!("git://{host}:{port}/{repo}.git");
+    let Ok(out) = Command::new("timeout")
+        .args(["20", "git", "ls-remote", "--heads", &url])
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return m;
+    };
+    if !out.status.success() {
+        return m;
+    }
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut it = line.split_whitespace();
+        if let (Some(sha), Some(name)) = (it.next(), it.next()) {
+            if let Some(b) = name.strip_prefix("refs/heads/") {
+                m.insert((repo.to_string(), b.to_string()), sha.to_string());
+            }
+        }
+    }
+    m
+}
 
 pub fn sync_node(
     cfg: &OpsConfig,
@@ -415,6 +499,12 @@ pub fn sync_node(
     let data = fleet.data_root();
     let port = fleet.git_port().to_string();
     let mut log = String::new();
+    let mut failed: Vec<String> = Vec::new();
+    // Peer tips are identical for every node synced from the same peer: probe once per repo.
+    let mut peer_cache: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<(String, String), String>,
+    > = std::collections::BTreeMap::new();
     for n in &fleet.nodes {
         let peer = peer
             .map(str::trim)
@@ -426,13 +516,118 @@ pub fn sync_node(
             log.push_str(&format!("  peer-fetch source {peer_arg}\n"));
         }
         let out = ssh.run_bash_s(&n.fqdn, SYNC_REMOTE, &[peer_arg, &port, data])?;
-        log.push_str(&output_text(&out));
-        if !out.status.success() {
-            anyhow::bail!("{log}sync failed on {}", n.fqdn);
+        let text = output_text(&out);
+        log.push_str(&text);
+        let results = parse_sync_results(&text);
+        let mut node_failed = !out.status.success();
+
+        // Independent post-verification: the node's tips must now equal the peer's.
+        let repos = parse_sync_repos(&text);
+        if let (Some(p), false) = (peer, repos.is_empty()) {
+            let mut node_heads = std::collections::BTreeMap::new();
+            let mut peer_heads = std::collections::BTreeMap::new();
+            for repo in &repos {
+                node_heads.extend(ls_remote_heads(&n.fqdn, &port, repo));
+                let ph = peer_cache
+                    .entry(format!("{p}/{repo}"))
+                    .or_insert_with(|| ls_remote_heads(p, &port, repo));
+                peer_heads.extend(ph.clone());
+            }
+            let mismatches = verify_tips(&results, &node_heads, &peer_heads);
+            for m in &mismatches {
+                node_failed = true;
+                log.push_str(&format!(
+                    "VERIFY_MISMATCH repo={} branch={} want={} have={}\n",
+                    m.repo,
+                    m.branch,
+                    &m.want[..m.want.len().min(12)],
+                    m.have
+                        .as_deref()
+                        .map(|h| &h[..h.len().min(12)])
+                        .unwrap_or("-"),
+                ));
+            }
         }
-        log.push_str(&format!("sync end {}\n", n.fqdn));
+
+        if node_failed {
+            let bad: Vec<String> = results
+                .iter()
+                .filter(|r| r.is_failure())
+                .map(|r| format!("{}@{} {}", r.repo, r.branch, r.status))
+                .collect();
+            log.push_str(&format!(
+                "sync FAILED {}{}\n",
+                n.fqdn,
+                if bad.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", bad.join("; "))
+                }
+            ));
+            failed.push(n.fqdn.clone());
+        } else {
+            log.push_str(&format!("sync end {}\n", n.fqdn));
+        }
+    }
+    if !failed.is_empty() {
+        anyhow::bail!("{log}sync failed on {}", failed.join(", "));
     }
     Ok(log)
+}
+
+#[cfg(test)]
+mod sync_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const SAMPLE: &str = "peer-fetch from pub1\n\
+SYNC_REPO repo=clevertree-site branches=3\n\
+SYNC_RESULT repo=clevertree-site branch=release status=replica_ahead local=6f17e6a730b2 peer=304942d724f3\n\
+SYNC_REPO repo=fan-edits branches=2\n\
+SYNC_RESULT repo=gone branch=* status=fetch_failed local=- peer=-\n\
+SYNC_RESULT repo=ff-story branch=main status=updated local=36c76603ff54 peer=36c76603ff54\n\
+noise line\n";
+
+    #[test]
+    fn parses_sync_results() {
+        let r = parse_sync_results(SAMPLE);
+        assert_eq!(r.len(), 3);
+        assert_eq!(r[0].repo, "clevertree-site");
+        assert_eq!(r[0].status, "replica_ahead");
+        assert_eq!(r[0].local.as_deref(), Some("6f17e6a730b2"));
+        assert_eq!(r[1].local, None);
+        assert!(r[0].is_failure());
+        assert!(r[1].is_failure());
+        assert!(!r[2].is_failure());
+    }
+
+    #[test]
+    fn parses_sync_repos() {
+        assert_eq!(
+            parse_sync_repos(SAMPLE),
+            vec!["clevertree-site".to_string(), "fan-edits".to_string()]
+        );
+    }
+
+    #[test]
+    fn verify_tips_flags_unreported_differences_only() {
+        let results = parse_sync_results(SAMPLE);
+        let mut node = BTreeMap::new();
+        let mut peer = BTreeMap::new();
+        node.insert(("fan-edits".into(), "main".into()), "aaa".to_string());
+        peer.insert(("fan-edits".into(), "main".into()), "aaa".to_string());
+        node.insert(("fan-edits".into(), "dev".into()), "old".to_string());
+        peer.insert(("fan-edits".into(), "dev".into()), "new".to_string());
+        // Already reported as replica_ahead: not double-reported.
+        node.insert(("clevertree-site".into(), "release".into()), "x".to_string());
+        peer.insert(("clevertree-site".into(), "release".into()), "y".to_string());
+        // Missing on the node entirely.
+        peer.insert(("fan-edits".into(), "gone".into()), "zzz".to_string());
+        let m = verify_tips(&results, &node, &peer);
+        assert_eq!(m.len(), 2);
+        assert!(m.iter().any(|x| x.branch == "dev" && x.have.as_deref() == Some("old")));
+        assert!(m.iter().any(|x| x.branch == "gone" && x.have.is_none()));
+    }
 }
 
 pub async fn fleet_dns(

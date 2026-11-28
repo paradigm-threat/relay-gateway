@@ -119,7 +119,7 @@ let activePanel = 'fleet';
 /** Auto-sync: 30s countdown → sync job; cancelable; max 3 fails then stop (anti-loop). */
 const AUTO_SYNC_SECS = 30;
 const AUTO_SYNC_MAX_FAILS = 3;
-/** @type {Record<string, {deadline:number|null, fails:number, givenUp:boolean, cancelled:boolean, inFlight:boolean, lastJobId:number|null, awaitingResult:boolean, pendingProbe:boolean, deferProbeEval:boolean}>} */
+/** @type {Record<string, {deadline:number|null, fails:number, givenUp:boolean, cancelled:boolean, inFlight:boolean, lastJobId:number|null, awaitingResult:boolean, pendingProbe:boolean, deferProbeEval:boolean, blocked:string|null, lastFailure:string|null}>} */
 const autoSyncState = Object.create(null);
 const autoSyncLogLines = [];
 let autoSyncProbing = false;
@@ -180,9 +180,51 @@ function autoSyncEnsure(fqdn) {
       awaitingResult: false,
       pendingProbe: false,
       deferProbeEval: false,
+      blocked: null,
+      lastFailure: null,
     };
   }
   return autoSyncState[fqdn];
+}
+
+/**
+ * Classify a finished sync job from its SYNC_RESULT lines.
+ * blocked  = replica_ahead / diverged: retrying cannot help (fix the publisher).
+ * transient = fetch_failed / unknown failure: counts toward the attempt limit.
+ */
+function syncFailureInfo(job, fqdn, peer) {
+  const log = String(job?.log || '');
+  const rows = [];
+  for (const line of log.split('\n')) {
+    const m = line.match(/^SYNC_RESULT\s+(.*)$/);
+    if (!m) continue;
+    const kv = {};
+    for (const part of m[1].split(/\s+/)) {
+      const i = part.indexOf('=');
+      if (i > 0) kv[part.slice(0, i)] = part.slice(i + 1);
+    }
+    if (kv.repo && kv.status) rows.push(kv);
+  }
+  const ahead = rows.filter(r => r.status === 'replica_ahead' || r.status === 'diverged');
+  if (ahead.length) {
+    const r = ahead[0];
+    const more = ahead.length > 1 ? ` (+${ahead.length - 1} more)` : '';
+    const who = peer || 'the publisher';
+    const what = r.status === 'diverged'
+      ? `${fqdn} diverged from ${who} on ${r.repo}@${r.branch}`
+      : `${fqdn} is ahead of ${who} on ${r.repo}@${r.branch}`;
+    return { kind: 'blocked', summary: `${what}${more}. Fix the publisher; retrying cannot help.` };
+  }
+  const bad = rows.filter(r => r.status === 'fetch_failed');
+  if (bad.length) {
+    const r = bad[0];
+    const more = bad.length > 1 ? ` (+${bad.length - 1} more)` : '';
+    return { kind: 'transient', summary: `${r.repo}@${r.branch} fetch failed${more}` };
+  }
+  const mm = log.match(/VERIFY_MISMATCH\s+repo=(\S+)\s+branch=(\S+)/);
+  if (mm) return { kind: 'transient', summary: `${mm[1]}@${mm[2]} still differs from publisher` };
+  const tail = log.trim().split('\n').filter(Boolean).pop() || 'job failed';
+  return { kind: 'transient', summary: tail.slice(0, 160) };
 }
 
 function publisherPeer(forFqdn) {
@@ -214,10 +256,16 @@ function autoSyncBannerHtml(fqdn) {
       <span class="muted">wait for job to finish</span>
     </div>`;
   }
+  if (st.blocked) {
+    return `<div class="autosync stopped" id="${idBase}">
+      <span class="err">${esc(st.blocked)}</span>
+      <span class="muted">auto-sync paused (no retries); press Synchronize to try again</span>
+    </div>`;
+  }
   if (st.givenUp) {
     // No "Sync now" — use Synchronize below (clears this block).
     return `<div class="autosync stopped" id="${idBase}">
-      <span class="err">Auto-sync stopped after ${AUTO_SYNC_MAX_FAILS} failed attempts</span>
+      <span class="err">Auto-sync stopped after ${AUTO_SYNC_MAX_FAILS} failed attempts${st.lastFailure ? ': ' + esc(st.lastFailure) : ''}</span>
       <button type="button" data-as="reset" data-fqdn="${esc(fqdn)}">Reset auto-sync</button>
       <span class="muted">or press Synchronize</span>
     </div>`;
@@ -242,7 +290,7 @@ function autoSyncBannerHtml(fqdn) {
 /** Clear give-up / cancel so a manual Synchronize always runs. */
 function autoSyncClearForManual(fqdn) {
   const st = autoSyncEnsure(fqdn);
-  const blocked = st.givenUp || st.cancelled || st.deadline != null;
+  const blocked = st.givenUp || st.cancelled || st.deadline != null || !!st.blocked;
   st.fails = 0;
   st.givenUp = false;
   st.cancelled = false;
@@ -252,6 +300,8 @@ function autoSyncClearForManual(fqdn) {
   st.pendingProbe = false;
   st.deferProbeEval = false;
   st.lastJobId = null;
+  st.blocked = null;
+  st.lastFailure = null;
   if (blocked) autoSyncLog(`${fqdn}: Synchronize cleared auto-sync block`);
 }
 
@@ -269,6 +319,7 @@ function bindAutoSyncButtons(root) {
       } else if (act === 'resume') {
         st.cancelled = false;
         st.givenUp = false;
+        st.blocked = null;
         st.fails = 0;
         st.deadline = Date.now() + AUTO_SYNC_SECS * 1000;
         autoSyncLog(`${fqdn}: countdown resumed (${AUTO_SYNC_SECS}s)`);
@@ -276,6 +327,8 @@ function bindAutoSyncButtons(root) {
       } else if (act === 'reset') {
         st.fails = 0;
         st.givenUp = false;
+        st.blocked = null;
+        st.lastFailure = null;
         st.cancelled = false;
         st.inFlight = false;
         st.awaitingResult = false;
@@ -290,7 +343,7 @@ function bindAutoSyncButtons(root) {
 
 async function autoSyncFire(fqdn) {
   const st = autoSyncEnsure(fqdn);
-  if (st.inFlight || st.givenUp) return;
+  if (st.inFlight || st.givenUp || st.blocked) return;
   if (runningFor(fqdn)) {
     autoSyncLog(`${fqdn}: skip fire — job already running`);
     return;
@@ -346,8 +399,18 @@ function autoSyncReconcile() {
         st.inFlight = false;
         st.awaitingResult = false;
         if (j.ok === false) {
+          const info = syncFailureInfo(j, n.fqdn, publisherPeer(n.fqdn));
+          if (info.kind === 'blocked') {
+            // Replica is ahead of / diverged from the publisher: do not retry, do not burn attempts.
+            st.blocked = info.summary;
+            st.deadline = null;
+            st.lastJobId = null;
+            autoSyncLog(`${n.fqdn}: job #${j.id} FAILED — ${info.summary}`);
+            continue;
+          }
           st.fails += 1;
-          autoSyncLog(`${n.fqdn}: job #${j.id} FAILED [${st.fails}/${AUTO_SYNC_MAX_FAILS}]`);
+          st.lastFailure = info.summary;
+          autoSyncLog(`${n.fqdn}: job #${j.id} FAILED (${info.summary}) [${st.fails}/${AUTO_SYNC_MAX_FAILS}]`);
           if (st.fails >= AUTO_SYNC_MAX_FAILS) {
             st.givenUp = true;
             st.deadline = null;
@@ -375,6 +438,8 @@ function autoSyncReconcile() {
       st.fails = 0;
       st.givenUp = false;
       st.cancelled = false;
+      st.blocked = null;
+      st.lastFailure = null;
       st.deadline = null;
       st.inFlight = false;
       st.awaitingResult = false;
@@ -402,7 +467,7 @@ function autoSyncReconcile() {
     }
 
     const needs = admin && n.healthy && !n.sync_ok && va.sync
-      && !st.givenUp && !st.cancelled && !st.inFlight && !st.awaitingResult && !st.pendingProbe
+      && !st.givenUp && !st.blocked && !st.cancelled && !st.inFlight && !st.awaitingResult && !st.pendingProbe
       && !runningFor(n.fqdn);
     if (needs && st.deadline == null) {
       st.deadline = Date.now() + AUTO_SYNC_SECS * 1000;
@@ -415,7 +480,7 @@ function autoSyncTick() {
   let fired = false;
   let needRender = false;
   for (const [fqdn, st] of Object.entries(autoSyncState)) {
-    if (st.deadline == null || st.cancelled || st.givenUp || st.inFlight) continue;
+    if (st.deadline == null || st.cancelled || st.givenUp || st.blocked || st.inFlight) continue;
     const left = autoSyncSecsLeft(st);
     needRender = true;
     if (left === 0) {
