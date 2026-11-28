@@ -267,6 +267,31 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// IRC mesh gate: ask the local gateway to publish `SYNC` on `#relay` and wait for every replica `ACK`.
+fn wait_via_irc_mesh(
+    repo_slug: &str,
+    branch: &str,
+    new_commit: &str,
+    old_commit: &str,
+) -> relay_server::post_push_sync::MeshSyncWaitResult {
+    use relay_server::post_push_sync::{MeshSyncStatus, MeshSyncWaitResult, PeerTipRow};
+    let wait_secs = relay_server::post_push_sync::mesh_sync_wait_secs();
+    let prev = (old_commit != ZERO_OID).then_some(old_commit);
+    match relay_server::irc_mesh::announce_blocking(repo_slug, branch, new_commit, prev, wait_secs) {
+        Ok(resp) => relay_server::irc_mesh::to_wait_result(&resp),
+        Err(e) => MeshSyncWaitResult {
+            status: MeshSyncStatus::Fail,
+            peers: vec![PeerTipRow {
+                host: "gateway(#relay)".into(),
+                sha: None,
+                match_publisher: false,
+                error: Some(format!("{e:?}")),
+            }],
+            timed_out: false,
+        },
+    }
+}
+
 fn public_hostname() -> Option<String> {
     std::env::var("RELAY_PUBLIC_HOSTNAME")
         .or_else(|_| std::env::var("RELAY_NODE_FQDN"))
@@ -322,9 +347,12 @@ fn handle_update_hook(git_dir: &Path, args: &[String]) {
         .ok()
         .and_then(|repo| relay_server::git::read_relay_config(&repo, new_commit))
         .unwrap_or_default();
-    relay_server::peer_notify::notify_after_push(&repo_slug, &branch, new_commit, &cfg);
-
-    let wait = wait_peers_match_tip(&repo_slug, &branch, new_commit);
+    let wait = if relay_server::irc_mesh::mesh_mode_active() {
+        wait_via_irc_mesh(&repo_slug, &branch, new_commit, old_commit)
+    } else {
+        relay_server::peer_notify::notify_after_push(&repo_slug, &branch, new_commit, &cfg);
+        wait_peers_match_tip(&repo_slug, &branch, new_commit)
+    };
     if wait.status == MeshSyncStatus::Success {
         eprintln!(
             "[relay-hook-handler] mesh sync ok {} {} ({} peers)",

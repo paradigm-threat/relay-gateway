@@ -344,6 +344,15 @@ fn persist_notify_outcomes(
 
 /// After validated push: read tip `.relay.yaml` and notify mesh peers.
 pub fn notify_after_push(repo_slug: &str, branch: &str, new_sha: &str, relay_cfg: &RelayConfig) {
+    if crate::irc_mesh::mesh_mode_active() {
+        // IRC mesh: announce `SYNC` on #relay via the local gateway (no ACK wait here — the update
+        // hook waits for publish_origin pushes; everything else converges via ACK/MANIFEST).
+        match crate::irc_mesh::announce_blocking(repo_slug, branch, new_sha, None, 0) {
+            Ok(_) => eprintln!("[relay-hook-handler] announced {repo_slug}@{branch} on #relay"),
+            Err(e) => eprintln!("[relay-hook-handler] #relay announce failed for {repo_slug}@{branch}: {e:?}"),
+        }
+        return;
+    }
     let Some(ref git) = relay_cfg.git else {
         let _ = notify_peers_blocking(repo_slug, branch, new_sha, &Default::default(), &[], None);
         return;
