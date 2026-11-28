@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Upsert a Vercel DNS A record (used after Rackspace spot bids succeed).
-# Usage: VERCEL_API_TOKEN=... ./vercel-dns-upsert.sh atlanta3.relaygateway.net 203.0.113.10
+# Upsert a Vercel DNS A record for a Relay host.
+# Usage: VERCEL_API_TOKEN=... ./vercel-dns-upsert.sh pub1.relaygateway.net 198.51.100.10
 set -euo pipefail
 
 FQDN="${1:?FQDN required}"

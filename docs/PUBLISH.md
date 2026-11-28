@@ -36,7 +36,7 @@ GitLab Container Registry:
 
 `registry.gitlab.com/clevertree/relay-gateway:<tag>`
 
-Built by **`docker:publish`** on `main` and release tags. See **[`DOCKER_GITLAB_RACKSPACE.md`](./DOCKER_GITLAB_RACKSPACE.md)**.
+Built by **`docker:publish`** on `main` and release tags.
 
 ## Linode tarball
 

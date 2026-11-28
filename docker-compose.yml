@@ -1,4 +1,4 @@
-# Docker Compose for Relay Gateway deployment on Rackspace Spot VM
+# Docker Compose for Relay Gateway deployment (local / self-hosted)
 #
 # Usage:
 # 1. Install Docker: curl -fsSL https://get.docker.com | sh

@@ -158,9 +158,9 @@ flowchart TB
     P2[Publisher for repos hash 1]
   end
   subgraph replicas [Every master is a replica]
-    M1[iad1]
-    M2[lon1]
-    M3[hkg1]
+    M1[pub1]
+    M2[mesh1]
+    M3[mesh2]
   end
   Users[Authors git push] -->|stable git hostname| writers
   P1 -->|tip-notify FF| replicas
@@ -242,7 +242,7 @@ HTTPS / QUERY / `git fetch` already fan out to every replica (`fleet.relaygatewa
 Nuance:
 
 - The **catalog signer** (network admin) records `publish_origin` in the catalog PR. The repo owner can *request* a region; they cannot set it from `.relay.yaml`.
-- Operators may **rebalance** (hot node, dying Spot, capacity) the same way as failover — fence, then change the field. Closest is a default, not a lock.
+- Operators may **rebalance** (hot node, failing node, capacity) the same way as failover — fence, then change the field. Closest is a default, not a lock.
 - Hash-sharding is the fallback when nobody cares about region and you only want even writer load.
 - **Not GitLab.** Pinning “closest to a runner” is out; the forge is not the pusher and does not run Relay checks.
 
@@ -265,7 +265,7 @@ If non-publishers also reject peer-fetch, the mesh cannot replicate. “Takes a 
 
 `enforce_publish_origin_fence` in [`branch_policy.rs`](../src/git/branch_policy.rs) compares catalog `publish_origin` to **`RELAY_PUBLIC_HOSTNAME`**. Called from [`relay-hook-handler`](../src/bin/relay-hook-handler.rs) **pre-receive** (before branch rules) and from HTTP PUT/DELETE. Peer-fetch (`POST /hooks/peer`) is **not** fenced.
 
-Reject text names the catalog `publish_origin` FQDN so authors push `git://iad1.relaygateway.net:9418/{repo}.git` (or a later per-repo git CNAME), **not** `fleet.relaygateway.net`.
+Reject text names the catalog `publish_origin` FQDN so authors push `git://pub1.relaygateway.net:9418/{repo}.git` (or a later per-repo git CNAME), **not** `fleet.relaygateway.net`.
 
 **`git.autoPush.originList` to other masters is incompatible.** Auto-push is client `receive-pack` on the destination, so a replica with a `publish_origin` fence **rejects** it. Keep replica replication on **tip-notify + fetch** (`POST /hooks/peer`). Do not list other masters in `autoPush.originList` for catalog-fenced repos.
 
@@ -280,7 +280,7 @@ Git write DNS (`git.<repo>.relaygateway.net` CNAME → origin) is **not** requir
 Use a **per-repo** git hostname whose A/CNAME is **exactly** the current `publish_origin` node:
 
 ```text
-git.paradigm-threat-files.relaygateway.net  CNAME  iad1.relaygateway.net
+git.paradigm-threat-files.relaygateway.net  CNAME  pub1.relaygateway.net
 ```
 
 Client remote stays:
@@ -382,7 +382,7 @@ Do **not** introduce per-commit SQLite files.
 
 ## Pushing to multiple remotes at once
 
-`git push iad1 ord1 hkg1` (or a parallel `xargs -P` / `push.parallel`) does **not** go through the mesh. Each URL is a separate `receive-pack`. From Git’s point of view **every listed remote is a publisher**, not a replica. Publish-once only applies to nodes that **learn the tip via peer-fetch**, not via the client’s pack.
+`git push pub1 mesh1 mesh2` (or a parallel `xargs -P` / `push.parallel`) does **not** go through the mesh. Each URL is a separate `receive-pack`. From Git’s point of view **every listed remote is a publisher**, not a replica. Publish-once only applies to nodes that **learn the tip via peer-fetch**, not via the client’s pack.
 
 [`RELAY_MESH_OPS.md`](./RELAY_MESH_OPS.md) already says push **one Relay at a time** and let the mesh catch up. That becomes the **intended** client path under this plan, not just a hung-push workaround.
 
@@ -390,9 +390,9 @@ Do **not** introduce per-commit SQLite files.
 flowchart LR
   Laptop[Client]
   subgraph direct [Direct receive-pack: full policy]
-    A[iad1]
-    B[lon1]
-    C[hkg1]
+    A[pub1]
+    B[mesh1]
+    C[mesh2]
   end
   Laptop --> A
   Laptop --> B
@@ -427,7 +427,7 @@ Pushing **different** commits to different remotes is the existing fast-forward 
 
 ### Draft vs `publish_branch`
 
-Multi-remote to **`dev`** is the same story: each direct push is a full check. There is no “I already pushed iad1, so ord1 can skip.” For **`publish_branch`**, only `publish_origin` accepts client `receive-pack`; other remotes reject. Authors use the stable git hostname, not a list of masters, and not GitLab.
+Multi-remote to **`dev`** is the same story: each direct push is a full check. There is no “I already pushed pub1, so mesh1 can skip.” For **`publish_branch`**, only `publish_origin` accepts client `receive-pack`; other remotes reject. Authors use the stable git hostname, not a list of masters, and not GitLab.
 
 ### What not to do
 

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Cleanup Vercel DNS records for a given domain/subdomain that match a stale IP
-# Usage: VERCEL_TOKEN=xxx ./cleanup-vercel-dns.sh relaynet.online node1 172.99.115.81
+# Usage: VERCEL_TOKEN=xxx ./cleanup-vercel-dns.sh relaynet.online node1 198.51.100.10
 
 set -e
 if [ $# -lt 3 ]; then

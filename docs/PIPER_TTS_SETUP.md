@@ -173,15 +173,15 @@ curl http://localhost:5590/voices | jq .voices[].id
 The app fetches voices on startup via:
 
 ```
-GET http://iad1.relaygateway.net:5590/voices
-GET http://ord1.relaygateway.net:5590/voices
-GET http://hkg1.relaygateway.net:5590/voices
+GET https://pub1.relaygateway.net/tts/voices
+GET https://mesh1.relaygateway.net/tts/voices
+GET https://mesh2.relaygateway.net/tts/voices
 ```
 
 Configured in `.env`:
 
 ```bash
-PIPER_API_URLS=http://iad1.relaygateway.net:5590 http://ord1.relaygateway.net:5590 http://hkg1.relaygateway.net:5590
+PIPER_API_URLS=https://pub1.relaygateway.net/tts https://mesh1.relaygateway.net/tts https://mesh2.relaygateway.net/tts
 ```
 
 If one server is unavailable, the app falls back to the others.

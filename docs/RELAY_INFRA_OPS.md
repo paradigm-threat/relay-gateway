@@ -23,7 +23,7 @@
 - Legacy Linode names `atlanta1` / `atlanta2` / `atlanta3` / `jp-osa` — **jp-osa** Vercel A/AAAA removed 2026-11-27
 - Local Spot leftovers wiped 2026-11-27: `~/.spot_config`, Spot kubeconfigs / discovery cache, Cursor `rackspace-spot` MCP
 - Spot API tokens return **401** (platform wind-down; hard stop **2026-12-08 17:00 CT**)
-- Archived Spot K8s notes: [`docs/archive/rackspace-spot-k8s/`](archive/rackspace-spot-k8s/)
+- Spot K8s notes were removed 2026-11-27 (see [`docs/archive/README.md`](archive/README.md))
 
 **Note:** `iad1` / `ord1` / `hkg1` hostnames may still **resolve** via the Vercel zone catch-all `ALIAS *` → Vercel parking IPs. That is **not** Spot. Do not recreate Spot A records. Optional later: tighten the catch-all if you want those names to fail DNS.
 

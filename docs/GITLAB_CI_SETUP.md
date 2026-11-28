@@ -55,16 +55,12 @@ RELAY_CI_PATH_DEPS=1 ./scripts/ci-ensure-deps.sh
 ./scripts/docker-build-production.sh
 ```
 
-## Rackspace roll
+## Linode fleet roll
 
-After `docker:publish` succeeds (pipeline [#2562267413](https://gitlab.com/clevertree/relay-gateway/-/pipelines/2562267413) on `73da48d`):
+Production masters (**`pub1` / `mesh1` / `mesh2`**) run bare-metal Linode binaries via `./scripts/relay-fleet.sh --build deploy-all` — see **[`RELAY_OPS.md`](./RELAY_OPS.md)** and **[`DEPLOY_LINODE.md`](./DEPLOY_LINODE.md)**.
 
-```bash
-docker pull registry.gitlab.com/clevertree/relay-gateway:main
-export KUBECONFIG=terraform/rackspace-spot/kubeconfig   # refresh via terraform if stale
-./terraform/rackspace-spot/scripts/deploy-from-registry.sh
-```
+### Historical note: Rackspace Spot roll (retired 2026-11-26)
 
-If kubeconfig API host does not resolve, refresh the Rackspace cloudspace (`terraform apply` in `terraform/rackspace-spot`).
+> **Historical / decommissioned:** Rackspace Spot (`terraform/rackspace-spot`) was retired on 2026-11-26 and its manifests were removed from the repo.
 
-`build-push-deploy.sh` builds locally; prefer `deploy-from-registry.sh` when CI already published the image.
+After `docker:publish` succeeds (historical pipeline [#2562267413](https://gitlab.com/clevertree/relay-gateway/-/pipelines/2562267413) on `73da48d`), deployments previously pulled `registry.gitlab.com/clevertree/relay-gateway:main` into K8s.

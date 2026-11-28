@@ -1,4 +1,4 @@
-# Production image for relay-gateway (GitLab CI / Rackspace Spot).
+# Production image for relay-gateway (GitLab CI / container runtime).
 #
 # Build from a staged flat context (see scripts/stage-docker-context.sh):
 #   ./scripts/docker-build-production.sh

@@ -13,7 +13,7 @@ Requires **`VERCEL_API_TOKEN`** (or Vercel CLI auth JSON). Optional **`VERCEL_TE
 
 ## Fleet ingress reconcile
 
-After a Spot node IP change (and after the node A record is updated):
+After a host IP change (and after the node A record is updated):
 
 ```bash
 # From relay-gateway/ with relay.env loaded:
@@ -22,7 +22,7 @@ After a Spot node IP change (and after the node A record is updated):
 
 # Or directly:
 ./terraform/shared-dns/scripts/vercel-dns-fleet-reconcile.sh \
-  iad1.relaygateway.net ord1.relaygateway.net hkg1.relaygateway.net
+  pub1.relaygateway.net
 ```
 
 `relay-master-deploy.sh` runs the same reconcile automatically after upserting the node + wildcard records (unless **`--skip-dns`**).

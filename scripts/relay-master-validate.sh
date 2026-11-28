@@ -2,8 +2,8 @@
 # Validate relay master HTTPS, API, git, and optional mirror URLs.
 #
 # Usage:
-#   ./scripts/relay-master-validate.sh --fqdn iad1.relaygateway.net
-#   ./scripts/relay-master-validate.sh --fqdn ord1.relaygateway.net --mirror paradigm-threat-files
+#   ./scripts/relay-master-validate.sh --fqdn pub1.relaygateway.net
+#   ./scripts/relay-master-validate.sh --fqdn mesh1.relaygateway.net --mirror paradigm-threat-files
 set -euo pipefail
 
 FQDN=""

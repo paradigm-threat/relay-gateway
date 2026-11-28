@@ -3,11 +3,11 @@
 #
 # Usage:
 #   relay-push-and-wait.sh <git-push-args...>
-#   relay-push-and-wait.sh iad1 HEAD:main
-#   relay-push-and-wait.sh gitlab iad1 HEAD:main   # only waits after last remote
+#   relay-push-and-wait.sh pub1 HEAD:main
+#   relay-push-and-wait.sh gitlab pub1 HEAD:main   # only waits after last remote
 #
 # Env:
-#   RELAY_PUBLISH_ORIGIN   default iad1.relaygateway.net
+#   RELAY_PUBLISH_ORIGIN   default pub1.relaygateway.net
 #   RELAY_MESH_REPO        inferred from remote URL path (paradigm-threat-files)
 #   RELAY_MESH_BRANCH      default main
 #   RELAY_MESH_POLL_SECS   default 2
@@ -20,7 +20,7 @@ if [[ $# -lt 1 ]]; then
   exit 2
 fi
 
-PUBLISH_ORIGIN="${RELAY_PUBLISH_ORIGIN:-iad1.relaygateway.net}"
+PUBLISH_ORIGIN="${RELAY_PUBLISH_ORIGIN:-pub1.relaygateway.net}"
 POLL="${RELAY_MESH_POLL_SECS:-2}"
 TIMEOUT="${RELAY_MESH_TIMEOUT_SECS:-90}"
 BRANCH="${RELAY_MESH_BRANCH:-main}"
