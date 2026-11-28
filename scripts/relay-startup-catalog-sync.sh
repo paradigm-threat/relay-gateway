@@ -322,7 +322,19 @@ p.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
   slack ":checkered_flag: *Relay startup sync* — \`${node_label:-unknown}\` — peer phase finished"
 }
 
+# The SSR cache worktree must stay detached: a checked-out refs/heads/main makes every ff fetch into the
+# bare fail with "refusing to fetch into branch checked out" and wedges SSR bake pulls.
+ensure_ssr_cache_worktree_detached() {
+  local wt="${RELAY_SSR_CACHE_WORKTREE:-$INSTALL/cache/relay-ssr-cache-wt}"
+  [[ -e "$wt/.git" ]] || return 0
+  if git -C "$wt" symbolic-ref -q HEAD >/dev/null 2>&1; then
+    echo "[relay-startup-catalog-sync] detaching SSR cache worktree $wt" >&2
+    git -C "$wt" checkout -q --detach 2>/dev/null || true
+  fi
+}
+
 run_pre_phase() {
+  ensure_ssr_cache_worktree_detached
   slack ":rocket: *Relay startup sync* — \`${node_label:-unknown}\` — starting (publish-origin prefetch + catalog forge; peers deferred)"
   fetch_publish_origin_catalog_repos
   local out
