@@ -1,15 +1,14 @@
 //! `#relay` unified fleet log for relay-ops.
 //!
-//! relay-ops logs into the fleet Ergo as the **`relay-ops`** account (SASL PLAIN) through an SSH
-//! stdio tunnel to the publisher (`ssh -W 127.0.0.1:6667`) — Ergo's plaintext listener is never
-//! exposed. It keeps a ring buffer of every `#relay` line (CHATHISTORY on join + live), derives a
-//! per-repo mesh state (`SYNC` → per-node `ACK` / `INDEX` / `ERR`), can send `RESYNC` to make the
-//! publisher re-announce its manifest, and lets the UI append its own lines (`ops-ui …`).
+//! relay-ops joins Ergo as the **`relay-ops`** account over **direct TLS IRC**
+//! (`RELAY_OPS_IRC_HOST:6697`, CertFP client cert + SASL). No SSH tunnels / socat.
+//! Ring buffer of `#relay` (CHATHISTORY + live), per-repo mesh state, `RESYNC`, UI lines.
 //!
 //! Credentials: `RELAY_OPS_IRC_ACCOUNT` / `RELAY_OPS_IRC_PASSWORD`
-//! (`scripts/ensure-irc-mesh-accounts.sh` writes `~/.config/relay-ops/irc.env`).
+//! (`scripts/ensure-irc-mesh-accounts.sh` + `ensure-irc-mesh-certs.sh` write `~/.config/relay-ops/irc.env`).
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,14 +16,17 @@ use base64::Engine;
 use relay_server::irc_mesh::{parse_irc_line, parse_mesh_text, short_name, MeshMsg};
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::serve::App;
-use crate::ssh::SshCtx;
 
 const RING: usize = 600;
 const HISTORY: usize = 300;
+
+trait IrcIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> IrcIo for T {}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct LogLine {
@@ -362,32 +364,87 @@ pub fn spawn(app: App, log: Arc<MeshLog>, mut out_rx: mpsc::UnboundedReceiver<St
     });
 }
 
+fn ops_irc_endpoint(app: &App) -> (String, u16) {
+    let host = std::env::var("RELAY_OPS_IRC_HOST")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            // fall back to fleet publisher FQDN (set later if lock available)
+            None
+        })
+        .unwrap_or_else(|| "pub1.relaygateway.net".into());
+    let port = std::env::var("RELAY_OPS_IRC_PORT")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(6697u16);
+    let _ = app; // reserved for fleet lookup if env unset
+    (host, port)
+}
+
+fn load_ops_tls_connector() -> anyhow::Result<tokio_native_tls::TlsConnector> {
+    let mut builder = native_tls::TlsConnector::builder();
+    let cert = std::env::var("RELAY_OPS_IRC_CLIENT_CERT").ok().map(PathBuf::from);
+    let key = std::env::var("RELAY_OPS_IRC_CLIENT_KEY").ok().map(PathBuf::from);
+    if let (Some(cert_path), Some(key_path)) = (cert, key) {
+        let cert_pem = std::fs::read(&cert_path)?;
+        let key_pem = std::fs::read(&key_path)?;
+        let identity = native_tls::Identity::from_pkcs8(&cert_pem, &key_pem)
+            .map_err(|e| anyhow::anyhow!("client identity: {e}"))?;
+        builder.identity(identity);
+    }
+    let sync = builder
+        .build()
+        .map_err(|e| anyhow::anyhow!("native_tls connector: {e}"))?;
+    Ok(tokio_native_tls::TlsConnector::from(sync))
+}
+
 async fn run_session(
     app: &App,
     log: &Arc<MeshLog>,
     out_rx: &mut mpsc::UnboundedReceiver<String>,
 ) -> anyhow::Result<()> {
-    let (mut cmd, target) = {
-        let g = app.inner.lock().await;
-        let fleet = g.fleet.clone();
-        let target = fleet
-            .publisher_fqdn()
-            .map(str::to_string)
-            .or_else(|| fleet.nodes.first().map(|n| n.fqdn.clone()))
-            .ok_or_else(|| anyhow::anyhow!("no fleet nodes"))?;
-        let ssh = SshCtx { cfg: &app.cfg, fleet: &fleet, interactive: false };
-        (ssh.ssh_stdio_forward(&target, "127.0.0.1:6667")?, target)
+    let (mut host, port) = ops_irc_endpoint(app);
+    if host == "pub1.relaygateway.net" {
+        if let Ok(g) = app.inner.try_lock() {
+            if let Some(p) = g.fleet.publisher_fqdn() {
+                if std::env::var("RELAY_OPS_IRC_HOST").is_err() {
+                    host = p.to_string();
+                }
+            }
+        }
+    }
+    let addr = format!("{host}:{port}");
+    let tcp = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(&addr)).await??;
+    let _ = tcp.set_nodelay(true);
+    let use_tls = std::env::var("RELAY_OPS_IRC_TLS")
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(true);
+    let stream: Box<dyn IrcIo> = if use_tls {
+        let sni = std::env::var("RELAY_OPS_IRC_TLS_SERVER_NAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .filter(|s| s.parse::<std::net::IpAddr>().is_err())
+            .unwrap_or_else(|| {
+                if host.parse::<std::net::IpAddr>().is_ok() {
+                    "pub1.relaygateway.net".into()
+                } else {
+                    host.clone()
+                }
+            });
+        let connector = load_ops_tls_connector()?;
+        let tls = tokio::time::timeout(Duration::from_secs(15), connector.connect(&sni, tcp))
+            .await??;
+        Box::new(tls)
+    } else {
+        Box::new(tcp)
     };
-    cmd.stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = tokio::process::Command::from(cmd).kill_on_drop(true).spawn()?;
-    let mut wr = child.stdin.take().ok_or_else(|| anyhow::anyhow!("no ssh stdin"))?;
-    let rd = child.stdout.take().ok_or_else(|| anyhow::anyhow!("no ssh stdout"))?;
+    let (rd, mut wr) = tokio::io::split(stream);
     let mut lines = BufReader::new(rd).lines();
-    info!(%target, account=%log.account, "mesh_log: connecting via ssh -W");
+    info!(%addr, account=%log.account, tls=%use_tls, "mesh_log: connecting direct IRC");
 
-    async fn send(wr: &mut tokio::process::ChildStdin, line: &str) -> anyhow::Result<()> {
+    async fn send<W: AsyncWriteExt + Unpin>(wr: &mut W, line: &str) -> anyhow::Result<()> {
         wr.write_all(line.as_bytes()).await?;
         wr.write_all(b"\r\n").await?;
         wr.flush().await?;
@@ -410,7 +467,7 @@ async fn run_session(
     loop {
         tokio::select! {
             line = lines.next_line() => {
-                let Some(line) = line? else { anyhow::bail!("tunnel closed (ssh -W ended)") };
+                let Some(line) = line? else { anyhow::bail!("IRC connection closed") };
                 last_rx = std::time::Instant::now();
                 let Some(l) = parse_irc_line(&line) else { continue };
                 match l.command.as_str() {

@@ -224,6 +224,11 @@ pub fn ensure_pull_allowed(
 }
 
 /// After fetch: branch tip must contain anchor_commit in its history.
+///
+/// An all-zero `relay_root_commit` (e.g. `relay-ssr-cache`) means “no trust
+/// anchor” — publisher-generated cache content is ff-synced without ancestry
+/// checks. Validating against `Oid::zero()` makes libgit2 fail with
+/// `null OID cannot exist`.
 pub fn validate_anchor(
     repo: &git2::Repository,
     repo_name: &str,
@@ -233,8 +238,14 @@ pub fn validate_anchor(
         .repos
         .get(repo_name)
         .ok_or_else(|| format!("repo '{}' missing from allowlist", repo_name))?;
-    let anchor_oid = git2::Oid::from_str(anchor.anchor_commit.trim())
-        .map_err(|e| format!("bad anchor_commit: {}", e))?;
+    let root = anchor.anchor_commit.trim();
+    if root.is_empty() || root.chars().all(|c| c == '0') {
+        return Ok(());
+    }
+    let anchor_oid = git2::Oid::from_str(root).map_err(|e| format!("bad anchor_commit: {}", e))?;
+    if anchor_oid.is_zero() {
+        return Ok(());
+    }
     let refname = format!("refs/heads/{}", anchor.branch);
     let head_oid = repo
         .refname_to_id(&refname)

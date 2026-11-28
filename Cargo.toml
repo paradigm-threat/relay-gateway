@@ -75,6 +75,11 @@ clap = { version = "4", features = ["derive"] }
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 rustls-pemfile = "2"
 rustls = { version = "0.23", features = ["ring"] }
+tokio-rustls = "0.26"
+rustls-pki-types = "1"
+webpki-roots = "1"
+native-tls = "0.2"
+tokio-native-tls = "0.3"
 hook-transpiler = "0.2.5"
 tempfile = "3"
 redb = "2.6"

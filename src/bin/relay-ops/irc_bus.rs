@@ -2,8 +2,9 @@
 //! and forward safe `!status` / `!pause` / `!resume` commands to brain `/chat`.
 //!
 //! Enable with **`RELAY_OPS_IRC=1`** (or **`RELAY_IRC_BUS=1`**).
-//! Connect: **`RELAY_OPS_IRC_HOST`** (default `flashbackrepository.org`) /
-//! **`RELAY_OPS_IRC_PORT`** (default `6667`).
+//! Connect: **`RELAY_OPS_IRC_HOST`** (default `pub1.relaygateway.net`) /
+//! **`RELAY_OPS_IRC_PORT`** (default `6697`). Prefer TLS+CertFP via mesh_log /
+//! `ensure-irc-mesh-certs.sh`; this bus remains a simple TCP subscriber when enabled.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -32,14 +33,14 @@ fn irc_host() -> String {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "flashbackrepository.org".into())
+        .unwrap_or_else(|| "pub1.relaygateway.net".into())
 }
 
 fn irc_port() -> u16 {
     std::env::var("RELAY_OPS_IRC_PORT")
         .ok()
         .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(6667)
+        .unwrap_or(6697)
 }
 
 fn irc_nick() -> String {

@@ -2781,6 +2781,7 @@ dependencies = [
  "ksni",
  "md2ast",
  "mime_guess",
+ "native-tls",
  "percent-encoding",
  "pulldown-cmark 0.9.6",
  "rcgen",
@@ -2791,6 +2792,7 @@ dependencies = [
  "rusqlite",
  "rustls",
  "rustls-pemfile",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -2800,6 +2802,8 @@ dependencies = [
  "thiserror 1.0.69",
  "time",
  "tokio",
+ "tokio-native-tls",
+ "tokio-rustls",
  "tokio-util",
  "toml",
  "tower",
@@ -2807,6 +2811,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "webpki-roots",
 ]
 
 [[package]]

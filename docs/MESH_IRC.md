@@ -7,7 +7,7 @@ Shared browser hosts + channel prefixes (`fb` / `ct` / `pt`, `#logs-*`): [`RELAY
 ## Architecture
 
 - **Ergo** stays external (Flashback: `fan-edits/ops/chat` on the chat primary). Do not embed a full IRCd in `relay-gateway`.
-- **Topology:** single Ergo network. **`pub1.relaygateway.net`** runs Ergo + chat-edge + irc-agent. **`mesh1` / `mesh2`** are `--edge-only` (socat `:6667` → pub1, Caddy `/chat/*` → pub1). Set `CHAT_PRIMARY_FQDN` / `RELAY_CHAT_PRIMARY_FQDN=pub1.relaygateway.net`.
+- **Topology:** single Ergo network. **`pub1.relaygateway.net`** runs Ergo + chat-edge + irc-agent. **`mesh1` / `mesh2`** are `--edge-only` (Caddy `/chat/*` → pub1). Fleet IRC is **direct TLS to `pub1:6697` with CertFP** (no socat / SSH tunnels). Set `CHAT_PRIMARY_FQDN` / `RELAY_CHAT_PRIMARY_FQDN=pub1.relaygateway.net`.
 - Each fleet node runs **irc-agent** (nick = short hostname: `pub1` / `mesh1` / `mesh2`). Historical Rackspace nicks `iad1` / `ord1` / `hkg1` are retired for this fleet.
 - **Trim policy:** journal mirror is **warn/error only** (`PRIORITY ≤ 4`) into `#logs`. Curated `/emit` info is allowed on `#relay` / `#relay-stats` (tip apply, heartbeats); info is **not** accepted into `#logs*`. Ergo durable history is for **chat**, not server INFO.
 - **Web traffic + RUM** stay on HTTP: `/api/status` `http` (`http_stats.sqlite`) and `/api/rum` — not IRC.
@@ -29,8 +29,11 @@ When set, the gateway POSTs tip apply / mesh validation / park rewrite lines to 
 
 ```bash
 RELAY_OPS_IRC=1
-# RELAY_OPS_IRC_HOST=flashbackrepository.org
-# RELAY_OPS_IRC_PORT=6667
+# RELAY_OPS_IRC_HOST=pub1.relaygateway.net
+# RELAY_OPS_IRC_PORT=6697
+# RELAY_OPS_IRC_TLS=1
+# RELAY_OPS_IRC_CLIENT_CERT=.../relay-ops/client.crt
+# RELAY_OPS_IRC_CLIENT_KEY=.../relay-ops/client.key
 # RELAY_OPS_IRC_CHANNELS=#relay,#logs
 relay-ops brain serve   # or relay-brain
 ```
@@ -62,8 +65,12 @@ Env (`/opt/relay/relay.env`): `RELAY_IRC_MESH=1`, `RELAY_INTERNAL_URL=http://127
 `RELAY_ALLOW_REMOTE_PEER_HOOK=0`. Credentials come from `/opt/relay/irc-mesh.env` (gateway drop-in
 `20-irc-mesh.conf`). `/hooks/peer`, `/internal/irc/sync`, `/internal/irc/status` are loopback-only.
 Replicas never rewind: a replica ahead of the publisher reports `non_ff_replica_ahead`; relay-ops shows it
-as *Replica ahead* and does not offer Sync. relay-ops reaches Ergo via `ssh -W 127.0.0.1:6667` (SASL account
-`relay-ops`) and renders the same log in its **#relay Mesh Log** card.
+as *Replica ahead* and does not offer Sync. relay-ops reaches Ergo over **direct TLS IRC** (`pub1:6697`, CertFP client cert + SASL account
+`relay-ops`) — no SSH tunnels / socat. Same log in the **#relay Mesh Log** card.
+
+Fleet mesh clients (`RELAY_IRC_TLS=1`, `RELAY_IRC_MESH_ADDR=pub1.relaygateway.net:6697`,
+`RELAY_IRC_CLIENT_CERT` / `RELAY_IRC_CLIENT_KEY`) use the same path. Provision with
+`scripts/ensure-irc-mesh-certs.sh`. Plaintext IRC stays on `127.0.0.1:6667` for local chat-edge only.
 
 ## Non-goals
 

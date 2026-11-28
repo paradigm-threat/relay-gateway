@@ -25,9 +25,11 @@
 //! being rewound. Periodic `MANIFEST` lines are the anti-entropy safety net for missed `SYNC`s.
 //!
 //! Enable with `RELAY_IRC_MESH=1` plus `RELAY_IRC_ACCOUNT` / `RELAY_IRC_PASSWORD`.
+//! Prefer TLS (`RELAY_IRC_TLS=1`, `RELAY_IRC_MESH_ADDR=pub1.relaygateway.net:6697`) with optional
+//! CertFP client cert (`RELAY_IRC_CLIENT_CERT` / `RELAY_IRC_CLIENT_KEY`). No SSH/socat tunnels.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -619,14 +621,25 @@ pub struct MeshConfig {
     pub manifest_secs: u64,
     pub control_accounts: Vec<String>,
     pub node_fqdn: Option<String>,
+    pub tls: bool,
+    /// SNI / cert hostname when `addr` is an IP (IPv6 Happy-Eyeballs can stall otherwise).
+    pub tls_server_name: Option<String>,
+    pub client_cert: Option<PathBuf>,
+    pub client_key: Option<PathBuf>,
 }
 
 impl MeshConfig {
     pub fn from_env() -> Option<Self> {
         let account = env_trim("RELAY_IRC_ACCOUNT")?.to_ascii_lowercase();
         let password = env_trim("RELAY_IRC_PASSWORD")?;
+        let tls = env_truthy("RELAY_IRC_TLS");
+        let default_addr = if tls {
+            "pub1.relaygateway.net:6697".to_string()
+        } else {
+            "127.0.0.1:6667".to_string()
+        };
         Some(Self {
-            addr: env_trim("RELAY_IRC_MESH_ADDR").unwrap_or_else(|| "127.0.0.1:6667".into()),
+            addr: env_trim("RELAY_IRC_MESH_ADDR").unwrap_or(default_addr),
             account,
             password,
             channel: env_trim("RELAY_IRC_MESH_CHANNEL").unwrap_or_else(|| "#relay".into()),
@@ -642,8 +655,65 @@ impl MeshConfig {
                 .collect(),
             node_fqdn: crate::mesh_role::node_fqdn_normalized()
                 .or_else(|| env_trim("RELAY_NODE_FQDN")),
+            tls,
+            tls_server_name: env_trim("RELAY_IRC_TLS_SERVER_NAME"),
+            client_cert: env_trim("RELAY_IRC_CLIENT_CERT").map(PathBuf::from),
+            client_key: env_trim("RELAY_IRC_CLIENT_KEY").map(PathBuf::from),
         })
     }
+}
+
+trait IrcIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> IrcIo for T {}
+
+async fn tcp_connect_prefer_ipv4(addr: &str) -> anyhow::Result<TcpStream> {
+    let addr = addr.to_string();
+    tokio::task::spawn_blocking(move || {
+        let mut last = None;
+        let iter: Box<dyn Iterator<Item = std::net::SocketAddr>> =
+            if let Ok(sa) = addr.parse::<std::net::SocketAddr>() {
+                Box::new(std::iter::once(sa))
+            } else {
+                let mut v: Vec<_> = std::net::ToSocketAddrs::to_socket_addrs(&addr)?.collect();
+                v.sort_by_key(|a| a.is_ipv6());
+                Box::new(v.into_iter())
+            };
+        for sa in iter {
+            match std::net::TcpStream::connect_timeout(&sa, Duration::from_secs(5)) {
+                Ok(s) => {
+                    s.set_nonblocking(true)?;
+                    return Ok(TcpStream::from_std(s)?);
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(anyhow::anyhow!(
+            "connect {addr}: {}",
+            last.map(|e| e.to_string()).unwrap_or_else(|| "no addresses".into())
+        ))
+    })
+    .await?
+}
+
+fn load_irc_native_tls_connector(
+    client_cert: Option<&Path>,
+    client_key: Option<&Path>,
+) -> anyhow::Result<tokio_native_tls::TlsConnector> {
+    // OpenSSL (same stack as Node irc-agent) — rustls hung mid-handshake on the fleet.
+    let mut builder = native_tls::TlsConnector::builder();
+    if let (Some(cert_path), Some(key_path)) = (client_cert, client_key) {
+        let cert_pem = std::fs::read(cert_path)
+            .map_err(|e| anyhow::anyhow!("read RELAY_IRC_CLIENT_CERT: {e}"))?;
+        let key_pem = std::fs::read(key_path)
+            .map_err(|e| anyhow::anyhow!("read RELAY_IRC_CLIENT_KEY: {e}"))?;
+        let identity = native_tls::Identity::from_pkcs8(&cert_pem, &key_pem)
+            .map_err(|e| anyhow::anyhow!("client identity: {e}"))?;
+        builder.identity(identity);
+    }
+    let sync = builder
+        .build()
+        .map_err(|e| anyhow::anyhow!("native_tls connector: {e}"))?;
+    Ok(tokio_native_tls::TlsConnector::from(sync))
 }
 
 pub struct MeshHub {
@@ -1279,20 +1349,65 @@ async fn run_session(
     out_rx: &mut mpsc::UnboundedReceiver<String>,
 ) -> anyhow::Result<()> {
     let cfg = hub.cfg.clone();
-    let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&cfg.addr)).await??;
-    let _ = stream.set_nodelay(true);
-    let (rd, mut wr) = stream.into_split();
-    let mut lines = BufReader::new(rd).lines();
+    info!(addr=%cfg.addr, tls=%cfg.tls, "irc_mesh: connecting");
+    // Prefer IPv4: Ergo listens on 0.0.0.0:6697; dual-stack DNS can stall on IPv6.
+    let tcp = tokio::time::timeout(Duration::from_secs(10), tcp_connect_prefer_ipv4(&cfg.addr))
+        .await
+        .map_err(|_| anyhow::anyhow!("TCP connect timeout to {}", cfg.addr))??;
+    let _ = tcp.set_nodelay(true);
 
-    async fn send(wr: &mut tokio::net::tcp::OwnedWriteHalf, line: &str) -> anyhow::Result<()> {
-        wr.write_all(line.as_bytes()).await?;
-        wr.write_all(b"\r\n").await?;
+    // Plain or TLS (+ optional CertFP client cert). Keep a single stream for the
+    // registration burst (avoids rustls split write/read stalls), then split for the loop.
+    let mut stream: Box<dyn IrcIo> = if cfg.tls {
+        let host = cfg
+            .tls_server_name
+            .clone()
+            .or_else(|| {
+                cfg.addr
+                    .rsplit_once(':')
+                    .map(|(h, _)| h.to_string())
+                    .filter(|h| !h.parse::<std::net::IpAddr>().is_ok())
+            })
+            .unwrap_or_else(|| "pub1.relaygateway.net".into());
+        let connector =
+            load_irc_native_tls_connector(cfg.client_cert.as_deref(), cfg.client_key.as_deref())?;
+        let tls = tokio::time::timeout(Duration::from_secs(15), connector.connect(&host, tcp))
+            .await
+            .map_err(|_| anyhow::anyhow!("TLS handshake timeout to {}", cfg.addr))??;
+        info!(%host, "irc_mesh: TLS handshake ok");
+        Box::new(tls)
+    } else {
+        Box::new(tcp)
+    };
+
+    async fn send_io(stream: &mut Box<dyn IrcIo>, line: &str) -> anyhow::Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        stream.write_all(line.as_bytes()).await?;
+        stream.write_all(b"\r\n").await?;
+        stream.flush().await?;
         Ok(())
     }
 
-    send(&mut wr, "CAP LS 302").await?;
-    send(&mut wr, &format!("NICK {}", cfg.account)).await?;
-    send(&mut wr, &format!("USER relaymesh 0 * :relay mesh {}", cfg.node_fqdn.clone().unwrap_or_default())).await?;
+    send_io(&mut stream, "CAP LS 302").await?;
+    send_io(&mut stream, &format!("NICK {}", cfg.account)).await?;
+    send_io(
+        &mut stream,
+        &format!(
+            "USER relaymesh 0 * :relay mesh {}",
+            cfg.node_fqdn.clone().unwrap_or_default()
+        ),
+    )
+    .await?;
+
+    let (rd, mut wr) = tokio::io::split(stream);
+    let mut lines = BufReader::new(rd).lines();
+
+    async fn send<W: AsyncWriteExt + Unpin>(wr: &mut W, line: &str) -> anyhow::Result<()> {
+        wr.write_all(line.as_bytes()).await?;
+        wr.write_all(b"\r\n").await?;
+        wr.flush().await?;
+        Ok(())
+    }
 
     let want = ["sasl", "account-tag", "server-time", "message-tags", "batch", "draft/chathistory", "chathistory"];
     let mut offered: HashSet<String> = HashSet::new();
@@ -1674,6 +1789,10 @@ mod tests {
             manifest_secs: 300,
             control_accounts: vec!["relay-ops".into()],
             node_fqdn: Some(format!("{account}.relaygateway.net")),
+            tls: false,
+            tls_server_name: None,
+            client_cert: None,
+            client_key: None,
         }
     }
 
