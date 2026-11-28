@@ -79,6 +79,9 @@ async fn main() -> Result<()> {
     relay_server::park_tls::spawn_worker(config.state.clone());
 
     let app = build_router(config.state.clone());
+    if relay_server::irc_mesh::spawn(config.state.clone()) {
+        info!("IRC mesh sync plane started (#relay)");
+    }
 
     let http_addr = config.http_addr;
     let app_http = app.clone();
@@ -88,7 +91,10 @@ async fn main() -> Result<()> {
         info!(%http_addr, "HTTP listening");
         let listener = TcpListener::bind(&http_addr).await.expect("bind http");
         notify::notify_server_started(started_node.as_deref(), started_sid.as_deref());
-        if let Err(e) = axum::serve(listener, app_http.into_make_service()).await {
+        if let Err(e) = axum::serve(
+            listener,
+            app_http.into_make_service_with_connect_info::<SocketAddr>(),
+        ).await {
             error!(?e, "HTTP server error");
         }
     });
@@ -101,7 +107,7 @@ async fn main() -> Result<()> {
         Some(tokio::spawn(async move {
             info!(%https_addr, cert=%cert_path, key=%key_path, "HTTPS listening");
             if let Err(e) = axum_server::bind_rustls(https_addr, tls_config)
-                .serve(app_https.into_make_service())
+                .serve(app_https.into_make_service_with_connect_info::<SocketAddr>())
                 .await
             {
                 error!(?e, "HTTPS server error");

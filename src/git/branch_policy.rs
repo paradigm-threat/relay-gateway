@@ -101,6 +101,36 @@ pub fn enforce_publish_origin_fence_for_record(
     ))
 }
 
+/// Catalog record for `repo_path` when this node is its **publish_origin** (any branch).
+pub fn publish_origin_record(
+    repo_path: &Path,
+    public_hostname: Option<&str>,
+) -> Option<CatalogRepoRecord> {
+    let rec = catalog_record_for_repo(repo_path)?;
+    let origin = rec.publish_origin.as_deref()?.trim();
+    if origin.is_empty() {
+        return None;
+    }
+    enforce_publish_origin_fence_for_record(
+        Some(&rec),
+        public_hostname,
+        &repo_slug_from_path(repo_path),
+    )
+    .ok()?;
+    Some(rec)
+}
+
+/// Catalog `publish_origin` FQDN configured for `repo_path` (whether or not this node is it).
+pub fn catalog_publish_origin(repo_path: &Path) -> Option<String> {
+    let rec = catalog_record_for_repo(repo_path)?;
+    let o = rec.publish_origin.as_deref()?.trim().to_string();
+    if o.is_empty() {
+        None
+    } else {
+        Some(o)
+    }
+}
+
 /// When this node is catalog **publish_origin** and `branch` is the catalog publish branch,
 /// return the record so the update hook can gate mesh sync before receive-pack ACK.
 pub fn publish_origin_push_gate(

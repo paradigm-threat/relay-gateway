@@ -2006,7 +2006,7 @@ server:
             via: vec![],
             hops_remaining: None,
         };
-        let r = handlers::post_peer_hook(State(state), HeaderMap::new(), Json(body)).await;
+        let r = handlers::post_peer_hook(State(state), None, HeaderMap::new(), Json(body)).await;
         let (parts, _) = r.into_response().into_parts();
         assert_eq!(parts.status, StatusCode::SERVICE_UNAVAILABLE);
         unsafe {
@@ -2052,7 +2052,7 @@ server:
             via: vec![],
             hops_remaining: None,
         };
-        let r = handlers::post_peer_hook(State(state), headers, Json(body)).await;
+        let r = handlers::post_peer_hook(State(state), None, headers, Json(body)).await;
         let (parts, _) = r.into_response().into_parts();
         assert_eq!(parts.status, StatusCode::UNAUTHORIZED);
         unsafe {

@@ -7,6 +7,7 @@ pub mod git;
 pub mod handlers;
 pub mod http_stats;
 pub mod irc_bus;
+pub mod irc_mesh;
 pub mod mesh_events;
 pub mod mesh_role;
 pub mod notify;

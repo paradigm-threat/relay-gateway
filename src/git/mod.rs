@@ -49,7 +49,7 @@ pub mod worktree;
 mod tests;
 
 pub use branch_policy::{
-    branch_requires_signature, enforce_all_commits_on_branch, enforce_publish_origin_fence,
+    branch_requires_signature, catalog_publish_origin, enforce_all_commits_on_branch, publish_origin_record, enforce_publish_origin_fence,
     enforce_push_range, enforce_push_range_with_catalog, enforce_single_commit,
     enforce_unsigned_http_allowed, publish_origin_push_gate, resolve_branch_rule,
 };
@@ -59,7 +59,7 @@ pub use index_policy::has_index_hook;
 pub use indexing::{
     branch_data_dir, branch_hash_short, branch_index_paths, branch_operation_mutex,
     branch_sqlite_path, ensure_indexed, ensure_indexed_force, ensure_indexed_with_retries,
-    index_pending_for, reconcile_stale_indexes, spawn_ensure_indexed,
+    index_pending_for, reconcile_stale_indexes, spawn_ensure_indexed, spawn_ensure_indexed_notify, IndexDoneFn,
     spawn_periodic_reconcile_stale_indexes, spawn_reconcile_stale_indexes, IndexPendingInfo,
 };
 pub use repo::{

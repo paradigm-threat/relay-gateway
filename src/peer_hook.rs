@@ -78,7 +78,7 @@ fn default_branch() -> String {
     "main".to_string()
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct PeerHookResponse {
     pub ok: bool,
     pub skipped: bool,
@@ -250,11 +250,41 @@ fn fetch_from_peer_url_inner(
         .remote_anonymous(remote_url)
         .map_err(|e| PeerFetchError::Other(format!("remote_anonymous: {}", e)))?;
 
-    // No `+` prefix: fast-forward fetch only (force would bypass append-only / signing guarantees).
-    let refspec = format!("refs/heads/{}:refs/heads/{}", branch, branch);
+    // libgit2 does not enforce fast-forward on its own, so fetch into a private ref first
+    // and only advance `refs/heads/{branch}` after proving the update is a strict fast-forward.
+    let tmp_ref = format!("refs/relay-peer/{}", branch);
+    let tmp_spec = format!("+refs/heads/{}:{}", branch, tmp_ref);
     remote
-        .fetch(&[refspec.as_str()], None, None)
+        .fetch(&[tmp_spec.as_str()], None, None)
         .map_err(|e| PeerFetchError::Other(format!("fetch: {}", e)))?;
+    let remote_tip = repo
+        .refname_to_id(&tmp_ref)
+        .map_err(|e| PeerFetchError::Other(format!("peer has no branch {}: {}", branch, e)))?;
+
+    if let Some(local_str) = before.as_deref() {
+        if let Ok(local) = git2::Oid::from_str(local_str) {
+            if local != remote_tip {
+                let is_ff = repo.graph_descendant_of(remote_tip, local).unwrap_or(false);
+                if !is_ff {
+                    let replica_ahead = repo.graph_descendant_of(local, remote_tip).unwrap_or(false);
+                    if let Ok(mut r) = repo.find_reference(&tmp_ref) {
+                        let _ = r.delete();
+                    }
+                    return Err(PeerFetchError::Other(format!(
+                        "non-fast-forward ({}): local {} vs peer {}",
+                        if replica_ahead { "replica_ahead" } else { "diverged" },
+                        &local_str[..12.min(local_str.len())],
+                        &remote_tip.to_string()[..12],
+                    )));
+                }
+            }
+        }
+    }
+    repo.reference(&refname, remote_tip, true, "relay peer fast-forward")
+        .map_err(|e| PeerFetchError::Other(format!("advance {}: {}", refname, e)))?;
+    if let Ok(mut r) = repo.find_reference(&tmp_ref) {
+        let _ = r.delete();
+    }
 
     let after = repo.refname_to_id(&refname).ok().map(|o| o.to_string());
 
@@ -385,6 +415,112 @@ pub fn run_peer_fetch(
     }
 }
 
+/// Side effects after a peer fetch moved a branch tip (shared by `POST /hooks/peer` and the IRC mesh).
+///
+/// `index_done` fires after the background index warm (used to emit the IRC `INDEX` line).
+pub fn after_peer_apply(
+    state: &AppState,
+    r: &PeerHookResponse,
+    via: &[String],
+    hops_remaining: Option<u32>,
+    index_done: Option<crate::git::IndexDoneFn>,
+) {
+    if !(r.ok && !r.skipped && r.after.is_some() && r.before.as_ref() != r.after.as_ref()) {
+        if let Some(cb) = index_done {
+            cb(Ok(()));
+        }
+        return;
+    }
+    let Some(ref sha) = r.after else { return };
+    let node_fqdn = state.node_fqdn.clone();
+    if !crate::irc_mesh::mesh_mode_active() {
+        crate::irc_bus::spawn_emit_tip_apply(&r.repo, &r.branch, sha, state.node_fqdn.as_deref());
+    }
+    notify::spawn_commit_update_notify(
+        "peer_fetch",
+        r.repo.clone(),
+        r.branch.clone(),
+        sha.clone(),
+        state.relay_server_id.clone(),
+        state.node_fqdn.clone(),
+    );
+    let bare = state.repo_path.join(format!("{}.git", r.repo));
+    if crate::git::catalog_apply::is_relay_master_slug(&r.repo) {
+        crate::git::catalog_apply::handle_relay_master_peer_fetch(
+            &bare,
+            r.before.as_deref(),
+            sha,
+            &r.branch,
+            via,
+            hops_remaining,
+        );
+        if let Some(cb) = index_done {
+            cb(Ok(()));
+        }
+        return;
+    }
+    crate::git::spawn_ensure_indexed_notify(
+        bare.clone(),
+        r.branch.clone(),
+        r.before.clone().unwrap_or_default(),
+        sha.clone(),
+        index_done,
+    );
+    crate::git::ipfs::spawn_pin_repo_tip(bare.clone(), r.branch.clone());
+    // Legacy ring hop-forward is only needed when IRC does not already fan out to every node.
+    if crate::irc_mesh::mesh_mode_active() {
+        return;
+    }
+    if let Some(git) = crate::peer_notify::git_config_from_bare_tip(&bare, &r.branch, sha) {
+        let mut next_via = via.to_vec();
+        if let Some(self_host) = node_fqdn.as_deref() {
+            next_via.push(self_host.to_string());
+        }
+        let next_hops = hops_remaining.map(|h| h.saturating_sub(1));
+        if next_hops.unwrap_or(0) > 0 {
+            crate::peer_notify::spawn_hop_forward(
+                r.repo.clone(),
+                r.branch.clone(),
+                sha.clone(),
+                git,
+                next_via,
+                next_hops,
+            );
+        }
+    }
+}
+
+/// True when the request came straight from this host (no reverse proxy hop).
+pub fn is_internal_request(
+    peer: Option<std::net::SocketAddr>,
+    headers: &HeaderMap,
+) -> bool {
+    let Some(addr) = peer else { return false };
+    if !addr.ip().is_loopback() {
+        return false;
+    }
+    // Caddy/nginx on the same host also arrive from 127.0.0.1 but always stamp forwarding headers.
+    !["x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded", "via"]
+        .iter()
+        .any(|h| headers.contains_key(*h))
+}
+
+/// `RELAY_ALLOW_REMOTE_PEER_HOOK` — when the IRC mesh is active, `POST /hooks/peer` is loopback-only
+/// unless this is explicitly enabled.
+pub fn remote_peer_hook_allowed() -> bool {
+    if !crate::irc_mesh::mesh_mode_active() {
+        return true;
+    }
+    matches!(
+        std::env::var("RELAY_ALLOW_REMOTE_PEER_HOOK")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
 /// `POST /hooks/peer` — header **`X-Relay-Peer-Secret`**:
 /// - **Master** with **`RELAY_MASTER_MESH_SECRET`**: must match that (inter-master inject).
 /// - **Master** without master mesh secret: **`RELAY_PEER_SECRET`** (legacy).
@@ -393,9 +529,28 @@ pub fn run_peer_fetch(
 /// When **`RELAY_MASTER_PEER_LIST`** is non-empty, **`peer`** in the JSON body must appear in that list.
 pub async fn post_peer_hook(
     State(state): State<AppState>,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
     Json(body): Json<PeerHookBody>,
 ) -> impl IntoResponse {
+    if !remote_peer_hook_allowed() && !is_internal_request(connect.map(|c| c.0), &headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(PeerHookResponse {
+                ok: false,
+                skipped: false,
+                repo: String::new(),
+                peer: String::new(),
+                branch: String::new(),
+                before: None,
+                after: None,
+                error: Some(
+                    "remote /hooks/peer disabled: mesh sync is IRC-driven (#relay); loopback only".into(),
+                ),
+            }),
+        )
+            .into_response();
+    }
     let role = mesh_role::relay_node_role();
     let master_mesh = std::env::var("RELAY_MASTER_MESH_SECRET")
         .ok()
@@ -472,7 +627,6 @@ pub async fn post_peer_hook(
     let root = state.repo_path.clone();
     let authorized = state.authorized_repos.clone();
     let sid = state.relay_server_id.clone();
-    let node_fqdn = state.node_fqdn.clone();
     let repo_err = body.repo.clone();
     let peer_err = body.peer.clone();
     let branch_err = body.branch.clone();
@@ -504,62 +658,7 @@ pub async fn post_peer_hook(
 
     match inner {
         Ok(r) => {
-            if r.ok && !r.skipped && r.after.is_some() && r.before.as_ref() != r.after.as_ref() {
-                if let Some(ref sha) = r.after {
-                    crate::irc_bus::spawn_emit_tip_apply(
-                        &r.repo,
-                        &r.branch,
-                        sha,
-                        state.node_fqdn.as_deref(),
-                    );
-                    notify::spawn_commit_update_notify(
-                        "peer_fetch",
-                        r.repo.clone(),
-                        r.branch.clone(),
-                        sha.clone(),
-                        state.relay_server_id.clone(),
-                        state.node_fqdn.clone(),
-                    );
-                    let bare = state.repo_path.join(format!("{}.git", r.repo));
-                    if crate::git::catalog_apply::is_relay_master_slug(&r.repo) {
-                        crate::git::catalog_apply::handle_relay_master_peer_fetch(
-                            &bare,
-                            r.before.as_deref(),
-                            sha,
-                            &r.branch,
-                            &via,
-                            hops_remaining,
-                        );
-                    } else {
-                        crate::git::spawn_ensure_indexed(
-                            bare.clone(),
-                            r.branch.clone(),
-                            r.before.clone().unwrap_or_default(),
-                            sha.clone(),
-                        );
-                        crate::git::ipfs::spawn_pin_repo_tip(bare.clone(), r.branch.clone());
-                        if let Some(git) =
-                            crate::peer_notify::git_config_from_bare_tip(&bare, &r.branch, sha)
-                        {
-                            let mut next_via = via.clone();
-                            if let Some(self_host) = node_fqdn.as_deref() {
-                                next_via.push(self_host.to_string());
-                            }
-                            let next_hops = hops_remaining.map(|h| h.saturating_sub(1));
-                            if next_hops.unwrap_or(0) > 0 {
-                                crate::peer_notify::spawn_hop_forward(
-                                    r.repo.clone(),
-                                    r.branch.clone(),
-                                    sha.clone(),
-                                    git,
-                                    next_via,
-                                    next_hops,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+            after_peer_apply(&state, &r, &via, hops_remaining, None);
             (StatusCode::OK, Json(r)).into_response()
         }
         Err(PeerFetchError::PullPolicyValidation {
@@ -734,5 +833,62 @@ mod tests {
         assert!(r.ok);
         assert!(!r.skipped);
         assert!(r.after.is_some());
+    }
+
+    fn relay_tree(r: &Repository) -> git2::Oid {
+        let relay_yaml = br#"git:
+  branchRules:
+    branches:
+      - name: "*"
+        rule:
+          allowUnsigned: true
+          requireSigned: false
+"#;
+        let blob = r.blob(relay_yaml).unwrap();
+        let mut tb = r.treebuilder(None).unwrap();
+        tb.insert(".relay.yaml", blob, 0o100644).unwrap();
+        tb.write().unwrap()
+    }
+
+    fn mk_commit(r: &Repository, parent: Option<git2::Oid>, msg: &str) -> git2::Oid {
+        let sig = Signature::now("a", "a@a").unwrap();
+        let tree = r.find_tree(relay_tree(r)).unwrap();
+        let ps: Vec<git2::Commit> = parent.map(|p| r.find_commit(p).unwrap()).into_iter().collect();
+        let pr: Vec<&git2::Commit> = ps.iter().collect();
+        r.commit(None, &sig, &sig, msg, &tree, &pr).unwrap()
+    }
+
+    #[test]
+    fn peer_fetch_is_strictly_fast_forward() {
+        let td = tempdir().unwrap();
+        let up = Repository::init_bare(td.path().join("up.git")).unwrap();
+        let down_path = td.path().join("down.git");
+        let down = Repository::init_bare(&down_path).unwrap();
+        let url = format!("file://{}", td.path().join("up.git").display());
+
+        let c1 = mk_commit(&up, None, "1");
+        let c2 = mk_commit(&up, Some(c1), "2");
+        up.reference("refs/heads/main", c1, true, "t").unwrap();
+
+        // initial fetch (no local branch) and fast-forward c1 -> c2
+        let r = fetch_from_peer_url(&down_path, &url, "down", "main", None).unwrap();
+        assert_eq!(r.after.as_deref(), Some(c1.to_string().as_str()));
+        up.reference("refs/heads/main", c2, true, "t").unwrap();
+        let r = fetch_from_peer_url(&down_path, &url, "down", "main", None).unwrap();
+        assert_eq!(r.after.as_deref(), Some(c2.to_string().as_str()));
+        assert!(down.find_reference("refs/relay-peer/main").is_err(), "temp ref cleaned up");
+
+        // publisher rewound behind us: replica is ahead -> error, local tip untouched
+        up.reference("refs/heads/main", c1, true, "t").unwrap();
+        let e = fetch_from_peer_url(&down_path, &url, "down", "main", None).unwrap_err();
+        assert!(e.user_message().contains("non-fast-forward (replica_ahead)"), "{e}");
+        assert_eq!(down.refname_to_id("refs/heads/main").unwrap(), c2);
+
+        // publisher history diverged from ours -> error, local tip untouched
+        let c3 = mk_commit(&up, Some(c1), "3-diverged");
+        up.reference("refs/heads/main", c3, true, "t").unwrap();
+        let e = fetch_from_peer_url(&down_path, &url, "down", "main", None).unwrap_err();
+        assert!(e.user_message().contains("non-fast-forward (diverged)"), "{e}");
+        assert_eq!(down.refname_to_id("refs/heads/main").unwrap(), c2);
     }
 }

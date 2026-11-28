@@ -333,8 +333,23 @@ pub fn spawn_ensure_indexed(
     old_commit: String,
     tip_sha: String,
 ) {
+    spawn_ensure_indexed_notify(repo_path, branch, old_commit, tip_sha, None);
+}
+
+/// Callback fired once the background index warm finishes (`Ok`) or exhausts retries (`Err`).
+pub type IndexDoneFn = Box<dyn FnOnce(Result<(), String>) + Send + 'static>;
+
+/// [`spawn_ensure_indexed`] plus an optional completion callback (used for the IRC `INDEX` line).
+pub fn spawn_ensure_indexed_notify(
+    repo_path: PathBuf,
+    branch: String,
+    old_commit: String,
+    tip_sha: String,
+    on_done: Option<IndexDoneFn>,
+) {
     set_index_pending(&repo_path, &branch, &tip_sha, true, None, 0);
     std::thread::spawn(move || {
+        let mut on_done = on_done;
         let max = index_spawn_max_attempts();
         let mut last_err: Option<String> = None;
         for attempt in 1..=max {
@@ -350,6 +365,9 @@ pub fn spawn_ensure_indexed(
             match ensure_indexed(&ctx) {
                 Ok(()) => {
                     set_index_pending(&repo_path, &branch, &tip_sha, false, None, attempt);
+                    if let Some(cb) = on_done.take() {
+                        cb(Ok(()));
+                    }
                     return;
                 }
                 Err(e) => {
@@ -372,11 +390,15 @@ pub fn spawn_ensure_indexed(
             last_err.clone(),
             max,
         );
+        let final_err = last_err.unwrap_or_default();
         tracing::error!(
-            error = %last_err.unwrap_or_default(),
+            error = %final_err,
             attempts = max,
             "spawn_ensure_indexed exhausted retries"
         );
+        if let Some(cb) = on_done.take() {
+            cb(Err(final_err));
+        }
     });
 }
 

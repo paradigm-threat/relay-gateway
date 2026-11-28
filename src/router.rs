@@ -89,6 +89,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/git-pull", post(handlers::post_git_pull))
         .route("/hooks/peer", post(handlers::post_peer_hook))
+        .route("/internal/irc/sync", post(crate::irc_mesh::post_internal_irc_sync))
+        .route("/internal/irc/status", get(crate::irc_mesh::get_internal_irc_status))
         .route("/hooks/park-tls", post(crate::park_tls::post_park_tls_hook))
         .route("/hooks/mesh-event", post(handlers::post_mesh_event))
         .route("/hooks/github/:repo", post(handlers::post_github_hook))

@@ -161,6 +161,11 @@ pub fn notify_peers_blocking(
         debug!("peer notify skipped: RELAY_SYNC_IN_PROGRESS");
         return Vec::new();
     }
+    if crate::irc_mesh::mesh_mode_active() {
+        // Mesh sync is announced on #relay (SYNC); outbound HTTPS fan-out is retired.
+        debug!("peer notify skipped: IRC mesh mode");
+        return Vec::new();
+    }
     let self_host = mesh_role::node_fqdn_normalized().unwrap_or_else(|| "localhost".to_string());
     let notify_mode = if hops_remaining.is_none() {
         origins::initial_notify_mode(git_cfg)
