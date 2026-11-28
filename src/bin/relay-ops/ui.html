@@ -47,6 +47,18 @@
   .autosync.stopped { border-color:#a44; background:#2a1518; }
   .autosync .countdown { font-variant-numeric: tabular-nums; font-weight:650; color:var(--warn); }
   #autoSyncLog { max-height:140px; }
+  #meshLog { max-height:300px; font-size:12px; line-height:1.35; }
+  #meshLog .k-sync { color:#7cc4ff; }
+  #meshLog .k-ack, #meshLog .k-index { color:#66d19e; }
+  #meshLog .k-err, #meshLog .k-error { color:#ff8585; }
+  #meshLog .k-warn { color:var(--warn); }
+  #meshLog .k-ui, #meshLog .k-resync { color:#c9a7ff; }
+  #meshLog .k-manifest, #meshLog .k-hello, #meshLog .k-log, #meshLog .k-info { color:var(--muted); }
+  #meshRepos { font-size:12px; margin:6px 0; }
+  #meshRepos .nodechip { display:inline-block; margin-left:6px; padding:0 6px; border-radius:999px; border:1px solid var(--line); }
+  #meshRepos .nodechip.ack, #meshRepos .nodechip.index { color:#66d19e; border-color:#2d6b4a; }
+  #meshRepos .nodechip.err { color:#ff8585; border-color:#a44; }
+  #meshRepos .nodechip.pending { color:var(--warn); border-color:#6b3a12; }
 </style>
 </head>
 <body>
@@ -68,8 +80,14 @@
     <div id="banner" class="card muted">Loading…</div>
     <div id="nodes"></div>
     <div class="card">
-      <div class="muted">Auto-sync log</div>
-      <pre id="autoSyncLog">—</pre>
+      <div class="row">
+        <strong>#relay Mesh Log</strong>
+        <span id="meshLogState"></span>
+        <button type="button" id="meshResync" title="Ask the publisher to re-announce its manifest; replicas pull over git://">Resync via IRC</button>
+        <button type="button" id="meshNoise" class="filter-chip" title="Show MANIFEST / HELLO anti-entropy lines">Anti-entropy</button>
+      </div>
+      <div id="meshRepos"></div>
+      <pre id="meshLog">—</pre>
     </div>
     <div class="card">
       <div class="muted">Job log</div>
@@ -164,8 +182,45 @@ function autoSyncLog(msg) {
   const ts = new Date().toISOString().slice(11, 19);
   autoSyncLogLines.unshift(`[${ts}] ${msg}`);
   if (autoSyncLogLines.length > 40) autoSyncLogLines.length = 40;
-  const el = $('autoSyncLog');
-  if (el) el.textContent = autoSyncLogLines.join('\n') || '—';
+  // The shared log lives on #relay; mirror operator/auto-sync decisions there (best effort).
+  fetch('/api/irc/log', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ text: msg }) }).catch(() => {});
+  renderMeshLog();
+}
+
+let meshShowNoise = false;
+function shortName(fqdn) { return String(fqdn || '').split('.')[0].toLowerCase(); }
+
+function renderMeshLog() {
+  const ml = snap && snap.mesh_log;
+  const st = $('meshLogState');
+  const pre = $('meshLog');
+  if (!st || !pre) return;
+  if (!ml || !ml.enabled) {
+    st.innerHTML = pill(false, 'IRC log not configured', 'warn');
+    pre.textContent = (ml && ml.last_error) ? ml.last_error + '\n\n' : '';
+    pre.textContent += autoSyncLogLines.join('\n') || '—';
+    $('meshRepos').innerHTML = '';
+    return;
+  }
+  st.innerHTML = pill(ml.connected, ml.connected ? `${esc(ml.channel)} as ${esc(ml.account)}` : 'IRC disconnected', ml.connected ? undefined : 'warn')
+    + (ml.last_error && !ml.connected ? ` <span class="muted">${esc(ml.last_error)}</span>` : '');
+  const nodes = (snap.nodes || []).map(n => shortName(n.fqdn));
+  $('meshRepos').innerHTML = (ml.repos || []).filter(r => r.sha).map(r => {
+    const chips = nodes.filter(n => n !== shortName(r.origin)).map(n => {
+      const s = (r.nodes || {})[n];
+      const cls = s ? s.state : 'pending';
+      const label = s ? (s.state === 'err' ? `${n}: ${esc(s.reason)}` : `${n} ${s.state}`) : `${n} pending`;
+      return `<span class="nodechip ${cls}">${label}</span>`;
+    }).join('');
+    return `<div><code>${esc(r.repo)}@${esc(r.branch)}</code> ${esc(r.sha.slice(0, 7))} <span class="muted">${esc(shortName(r.origin))}</span>${chips}</div>`;
+  }).join('');
+  const lines = (ml.lines || []).filter(l => meshShowNoise || !(l.kind === 'manifest' || l.kind === 'hello'));
+  const stick = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 8;
+  pre.innerHTML = lines.slice(-250).map(l => {
+    const t = (l.time || '').slice(11, 19);
+    return `<span class="k-${esc(l.kind)}">${esc(t)} &lt;${esc(l.nick)}&gt; ${esc(l.text)}</span>`;
+  }).join('\n') || '—';
+  if (stick) pre.scrollTop = pre.scrollHeight;
 }
 
 function autoSyncEnsure(fqdn) {
@@ -354,6 +409,8 @@ async function autoSyncFire(fqdn) {
   render();
   const peer = publisherPeer(fqdn);
   autoSyncLog(`${fqdn}: starting sync` + (peer ? ` (peer ${peer})` : ''));
+  // Nudge the IRC mesh first (replica pulls over git://); the SSH job below stays the fallback.
+  fetch('/api/irc/resync', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ node: shortName(fqdn) }) }).catch(() => {});
   try {
     const body = { kind: 'sync', fqdn };
     if (peer) body.peer = peer;
@@ -565,8 +622,7 @@ function render() {
 
   bindAutoSyncButtons($('nodes'));
 
-  const logEl = $('autoSyncLog');
-  if (logEl) logEl.textContent = autoSyncLogLines.join('\n') || '—';
+  renderMeshLog();
 
   if (!jobs.length) {
     $('job').textContent = '—';
@@ -819,6 +875,11 @@ for (const id of ['filtAll', 'filtUnread', 'filtRead']) {
   };
 }
 
+$('meshResync').onclick = async () => {
+  try { await api('/api/irc/resync', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ node: '*' }) }); setTimeout(() => { void load(); }, 2500); }
+  catch (e) { alert('IRC resync: ' + (e.message || e)); }
+};
+$('meshNoise').onclick = () => { meshShowNoise = !meshShowNoise; $('meshNoise').classList.toggle('on', meshShowNoise); renderMeshLog(); };
 $('refresh').onclick = async () => { await api('/api/refresh', { method:'POST' }); await load(); };
 $('warmAll').onclick = () => job('index-warm', null);
 $('fleetDns').onclick = () => job('fleet-dns', null);

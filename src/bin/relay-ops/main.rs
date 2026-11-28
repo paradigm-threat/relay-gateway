@@ -7,6 +7,7 @@ mod fleet_cmd;
 mod gitlab;
 mod inventory;
 mod irc_bus;
+mod mesh_log;
 mod jobs;
 mod mail;
 mod notify;
@@ -521,7 +522,9 @@ async fn cmd_serve(cfg: &OpsConfig, bind: Option<String>) -> Result<()> {
     let (fleet, source) = gitlab::load_topology(cfg, &url).await?;
     #[cfg(unix)]
     let tray_tx = Some(crate::tray::spawn_with_updates(format!("http://{bind}")));
+    let (mesh_log, mesh_rx) = mesh_log::MeshLog::new(mesh_log::env_creds());
     let app = App {
+        mesh_log: mesh_log.clone(),
         cfg: cfg.clone(),
         gitlab_url: url,
         inner: Arc::new(Mutex::new(Inner {
@@ -536,6 +539,7 @@ async fn cmd_serve(cfg: &OpsConfig, bind: Option<String>) -> Result<()> {
         #[cfg(unix)]
         tray_tx,
     };
+    mesh_log::spawn(app.clone(), mesh_log, mesh_rx);
     serve::serve(app, &bind).await
 }
 

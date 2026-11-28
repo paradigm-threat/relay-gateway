@@ -44,6 +44,7 @@ impl SshCtx<'_> {
         fqdn: &str,
         host_key: HostKeyMode,
         connect_timeout: u32,
+        pre_dest: &[&str],
     ) -> Result<Command> {
         self.require_admin()?;
         let user = self.fleet.ssh_user(fqdn, self.cfg.ssh_user.as_deref());
@@ -67,18 +68,30 @@ impl SshCtx<'_> {
                 c.arg("-o").arg("UpdateHostKeys=no");
             }
         }
+        c.args(pre_dest);
         c.arg(format!("{user}@{fqdn}"));
         Ok(c)
     }
 
     pub fn ssh_base(&self, fqdn: &str) -> Result<Command> {
-        self.ssh_base_opts(fqdn, HostKeyMode::AcceptNew, 20)
+        self.ssh_base_opts(fqdn, HostKeyMode::AcceptNew, 20, &[])
+    }
+
+    /// `ssh -W host:port user@fqdn` — stdin/stdout become a TCP stream to `host:port` as seen from
+    /// the node (used to reach Ergo's loopback-only listener without opening any port).
+    pub fn ssh_stdio_forward(&self, fqdn: &str, target: &str) -> Result<Command> {
+        self.ssh_base_opts(
+            fqdn,
+            HostKeyMode::AcceptNew,
+            15,
+            &["-W", target, "-o", "ServerAliveInterval=30", "-o", "ExitOnForwardFailure=yes"],
+        )
     }
 
     /// Strict host-key check + `/opt/relay` presence. Used to pick Repair vs Reset known_hosts.
     pub fn diagnose(&self, fqdn: &str) -> SshDiag {
         let mut diag = SshDiag::default();
-        let mut c = match self.ssh_base_opts(fqdn, HostKeyMode::Strict, 8) {
+        let mut c = match self.ssh_base_opts(fqdn, HostKeyMode::Strict, 8, &[]) {
             Ok(c) => c,
             Err(_) => return diag,
         };

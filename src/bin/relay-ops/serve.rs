@@ -17,6 +17,7 @@ use tokio::sync::Mutex;
 
 #[derive(Clone)]
 pub struct App {
+    pub mesh_log: Arc<crate::mesh_log::MeshLog>,
     pub cfg: OpsConfig,
     pub gitlab_url: String,
     pub inner: Arc<Mutex<Inner>>,
@@ -54,6 +55,8 @@ struct Snapshot {
     credit: Option<crate::credit::CreditSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
+    /// Unified `#relay` fleet log + derived per-repo mesh state.
+    mesh_log: crate::mesh_log::MeshLogSnapshot,
 }
 
 #[derive(Serialize)]
@@ -236,6 +239,8 @@ pub async fn serve(app: App, bind: &str) -> anyhow::Result<()> {
         .route("/favicon.ico", get(favicon_png))
         .route("/api/snapshot", get(snapshot))
         .route("/api/refresh", post(refresh))
+        .route("/api/irc/resync", post(irc_resync))
+        .route("/api/irc/log", post(irc_log))
         .route("/api/fleet-dns-drop", post(fleet_dns_drop))
         .route("/api/point-dns", post(point_dns))
         .route("/api/repair", post(repair_job))
@@ -304,6 +309,17 @@ async fn snapshot(State(app): State<App>) -> Json<Snapshot> {
             let meta = g.fleet.node(&n.fqdn);
             let node_ip = n.dns.first().map(|s| s.as_str());
             let fleet_dns = meta.map(|m| m.participates_in_fleet_dns()).unwrap_or(true);
+            // Direction awareness: a replica that reported `non_ff_replica_ahead` on #relay is
+            // AHEAD of its publisher — never offer to sync it down.
+            let mut n = n.clone();
+            for d in n.drift.iter_mut() {
+                if d.kind == crate::probe::DriftKind::ReplicaBehind
+                    && app.mesh_log.node_reports_ahead(&n.fqdn, &d.repo, &d.branch)
+                {
+                    d.kind = crate::probe::DriftKind::ReplicaAhead;
+                }
+            }
+            let n = &n;
             let (rec, vis) = crate::recommend::for_node(n, node_ip, fleet_dns);
             NodeJson {
                 fqdn: n.fqdn.clone(),
@@ -365,7 +381,38 @@ async fn snapshot(State(app): State<App>) -> Json<Snapshot> {
         last_error: g.last_error.clone(),
         credit,
         warnings,
+        mesh_log: app.mesh_log.snapshot(400),
     })
+}
+
+#[derive(Deserialize, Default)]
+struct IrcResyncBody {
+    #[serde(default)]
+    node: String,
+}
+
+/// `POST /api/irc/resync` — ask #relay to re-announce manifests (`RESYNC node=…`). Replicas pull
+/// over git:// themselves; relay-ops never executes anything on the nodes for this.
+async fn irc_resync(State(app): State<App>, body: Option<Json<IrcResyncBody>>) -> Response {
+    let node = body.map(|b| b.0.node).unwrap_or_default();
+    match app.mesh_log.resync(&node) {
+        Ok(()) => (StatusCode::ACCEPTED, "RESYNC sent to #relay").into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct IrcLogBody {
+    text: String,
+}
+
+/// `POST /api/irc/log` — append an operator/UI line to the shared `#relay` log.
+async fn irc_log(State(app): State<App>, Json(body): Json<IrcLogBody>) -> Response {
+    let text: String = body.text.chars().take(300).collect();
+    match app.mesh_log.send_text(&format!("ops-ui {text}")) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e).into_response(),
+    }
 }
 
 async fn refresh(State(app): State<App>) -> impl IntoResponse {

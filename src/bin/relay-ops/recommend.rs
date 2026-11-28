@@ -1,6 +1,6 @@
 //! Simple probe → operator message + visible actions (no scenario YAML / brain).
 
-use crate::probe::{NodeProbe, RepoDrift, SyncAnomaly};
+use crate::probe::{DriftKind, NodeProbe, RepoDrift, SyncAnomaly};
 
 #[derive(Debug, Clone)]
 pub struct RecommendInput<'a> {
@@ -88,10 +88,18 @@ pub fn for_node(
     (recommend(&input), vis)
 }
 
+/// Every drifting repo is *ahead* of its publisher (nothing to pull; syncing down is wrong).
+fn only_replica_ahead(input: &RecommendInput<'_>) -> bool {
+    input.missing_repos.is_empty()
+        && !input.drift.is_empty()
+        && input.drift.iter().all(|d| d.kind == DriftKind::ReplicaAhead)
+}
+
 pub fn visible_actions(input: &RecommendInput<'_>) -> VisibleActions {
     VisibleActions {
         point_dns: input.dns_mismatch,
-        sync: !input.missing_repos.is_empty() || !input.drift.is_empty() || !input.sync_ok,
+        sync: !only_replica_ahead(input)
+            && (!input.missing_repos.is_empty() || !input.drift.is_empty() || !input.sync_ok),
         index_warm: !input.index_ok || input.index_stale_count > 0,
         fix_repo_ownership: !input.ownership_bad_repos.is_empty(),
         repair: !input.healthy && input.tcp22,
@@ -134,6 +142,44 @@ pub fn recommend(input: &RecommendInput<'_>) -> Option<Recommendation> {
             blocked: false,
         });
     }
+    if only_replica_ahead(input) {
+        let repos: Vec<String> = input.drift.iter().map(|d| format!("{}@{}", d.repo, d.branch)).collect();
+        return Some(Recommendation {
+            message: format!(
+                "Replica is AHEAD of its publish origin ({}) — do not sync down. Fast-forward the publisher (push / Synchronize pub1) or reconcile; see #relay ERR.",
+                repos.join(", ")
+            ),
+            primary_action: None,
+            scenario_id: None,
+            blocked: true,
+        });
+    }
+    if !input.sync_anomalies.is_empty() {
+        let a = &input.sync_anomalies[0];
+        return Some(Recommendation {
+            message: format!(
+                "Publisher {} is behind ({} {}@{}) — fast-forward the publisher first (Synchronize).",
+                a.publisher_fqdn,
+                a.kind.replace('_', " "),
+                a.repo,
+                a.branch
+            ),
+            primary_action: Some("sync".into()),
+            scenario_id: None,
+            blocked: false,
+        });
+    }
+    if !input.missing_repos.is_empty()
+        || input.drift.iter().any(|d| d.kind != DriftKind::ReplicaAhead)
+        || (!input.sync_ok && !only_replica_ahead(input))
+    {
+        return Some(Recommendation {
+            message: "Git tip / catalog out of sync with publish origin — Synchronize.".into(),
+            primary_action: Some("sync".into()),
+            scenario_id: None,
+            blocked: false,
+        });
+    }
     if !input.ownership_bad_repos.is_empty() {
         return Some(Recommendation {
             message: format!(
@@ -141,14 +187,6 @@ pub fn recommend(input: &RecommendInput<'_>) -> Option<Recommendation> {
                 input.ownership_bad_repos.join(", ")
             ),
             primary_action: Some("fix-repo-ownership".into()),
-            scenario_id: None,
-            blocked: false,
-        });
-    }
-    if !input.missing_repos.is_empty() || !input.drift.is_empty() || !input.sync_ok {
-        return Some(Recommendation {
-            message: "Git tip / catalog out of sync with publish origin — Synchronize.".into(),
-            primary_action: Some("sync".into()),
             scenario_id: None,
             blocked: false,
         });
@@ -203,4 +241,78 @@ pub fn recommend(input: &RecommendInput<'_>) -> Option<Recommendation> {
         });
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base<'a>() -> RecommendInput<'a> {
+        RecommendInput {
+            healthy: true,
+            sync_ok: true,
+            missing_repos: &[],
+            drift: &[],
+            sync_anomalies: &[],
+            dns_mismatch: false,
+            tcp22: true,
+            tcp443: true,
+            https_ok: true,
+            ssh_ok: Some(true),
+            host_key_changed: false,
+            install_present: Some(true),
+            index_ok: true,
+            index_stale_count: 0,
+            index_pending_count: 0,
+            index_errors: &[],
+            unreachable_peers: &[],
+            ownership_bad_repos: &[],
+            park_tls_broken: false,
+        }
+    }
+
+    fn drift(kind: DriftKind) -> RepoDrift {
+        RepoDrift {
+            repo: "r".into(),
+            branch: "main".into(),
+            sha: Some("a".into()),
+            expected_sha: "b".into(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn sync_is_recommended_before_fix_ownership() {
+        let own = vec!["relay-ssr-cache".to_string()];
+        let d = vec![drift(DriftKind::ReplicaBehind)];
+        let mut i = base();
+        i.sync_ok = false;
+        i.drift = &d;
+        i.ownership_bad_repos = &own;
+        let r = recommend(&i).unwrap();
+        assert_eq!(r.primary_action.as_deref(), Some("sync"));
+        assert!(visible_actions(&i).sync && visible_actions(&i).fix_repo_ownership);
+    }
+
+    #[test]
+    fn replica_ahead_never_offers_sync() {
+        let d = vec![drift(DriftKind::ReplicaAhead)];
+        let mut i = base();
+        i.sync_ok = false;
+        i.drift = &d;
+        let r = recommend(&i).unwrap();
+        assert!(r.message.contains("AHEAD"));
+        assert!(r.blocked && r.primary_action.is_none());
+        assert!(!visible_actions(&i).sync);
+    }
+
+    #[test]
+    fn mixed_behind_and_ahead_still_syncs() {
+        let d = vec![drift(DriftKind::ReplicaAhead), drift(DriftKind::ReplicaBehind)];
+        let mut i = base();
+        i.sync_ok = false;
+        i.drift = &d;
+        assert_eq!(recommend(&i).unwrap().primary_action.as_deref(), Some("sync"));
+        assert!(visible_actions(&i).sync);
+    }
 }

@@ -1341,7 +1341,7 @@ mod tests {
     #[test]
     fn sync_remote_fetches_does_not_force_push() {
         assert!(SYNC_REMOTE.contains("relay-startup-catalog-sync.sh"));
-        assert!(SYNC_REMOTE.contains("git --git-dir="));
+        assert!(SYNC_REMOTE.contains("--git-dir=\"$bare\""));
         assert!(SYNC_REMOTE.contains(" fetch "));
         assert!(SYNC_REMOTE.contains("ensure-bare"));
         assert!(SYNC_REMOTE.contains("authorized_repos"));
