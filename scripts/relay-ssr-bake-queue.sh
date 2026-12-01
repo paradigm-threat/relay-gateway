@@ -107,6 +107,25 @@ process_job() {
       fi
     fi
   fi
+  # Refresh same-origin PWA corpus pack (shell + bodies) for this site prefix.
+  if [[ "${RELAY_SSR_OFFLINE_PACK:-1}" == "1" ]]; then
+    local pack_sh prefix site_host pack_out pack_cache
+    pack_sh="${RELAY_SSR_OFFLINE_PACK_SH:-$SCRIPT_DIR/pack-ssr-offline-corpus.sh}"
+    prefix="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("prefix",""))' "$job" 2>/dev/null || true)"
+    pack_cache="${CACHE_WT:-}"
+    if [[ -z "$pack_cache" ]]; then
+      pack_cache="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("cacheWorktree",""))' "$job" 2>/dev/null || true)"
+    fi
+    if [[ -n "$prefix" && -n "$pack_cache" && -x "$pack_sh" ]]; then
+      site_host="$(basename "${prefix%/}")"
+      pack_out="${RELAY_OFFLINE_PACK_ROOT:-/opt/relay/state/offline-packs}/${site_host}"
+      if "$pack_sh" --cache "$pack_cache" --prefix "$prefix" --out "$pack_out"; then
+        echo "[ssr-bake-queue] offline pack ok $pack_out"
+      else
+        echo "[ssr-bake-queue] offline pack failed for $base (non-fatal)" >&2
+      fi
+    fi
+  fi
   mv -f "$job" "$QUEUE_DIR/done/$base"
 }
 

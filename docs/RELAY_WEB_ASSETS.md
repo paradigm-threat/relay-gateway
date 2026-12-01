@@ -56,7 +56,7 @@ parked sites.
 assets/embed.js
 assets/embed.css
 assets/chunk-*.js          # only modules reachable from embed.js
-assets/chat/*.host.js      # mesh LiveChat hosts (from relay-client-web/park-native/chat)
+assets/chat/*.host.js      # legacy LiveChat stubs (prefer Clevertree dock; see RELAY_CHAT.md)
 wasm/relay_runtime_pkg/…
 MANIFEST.json              # profile: embed-no-react + source SHAs
 .relay.yaml                # branchRules + allowedKeys (signed pushes)

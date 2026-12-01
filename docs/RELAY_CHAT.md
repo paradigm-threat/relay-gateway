@@ -1,6 +1,21 @@
-# Relay mesh chat (shared hosts + channel prefixes)
+# Relay mesh chat (IRC-first)
 
-Fleet chat uses one Ergo network (Flashback sidecar) and **shared park-native hosts** published in **`relay-web-assets`** at `assets/chat/*.host.js` (same commit pin as embed.js).
+Fleet chat uses **one Ergo IRC network** on the chat primary (**`pub1.relaygateway.net`**, TLS **`:6697`** + CertFP). Browsers never open IRC TCP; they use thin **HTTPS/WSS adapters** (park same-origin `/chat/*` → chat-edge, or the Clevertree room host).
+
+**Current product UX:** Clevertree Chat room / dock (`clevertree-room.js`, park-native Clevertree overlay).  
+**Legacy:** park-native `LiveChat` / `ChatApp` hosts that spoke `/chat/ws` directly — retired on Paradigm Threat; demoted elsewhere. Prefer Clevertree dock markers (`data-relay-park-native="fb-live-chat"` still mounts the Clevertree path on PT).
+
+**Related:** [`MESH_IRC.md`](./MESH_IRC.md) (ops `#relay` / CertFP), [`RELAY_MESH_NETWORKING_PLAN.md`](./RELAY_MESH_NETWORKING_PLAN.md) (planes), clevertree-chat [`docs/irc-backbone.md`](../../../../clevertree-chat/docs/irc-backbone.md), fan-edits `ops/chat/README.md`.
+
+## Planes (do not mix)
+
+| Plane | SoT | Notes |
+|-------|-----|--------|
+| **Live chat** | Ergo PRIVMSG + **CHATHISTORY** | Durable room history |
+| **Browser fan-out** | chat-edge `/chat/ws` (primary for park sites) | Adapter only; same Ergo underneath |
+| **Search / hydrate read model** | `/chat/api/history` (edge SQLite cache) | Convenience API — not a second write path |
+| **Git tips** | `git fetch` / catalog | IRC `#relay` SYNC only **signals** |
+| **External mirrors** | Slack / Discord (optional) | Never authoritative |
 
 ## Master channel inventory (IaC)
 
@@ -16,28 +31,31 @@ Short **repo prefixes** avoid collisions; sites may join any channel.
 | `ct` | clevertree-site | `#ct` | `#ct-page-*` | — | `#logs-ct` |
 | `pt` | paradigm-threat-files | `#pt` | `#pt-page-*` | `#pt-doc-*` | `#logs-pt` |
 
-**Fleet-wide (not per-repo):** `#relay` (mesh tip / agent notices), `#relay-stats` (light usage heartbeats), `#logs` (**warn/error journal only** — not INFO dumps). Durable Ergo history is chat channels (`#flashback`, `#movie-*`, `#pt-*`, …); ops channels are ephemeral relative to chat. Web traffic/debug stats live on `/api/status` `http` + `/api/rum`, not IRC.
+**Fleet-wide (not per-repo):** `#relay` (mesh tip / agent notices), `#relay-stats` (light usage heartbeats), `#logs` (**warn/error journal only** — not INFO dumps). Durable Ergo history is chat channels (`#flashback`, `#movie-*`, `#pt`, …); ops channels are ephemeral relative to chat. Web traffic/debug stats live on `/api/status` `http` + `/api/rum`, not IRC.
 
-Placeholder attrs:
+Placeholder attrs (Clevertree host mount — not legacy mesh LiveChat UI):
 
 ```html
 <div
   data-relay-park-native="fb-live-chat"
-  data-channel="ct"
-  data-prefix="ct"
-  data-path="/"
-  data-chat-origin="" 
+  data-channel="pt-general"
+  data-prefix="pt"
+  data-title="Open chat"
 ></div>
 ```
 
-- `data-prefix` — short repo id (`fb` / `ct` / `pt`); used when `data-channel` omitted to build `prefix-page-…`
+- `data-prefix` — short repo id (`fb` / `ct` / `pt`)
 - `data-chat-origin` — optional absolute origin for `/chat/api` + WS (default: same-origin; park Caddy proxies `/chat/*` to the chat primary)
 
 ## Publishing hosts
 
-Canonical sources: `relay-client-web/park-native/chat/`.  
-`scripts/publish-web-assets.sh` copies them into `relay-web-assets/assets/chat/` on every embed publish.
+Canonical Clevertree room sources: `clevertree-chat/fronts/room/`.  
+Legacy park-native chat stubs (if still published): `relay-client-web/park-native/chat/` → `relay-web-assets/assets/chat/` via `scripts/publish-web-assets.sh` — treat as **legacy**, not the product room.
 
 ## Etymology
 
-Relay echoes IRC: servers hop messages and heal after netsplits — the same mental model as tip mesh and multi-A edges. Chat is the human/pubsub plane; `POST /hooks/peer` and `relay-ops` probe remain authoritative.
+Relay echoes IRC: servers hop messages and heal after netsplits — the same mental model as tip mesh and multi-A edges. **Chat is the human/pubsub plane on Ergo**; Git tips remain authoritative for objects. HTTPS peer notify is a **legacy** control fallback when IRC mesh is off.
+
+## Mobile and notifications
+
+See clevertree-chat [`docs/mobile-and-notifications.md`](../../../../clevertree-chat/docs/mobile-and-notifications.md): connected = IRC via WSS; **no background IRC polling**; OS push (if ever) = sparse wake + deep link only.

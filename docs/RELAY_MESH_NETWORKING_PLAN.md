@@ -2,12 +2,13 @@
 
 **Status:** design / roadmap — the full **unified** realtime subsystem is not shipped yet. Pieces exist today (**`RELAY_MASTER_PEER_LIST`** → **`POST /api/config` → `peers`**, optional per-repo **Auto-Push** in **`.relay.yaml`** (not required for the target topology), **`RELAY_SYNC_IN_PROGRESS`** loop guard in **`relay-hook-handler`**, and **HTTP fan-out** for **pull / anchor validation failures** — see **`POST /hooks/mesh-event`** below). This document folds those into a single direction: **event-first control plane**, **Git as data plane**, and **mesh-local** control traffic.
 
-**Product decision (settled):**
+**Product decision (settled — IRC-centered, 2026-11):**
 
-- **Mesh network = internal to Relay** — relay-to-relay notify, fetch, validation, and structured events stay on **our** HTTP (and later optional WebSocket/SSE) paths between nodes. We do **not** run an **IRC server** (or similar) for **chat** inside the product.
-- **Human-visible “chat” = optional outbound adapters** — when operators want **#relay-ops**, **Slack**, **Discord**, **Matrix**, etc., the node acts as a **client** (or webhook poster) to **their** existing service. No requirement to self-host chat infra for Relay to function.
-- **Install / update path** — enabling or disabling those adapters, and writing the right **`relay.env`** keys (or sidecar config), should live in **`relay-install.sh`** (packaged as **`install.sh`**) **`install`** / **`update`** flows so defaults stay off until the operator opts in.
-- **Slack / chat is not authoritative** — correctness, sync, and **anti–over-ping** on the mesh **must not** depend on Slack (or any external chat). Chat adapters are **observability**; optional **Slack-side** dedup (e.g. **`conversations.history`**) only reduces duplicate **human** notifications. **Internal** mesh discipline uses **Git-addressed dedup** and the envelope rules in **§ Mesh anti–over-ping strategy** below.
+- **Product chat + mesh control events use Ergo IRC** — fleet Ergo on **`pub1:6697`** (TLS + CertFP) is the realtime spine for human rooms (`#pt`, `#flashback`, …) and for ops channels (`#relay`, `#logs`). See **[`MESH_IRC.md`](./MESH_IRC.md)** and **[`RELAY_CHAT.md`](./RELAY_CHAT.md)**. Browsers never open IRC TCP; they use thin **HTTPS/WSS adapters** (chat-edge `/chat/ws`, Clevertree room host) that speak Ergo underneath.
+- **Git remains the object plane** — packfiles and tips still move over **`git fetch` / `git push`**. IRC (and legacy HTTP peer notify) only **signals** tip changes; it does not carry Git objects. **`RELAY_IRC_MESH=1`** is the preferred control path; **`POST /hooks/peer`** remains a **legacy fallback**.
+- **Slack / Discord / foreign IRC = optional human mirrors** — outbound adapters for operators who already live elsewhere. They are **not** authoritative for sync, chat history, or anti–over-ping.
+- **Install / update path** — Ergo/chat-edge/irc-agent and CertFP mesh clients are fleet features (`fan-edits/ops/chat`, **`ensure-irc-mesh-certs.sh`**). Optional Slack/Discord keys stay **off** until the operator opts in via **`relay-install.sh`**.
+- **Slack / external chat is not authoritative** — correctness, sync, and **anti–over-ping** on the mesh **must not** depend on Slack. Internal discipline uses **Git-addressed dedup**, IRC `#relay` SYNC envelopes, and the rules in **§ Mesh anti–over-ping strategy** below.
 - **Master vs edge (terminology)** — a **master** is a designated backbone node (**`RELAY_MASTER_PEER_LIST`**). An **edge** is any other **non-master** Relay server. **Data plane (Git)** is separate: **masters still accept pushes and updates from edges and other clients** the same way **any Git server** can — subject to normal **`.relay.yaml`**, **hooks**, **anchors**, and catalog policy — without requiring the pusher to be a master.
 - **Master peer network (secure zone)** — **only masters** hold **system-level** credentials for **full** mesh **control-plane** features (inter-master **`POST /hooks/peer`**, **`POST /hooks/mesh-event`** fan-out, and other privileged **HTTP** mesh operations). **Edges** are outside that zone for those secrets and **do not send mesh control events to masters** (**one-way** master → edge for realtime server events for now). **Future:** limited **non-auth** or edge-originated commands **may** be enabled later; not part of the current target.
 - **Transport between masters** — inter-master control traffic should use **TLS** with **mutual TLS (mTLS)** — see **§ Transport: HTTP vs TLS vs mTLS**.
@@ -107,39 +108,42 @@ Receivers apply in order: **auth OK** → **SHA already local?** skip fetch and 
 
 ---
 
-## Internal mesh vs external “chat” (channel metaphor)
+## Internal mesh vs product chat vs external mirrors
 
-**IRC-style *organization*** (topics, many subscribers, fan-out) is still a useful **mental model** for **routing keys** inside our payloads (e.g. **`RELAY_MESH_EVENT_CHANNEL`**, future **`channel`** in JSON). That does **not** mean we speak the **IRC wire protocol** on the mesh.
+Three layers (do not collapse them):
+
+| Layer | Transport | Role |
+|-------|-----------|------|
+| **Product chat** | Ergo IRC (`#pt`, `#flashback`, …) + browser **WSS adapters** | Human rooms; CHATHISTORY is durable SoT |
+| **Mesh control** | Ergo `#relay` / `#logs` when **`RELAY_IRC_MESH=1`**; else legacy **`POST /hooks/peer`** | Tip / validation **signals** only |
+| **External mirrors** | Slack / Discord / foreign IRC (optional) | Operator visibility; never authoritative |
 
 ### A — Internal mesh (relay ↔ relay)
 
-Traffic between relays uses **Relay-owned** mechanisms:
-
-- **Direction (target):** **masters** originate **control-plane** mesh HTTP to **other masters** and **out** to **edges** (events, notify). **Edges do not** call masters’ privileged mesh ingest (**`POST /hooks/mesh-event`** / peer-hook–class paths) to “report up”; **one-way** for now. **Future:** optional **non-auth** or limited edge→master commands **may** be added.
-- **Today:** **`POST /hooks/peer`**, **`POST /hooks/mesh-event`**, **`POST /git-pull`**, **`git://`** data plane, shared secrets (**`RELAY_PEER_SECRET`**, **`RELAY_MESH_EVENT_*`**). Anti–over-ping follows **§ Mesh anti–over-ping strategy** ( **`new_sha`** idempotency today; **`via` / hops** when we add forwarded tip events). **Inter-master** paths should move to **HTTPS + mTLS** when wired (**§ Transport**).
-- **Future (optional):** **WebSocket** or **SSE** for edge **subscription** to master event streams — still **not** IRC.
-
-**Inbound listener** for *other relays* (Mode 2 / master hub below) remains in scope for **mesh event subscribers only**, not for arbitrary public chat.
+- **Preferred:** IRC `#relay` SYNC / HELLO / RESYNC via CertFP clients (**[`MESH_IRC.md`](./MESH_IRC.md)**). Edges receive events; Git objects still move with **`git fetch`**.
+- **Legacy fallback:** **`POST /hooks/peer`**, **`POST /hooks/mesh-event`**, **`POST /git-pull`**, shared secrets (**`RELAY_PEER_SECRET`**, **`RELAY_MESH_EVENT_*`**). Anti–over-ping follows **§ Mesh anti–over-ping strategy**.
+- **Direction (target):** **masters** originate control events **out** to **edges**. **Edges do not** drive privileged mesh ingest **up** to masters (**one-way** for now).
+- Web traffic + RUM stay on HTTP (`/api/status`, `/api/rum`) — not IRC.
 
 ### B — External notify (optional, install-script–gated)
 
-For **humans** in **Slack / IRC / Discord / Matrix / …**:
+For **humans** who already live in **Slack / Discord / a company IRC net**:
 
-- Relay runs **outbound** logic only: **webhook POST**, **IRC client** to **their** network, **Slack/Discord bot APIs**, etc.
-- **Credentials and toggles** live in env (or a small sidecar config) and are **documented and optionally prompted** in **`relay-install.sh`** **`install`** / **`update`** so production nodes stay minimal by default.
-- **`RELAY_MESH_EVENT_CHANNEL`** (and similar) remain **hints** for those adapters (e.g. target **#relay-ops**), not a promise that Relay hosts that channel.
+- Relay may **mirror** selected ops events outbound (webhook / bot).
+- **Credentials and toggles** stay **off** by default in **`relay-install.sh`**.
+- **`RELAY_MESH_EVENT_CHANNEL`** remains a routing **hint** for those adapters — not a second chat SoT.
 
 ### Mode 1 — Mesh: find a peer and **monitor** events
 
 On startup (or periodically), the node may **discover** peers via **`RELAY_MASTER_PEER_LIST`** (and/or DNS SRV / well-known URL — TBD), then attach using **Relay’s** protocol (HTTP today; WebSocket/SSE later).
 
-### Mode 2 — Mesh: **inbound** subscriber socket (relays / tooling only)
+### Mode 2 — Mesh: **inbound** subscriber (relays / tooling only)
 
-If policy says **“be a hub,”** the node may accept **inbound** connections for **mesh event subscribers** (other relays, authorized automation). Same **Relay** framing as above — **not** a public IRC service.
+If policy says **“be a hub,”** the node may accept **inbound** mesh-control subscribers (other relays, authorized automation) over IRC CertFP and/or legacy HTTP. That is **not** the same as the public product-chat room UI (browsers still use WSS adapters).
 
 ### Mode 3 — **Master** relays
 
-**Designated masters** form the **master peer network** (**§ Master peer network and secure zone**): they hold **system-level** mesh credentials, sync/notify **with each other** (**TLS + mTLS** target), and fan **events** to **edges**. They **still** accept **Git** from **edges** and other clients per normal policy. **Master ≠ chat server.**
+**Designated masters** form the **master peer network** (**§ Master peer network and secure zone**): they hold **system-level** mesh credentials, sync/notify **with each other** (**TLS + mTLS** / CertFP IRC target), and fan **events** to **edges**. They **still** accept **Git** from **edges** and other clients per normal policy. **Masters host Ergo on the chat primary (`pub1`); mesh peers are edge-only for `/chat/*`.**
 
 ### Env configuration (conceptual)
 
@@ -233,13 +237,11 @@ Relay mesh control messages today are often described as “**HTTP**” because 
 
 That is exactly the **decouple “who knows” from “who transfers objects”** pattern. The **target** topology does **not** require **Auto-Push**: **edges** receive **realtime events from masters** and **`git fetch`** from the same (or catalog) upstream when local repos are behind. **Per-repo Auto-Push** (**`originList`**) remains **optional** shipped behavior for operators who want **git-push** hot-standby sync without waiting for pull.
 
-### B. Does the same design enable **realtime IRC-style chat**?
+### B. Does the same design enable **realtime product chat**?
 
-**Human chat is out of scope for the mesh transport.** Mesh events stay **operations-focused** (tips, validation failures, policy).
+**Yes — on Ergo, as a separate plane from Git.** Human rooms and ops channels share the **same Ergo network** but **not** the Git data plane: chat PRIVMSG / CHATHISTORY never carry packfiles, and tip SYNC on `#relay` only **triggers** `git fetch`.
 
-For **operator visibility**, we **forward selected events** to **existing** chat systems as **optional outbound clients** (see **External notify** above). That avoids running a **chat server** inside Relay while still allowing **#relay-ops**-style workflows where the team already lives (Slack, IRC company net, etc.).
-
-If we ever add **in-product** chat, it should remain a **separate** feature with its own policy — not mixed into the **mesh** control plane.
+Browser clients use **WSS adapters** (chat-edge / Clevertree host), not raw IRC TCP. Slack/Discord remain **optional mirrors** for operators who do not live in IRC.
 
 ### C. Does the mesh depend on Slack (or chat) for dedup or sync?
 
@@ -270,9 +272,11 @@ If we ever add **in-product** chat, it should remain a **separate** feature with
 | **`POST /hooks/peer` notify → `git fetch` from `git://peer:port/repo.git`** | **Shipped** — header **`X-Relay-Peer-Secret`** = **`RELAY_PEER_SECRET`**; when **`RELAY_MASTER_PEER_LIST`** is non-empty, **`peer`** in the JSON body must match a list entry. Optional **`new_sha`**: skip fetch if the branch tip already equals that commit. |
 | **Mesh HTTP events (`pull_validation_failed`)** | **Shipped (minimal)** — on validation failure after ingest, the node **POSTs** to each peer’s **`POST /hooks/mesh-event`** (excluding self). **Target:** only **masters** originate such fan-out **to** **edges** / other masters; **edges** do **not** POST **up** to masters (**§ Master peer network**). **Today** any node with the secret may fan out — see **§ Plan tensions**. **Auth:** **`x-relay-mesh-secret`** vs **`RELAY_MESH_EVENT_SECRET`** / **`RELAY_PEER_SECRET`**; **targets:** **`RELAY_MESH_EVENT_URLS`** or **`RELAY_MASTER_PEER_LIST`**-derived URLs + **`RELAY_MESH_EVENT_SCHEME`**. Optional **`RELAY_MESH_EVENT_CHANNEL`** is a routing hint for adapters. |
 | **Tip-change mesh notify + envelope (`via`, `hops_remaining`, `origin`)** | **Not shipped** — strategy and target fields documented in **§ Mesh anti–over-ping strategy** and **§ Target event envelope**. |
-| **Unified internal event protocol (WebSocket/SSE between relays)** | **Not shipped** |
+| **IRC mesh control (`RELAY_IRC_MESH`, `#relay` SYNC, CertFP `:6697`)** | **Shipped** — see **[`MESH_IRC.md`](./MESH_IRC.md)**; preferred over HTTP peer fan-out |
+| **Product chat (Ergo + chat-edge WSS + Clevertree bridge)** | **Shipped** — see **[`RELAY_CHAT.md`](./RELAY_CHAT.md)** |
+| **Unified internal event protocol (extra WebSocket/SSE between relays)** | **Deferred** — IRC `#relay` covers the need; HTTP peer remains fallback |
 | **Optional outbound notify (Slack Incoming Webhook + ops events)** | **Shipped (minimal)** — **`RELAY_NOTIFY_SLACK_WEBHOOK_URL`** drives **human** notifications (validation failures, **`commit_update`**, startup, hook errors, etc.); optional Slack **history** dedup for **`commit_update`** only (**`RELAY_SLACK_BOT_TOKEN`**, **`RELAY_SLACK_DEDUP_CHANNEL_ID`**). **Not** used by the mesh control plane (see **`docs/SLACK_MESH_NOTIFY.md`**). **`relay-install.sh`** prompts are **not** added yet (env-only). |
-| **Optional outbound notify (IRC client, Discord, …)** | **Not shipped** |
+| **Optional outbound notify (Discord / foreign IRC, …)** | **Not shipped** |
 | **WebRTC signaling + DataChannel for events** | **Not shipped** (low priority vs mesh HTTP/WebSocket) |
 | **Master-only inbound listener flag** (mesh subscribers) | **Not shipped** |
 | **Master-tier mesh auth** (`RELAY_MASTER_MESH_SECRET`, master vs **edge** role, **edge** does not publish mesh HTTP; strict master ingest when master secret set) | **Shipped (minimal)** — **`src/mesh_role.rs`**, **`mesh_events`**, **`peer_hook`**; **mTLS** still external |

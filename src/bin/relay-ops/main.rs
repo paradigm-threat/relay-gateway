@@ -10,6 +10,7 @@ mod irc_bus;
 mod mesh_log;
 mod jobs;
 mod mail;
+mod mail_irc;
 mod notify;
 mod probe;
 mod recommend;
@@ -534,6 +535,9 @@ async fn cmd_serve(cfg: &OpsConfig, bind: Option<String>) -> Result<()> {
             ingress: None,
             live_peers: Vec::new(),
             last_error: None,
+            #[cfg(unix)]
+            last_tray: None,
+            inbox_unread: 0,
         })),
         jobs: jobs::Jobs::default(),
         #[cfg(unix)]
@@ -596,7 +600,7 @@ fn install_service(cfg: &OpsConfig) -> Result<()> {
             #[cfg(unix)]
             {
                 let p = dir.join("relay-ops.png");
-                let _ = crate::tray::write_png_size(&p, size, false);
+                let _ = crate::tray::write_png_size(&p, size, false, false);
             }
         }
 

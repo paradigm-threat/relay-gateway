@@ -737,7 +737,7 @@ install_binaries() {
     cp -f "$SCRIPT_DIR/relay-reconcile.sh" "$INSTALL/bin/relay-reconcile.sh"
   fi
   [[ -f "$INSTALL/bin/relay-reconcile.sh" ]] && chmod +x "$INSTALL/bin/relay-reconcile.sh"
-  for _ssr_script in relay-ssr-bake.py relay-ssr-bake-queue.sh init-relay-ssr-cache.sh linode-cutover-checklist.sh; do
+  for _ssr_script in relay-ssr-bake.py relay-ssr-bake-queue.sh pack-ssr-offline-corpus.sh init-relay-ssr-cache.sh linode-cutover-checklist.sh; do
     if [[ -f "$src/$_ssr_script" ]]; then
       _copy_bin_if_needed "$src/$_ssr_script" "$INSTALL/bin/$_ssr_script"
     elif [[ -f "$SCRIPT_DIR/$_ssr_script" ]]; then

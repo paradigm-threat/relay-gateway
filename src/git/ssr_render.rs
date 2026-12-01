@@ -154,6 +154,13 @@ pub fn ssr_render_and_qa(
             route_class: route,
         },
     ) {
+        if let Ok(dir) = std::env::var("RELAY_SSR_DUMP_FAIL_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("fail.html"), &out.html);
+            let _ = std::fs::write(dir.join("fail.body.html"), &out.body_html);
+            let _ = std::fs::write(dir.join("fail.reason.txt"), &e.reason);
+        }
         return Err(SsrRenderError {
             path: initial.clone(),
             reason: e.reason,

@@ -105,6 +105,14 @@ pub async fn handle_get_file(
     }
     let normalized_path = decoded.trim_start_matches('/').to_string();
 
+    if git::offline_ssr_pack::is_offline_ssr_pack_path(&normalized_path) {
+        if let Some(resp) =
+            git::offline_ssr_pack::try_serve_offline_ssr_pack(&state, &repo_name, &normalized_path)
+        {
+            return resp;
+        }
+    }
+
     let qmap = query.as_ref().map(|q| &q.0);
 
     if transpiler::helpers::should_transpile_request(&headers, &query)

@@ -6,6 +6,11 @@ use std::sync::OnceLock;
 pub struct OpsTray {
     pub ui_url: String,
     pub unhealthy: usize,
+    /// Unread messages in the fleet Maildir inbox (any count → blue tray dot).
+    pub inbox_unread: usize,
+    pub inbox_total: usize,
+    /// Per recipient-domain “box” counts for the tray menu.
+    pub inbox_boxes: Vec<TrayInboxBox>,
     pub down: usize,
     pub sync: usize,
     pub index_stale: usize,
@@ -19,10 +24,13 @@ pub struct OpsTray {
 
 impl OpsTray {
     pub fn new(ui_url: String) -> Self {
-        let (icon_path, attention_icon_path) = ensure_tray_icon_files();
+        let (icon_path, attention_icon_path) = ensure_tray_icon_files(false, false);
         Self {
             ui_url,
             unhealthy: 0,
+            inbox_unread: 0,
+            inbox_total: 0,
+            inbox_boxes: Vec::new(),
             down: 0,
             sync: 0,
             index_stale: 0,
@@ -33,6 +41,14 @@ impl OpsTray {
             icon_path,
             attention_icon_path,
         }
+    }
+
+    fn error_dot(&self) -> bool {
+        self.unhealthy > 0
+    }
+
+    fn inbox_dot(&self) -> bool {
+        self.inbox_unread > 0
     }
 }
 
@@ -50,7 +66,9 @@ impl ksni::Tray for OpsTray {
     }
 
     fn status(&self) -> ksni::Status {
-        if self.unhealthy > 0 {
+        // Either fleet trouble or unread mail should raise attention; both
+        // pixmap hooks draw the same composite so red+blue can coexist.
+        if self.error_dot() || self.inbox_dot() {
             ksni::Status::NeedsAttention
         } else {
             ksni::Status::Active
@@ -66,11 +84,11 @@ impl ksni::Tray for OpsTray {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        pixmaps(false)
+        pixmaps(self.error_dot(), self.inbox_dot())
     }
 
     fn attention_icon_pixmap(&self) -> Vec<Icon> {
-        pixmaps(true)
+        pixmaps(self.error_dot(), self.inbox_dot())
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -83,7 +101,12 @@ impl ksni::Tray for OpsTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        open_ui(&self.ui_url);
+        // Prefer Inbox when there is unread mail; otherwise fleet overview.
+        if self.inbox_unread > 0 {
+            open_ui(&inbox_url(&self.ui_url, None));
+        } else {
+            open_ui(&self.ui_url);
+        }
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -98,12 +121,59 @@ impl ksni::Tray for OpsTray {
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: headline(self.down, self.nodes, self.sync, self.index_stale, &self.mode),
+                label: headline(
+                    self.down,
+                    self.nodes,
+                    self.sync,
+                    self.index_stale,
+                    self.inbox_unread,
+                    &self.mode,
+                ),
                 enabled: false,
                 ..Default::default()
             }
             .into(),
+            MenuItem::Separator,
         ];
+
+        // Inbox section — always listed; per-domain rows deep-link into the UI.
+        {
+            let inbox_home = inbox_url(&self.ui_url, None);
+            let unread = self.inbox_unread;
+            let total = self.inbox_total;
+            items.push(
+                StandardItem {
+                    label: if total == 0 {
+                        "Inbox  (empty)".into()
+                    } else if unread > 0 {
+                        format!("Inbox  {unread} unread · {total} total")
+                    } else {
+                        format!("Inbox  {total} total")
+                    },
+                    activate: Box::new(move |_| open_ui(&inbox_home)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            for b in &self.inbox_boxes {
+                let link = inbox_url(&self.ui_url, Some(&b.domain));
+                let label = if b.unread > 0 {
+                    format!("  {}  {} unread · {} total", b.domain, b.unread, b.total)
+                } else {
+                    format!("  {}  {} total", b.domain, b.total)
+                };
+                items.push(
+                    StandardItem {
+                        label,
+                        activate: Box::new(move |_| open_ui(&link)),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            items.push(MenuItem::Separator);
+        }
+
         for line in &self.lines {
             let url = self.ui_url.clone();
             items.push(
@@ -137,6 +207,24 @@ fn open_ui(url: &str) {
     let _ = Command::new("xdg-open").arg(url).spawn();
 }
 
+/// Deep-link into Fleet UI Inbox (`#inbox` or `#inbox/<domain>`).
+fn inbox_url(base: &str, domain: Option<&str>) -> String {
+    let root = base.trim_end_matches('/');
+    match domain {
+        Some(d) if !d.is_empty() && d != "all" => {
+            let enc: String = d
+                .chars()
+                .map(|c| match c {
+                    'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '.' | '_' | '~' => c.to_string(),
+                    _ => format!("%{:02X}", c as u8),
+                })
+                .collect();
+            format!("{root}/#inbox/{enc}")
+        }
+        _ => format!("{root}/#inbox"),
+    }
+}
+
 /// Stop the user service when we were started by systemd; otherwise exit the process.
 /// `systemctl stop` is `--no-block` so we do not deadlock waiting for our own SIGTERM.
 fn request_quit() {
@@ -155,21 +243,21 @@ const RELAY_ICON_PNG: &[u8] = include_bytes!("../../../media/icon.png");
 
 const TRAY_SIZES: [u32; 2] = [32, 48];
 
-pub fn pixmaps(attention: bool) -> Vec<Icon> {
+pub fn pixmaps(error: bool, inbox: bool) -> Vec<Icon> {
     TRAY_SIZES
         .iter()
-        .map(|&n| pixmap_size(n, attention))
+        .map(|&n| pixmap_size(n, error, inbox))
         .collect()
 }
 
-/// 32×32 ARGB32 Relay icon. `attention` draws the red status dot.
+/// 32×32 ARGB32 Relay icon. Independent dots: red = fleet error, blue = unread inbox.
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn pixmap(attention: bool) -> Icon {
-    pixmap_size(32, attention)
+pub fn pixmap(error: bool, inbox: bool) -> Icon {
+    pixmap_size(32, error, inbox)
 }
 
-fn pixmap_size(n: u32, attention: bool) -> Icon {
-    let img = scaled_icon(n, attention);
+fn pixmap_size(n: u32, error: bool, inbox: bool) -> Icon {
+    let img = scaled_icon(n, error, inbox);
     let mut data = vec![0u8; (n * n * 4) as usize];
     for y in 0..n {
         for x in 0..n {
@@ -223,7 +311,7 @@ fn crop_to_glyph(img: &image::RgbaImage) -> image::RgbaImage {
     image::imageops::crop_imm(img, x0, y0, x1 - x0, y1 - y0).to_image()
 }
 
-fn scaled_icon(n: u32, attention: bool) -> image::RgbaImage {
+fn scaled_icon(n: u32, error: bool, inbox: bool) -> image::RgbaImage {
     let src = source_rgba();
     let (w, h) = src.dimensions();
     let inner = (n * 7 / 8).max(1);
@@ -235,8 +323,12 @@ fn scaled_icon(n: u32, attention: bool) -> image::RgbaImage {
     let ox = i64::from((n - nw) / 2);
     let oy = i64::from((n - nh) / 2);
     image::imageops::overlay(&mut img, &resized, ox, oy);
-    if attention {
-        overlay_attention_dot(&mut img);
+    // Corners: blue inbox (top-right) + red error (bottom-right) can both show.
+    if inbox {
+        overlay_status_dot(&mut img, DotCorner::TopRight, [64, 140, 255, 255]);
+    }
+    if error {
+        overlay_status_dot(&mut img, DotCorner::BottomRight, [220, 40, 40, 255]);
     }
     img
 }
@@ -245,15 +337,18 @@ fn tray_icon_dir() -> Option<PathBuf> {
     dirs::data_local_dir().map(|d| d.join("relay-ops"))
 }
 
-fn ensure_tray_icon_files() -> (String, String) {
+fn ensure_tray_icon_files(error: bool, inbox: bool) -> (String, String) {
     let Some(dir) = tray_icon_dir() else {
         return (String::new(), String::new());
     };
     let _ = std::fs::create_dir_all(&dir);
     let normal = dir.join("tray.png");
     let attention = dir.join("tray-attention.png");
-    let _ = scaled_icon(64, false).save(&normal);
-    let _ = scaled_icon(64, true).save(&attention);
+    // Active hosts use tray.png; NeedsAttention uses tray-attention.png.
+    // Keep both files in sync with the current composite so red+blue survive
+    // the Active ↔ NeedsAttention flip.
+    let _ = scaled_icon(64, error, inbox).save(&normal);
+    let _ = scaled_icon(64, error, inbox).save(&attention);
     (path_if_file(&normal), path_if_file(&attention))
 }
 
@@ -274,26 +369,40 @@ fn punch_black(img: &mut image::RgbaImage) {
     }
 }
 
-fn overlay_attention_dot(img: &mut image::RgbaImage) {
+#[derive(Clone, Copy)]
+enum DotCorner {
+    TopRight,
+    BottomRight,
+}
+
+fn overlay_status_dot(img: &mut image::RgbaImage, corner: DotCorner, rgba: [u8; 4]) {
     let w = img.width() as i32;
     let h = img.height() as i32;
     let r = (w.min(h) / 6).max(3);
     let cx = w - r - 1;
-    let cy = h - r - 1;
+    let cy = match corner {
+        DotCorner::TopRight => r + 1,
+        DotCorner::BottomRight => h - r - 1,
+    };
     for y in 0..h {
         for x in 0..w {
             let dx = x - cx;
             let dy = y - cy;
             if dx * dx + dy * dy <= r * r {
-                img.put_pixel(x as u32, y as u32, image::Rgba([220, 40, 40, 255]));
+                img.put_pixel(x as u32, y as u32, image::Rgba(rgba));
             }
         }
     }
 }
 
+pub type TrayInboxBox = crate::mail::InboxBox;
+
 #[derive(Clone, Debug, Default)]
 pub struct TrayView {
     pub unhealthy: usize,
+    pub inbox_unread: usize,
+    pub inbox_total: usize,
+    pub inbox_boxes: Vec<TrayInboxBox>,
     pub down: usize,
     pub sync: usize,
     pub index_stale: usize,
@@ -303,8 +412,15 @@ pub struct TrayView {
     pub lines: Vec<String>,
 }
 
-pub fn headline(down: usize, nodes: usize, sync: usize, index_stale: usize, mode: &str) -> String {
-    if nodes == 0 {
+pub fn headline(
+    down: usize,
+    nodes: usize,
+    sync: usize,
+    index_stale: usize,
+    inbox_unread: usize,
+    mode: &str,
+) -> String {
+    let base = if nodes == 0 {
         format!("{mode}  starting…")
     } else if down == 0 && sync == 0 && index_stale == 0 {
         format!("{mode}  {nodes} up")
@@ -331,6 +447,11 @@ pub fn headline(down: usize, nodes: usize, sync: usize, index_stale: usize, mode
             "{mode}  {down} / {nodes} down  ·  {}",
             bits.join(" · ")
         )
+    };
+    if inbox_unread > 0 {
+        format!("{base}  ·  {inbox_unread} inbox")
+    } else {
+        base
     }
 }
 
@@ -430,6 +551,9 @@ pub fn spawn_with_updates(ui_url: String) -> tokio::sync::mpsc::UnboundedSender<
             handle
                 .update(|t| {
                     t.unhealthy = view.unhealthy;
+                    t.inbox_unread = view.inbox_unread;
+                    t.inbox_total = view.inbox_total;
+                    t.inbox_boxes = view.inbox_boxes.clone();
                     t.down = view.down;
                     t.sync = view.sync;
                     t.index_stale = view.index_stale;
@@ -437,6 +561,10 @@ pub fn spawn_with_updates(ui_url: String) -> tokio::sync::mpsc::UnboundedSender<
                     t.summary = view.summary.clone();
                     t.mode = view.mode.clone();
                     t.lines = view.lines.clone();
+                    let (icon, attention) =
+                        ensure_tray_icon_files(t.error_dot(), t.inbox_dot());
+                    t.icon_path = icon;
+                    t.attention_icon_path = attention;
                 })
                 .await;
         }
@@ -456,11 +584,17 @@ async fn spawn(ui_url: &str) -> Option<Handle<OpsTray>> {
 }
 
 pub fn write_png(path: &std::path::Path, attention: bool) -> anyhow::Result<()> {
-    write_png_size(path, 128, attention)
+    // Desktop entry / hicolor install: attention ⇒ red error dot only.
+    write_png_size(path, 128, attention, false)
 }
 
-pub fn write_png_size(path: &std::path::Path, size: u32, attention: bool) -> anyhow::Result<()> {
-    scaled_icon(size, attention).save(path)?;
+pub fn write_png_size(
+    path: &std::path::Path,
+    size: u32,
+    error: bool,
+    inbox: bool,
+) -> anyhow::Result<()> {
+    scaled_icon(size, error, inbox).save(path)?;
     Ok(())
 }
 
@@ -470,7 +604,7 @@ mod tests {
 
     #[test]
     fn pixmap_is_32_argb() {
-        let p = pixmap(true);
+        let p = pixmap(true, false);
         assert_eq!(p.width, 32);
         assert_eq!(p.data.len(), 32 * 32 * 4);
         assert!(p.data.iter().any(|&b| b != 0));
@@ -478,7 +612,7 @@ mod tests {
 
     #[test]
     fn pixmap_uses_teal_relay_mark() {
-        let p = pixmap(false);
+        let p = pixmap(false, false);
         let mut teal = 0u32;
         let mut opaque = 0u32;
         for chunk in p.data.chunks_exact(4) {
@@ -501,9 +635,30 @@ mod tests {
     }
 
     #[test]
+    fn pixmap_can_show_error_and_inbox_dots() {
+        let p = pixmap(true, true);
+        let mut red = 0u32;
+        let mut blue = 0u32;
+        for chunk in p.data.chunks_exact(4) {
+            let (a, r, g, b) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+            if a < 200 {
+                continue;
+            }
+            if r > 180 && g < 80 && b < 80 {
+                red += 1;
+            }
+            if b > 180 && r < 120 && g < 180 {
+                blue += 1;
+            }
+        }
+        assert!(red > 5, "expected red error dot pixels, got {red}");
+        assert!(blue > 5, "expected blue inbox dot pixels, got {blue}");
+    }
+
+    #[test]
     fn writes_readable_preview() {
         let path = std::env::temp_dir().join("relay-ops-tray-64.png");
-        scaled_icon(64, false).save(&path).unwrap();
+        scaled_icon(64, false, false).save(&path).unwrap();
         assert!(path.metadata().unwrap().len() > 200);
     }
 
@@ -522,8 +677,15 @@ mod tests {
 
     #[test]
     fn headline_all_up() {
-        assert_eq!(headline(0, 3, 0, 0, "Admin"), "Admin  3 up");
-        assert_eq!(headline(1, 3, 0, 0, "Observer"), "Observer  1 / 3 down");
-        assert_eq!(headline(0, 3, 1, 0, "Admin"), "Admin  3 up  ·  1 sync");
+        assert_eq!(headline(0, 3, 0, 0, 0, "Admin"), "Admin  3 up");
+        assert_eq!(
+            headline(1, 3, 0, 0, 0, "Observer"),
+            "Observer  1 / 3 down"
+        );
+        assert_eq!(headline(0, 3, 1, 0, 0, "Admin"), "Admin  3 up  ·  1 sync");
+        assert_eq!(
+            headline(0, 3, 0, 0, 2, "Admin"),
+            "Admin  3 up  ·  2 inbox"
+        );
     }
 }

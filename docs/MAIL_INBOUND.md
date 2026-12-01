@@ -87,7 +87,41 @@ cargo build --release --bin relay-ops
 
 Config: [`ops/fleet.json`](../ops/fleet.json) `mail.host` / `mail.maildir`, or env `RELAY_OPS_MAIL_HOST` / `RELAY_OPS_MAIL_MAILDIR`.
 
-APIs: `GET /api/mail/list`, `GET /api/mail/message?id=…` (**opening marks read**: Maildir `new/` → `cur/`), `POST /api/mail/mark-read` `{"id":"…"}` (idempotent; also applied automatically when a message is opened in the Inbox UI).
+APIs: `GET /api/mail/list`, `GET /api/mail/message?id=…` (**opening marks read**: Maildir `new/` → `cur/`), `POST /api/mail/mark-read` `{"id":"…"}` (idempotent; also applied automatically when a message is opened in the Inbox UI), `POST /api/mail/mark-read-all` (moves every `new/` message to `cur/`; Inbox **Mark all read**).
+
+### IRC DM (realtime, laptop `relay-ops`)
+
+When local **relay-ops** is up (tray / user systemd) and joined to Ergo as account `relay-ops`, it can push **new-mail metadata** and accept **inbox commands** over a private query to your SASL account — not `#relay` / `#logs`.
+
+Enable in `~/.config/relay-ops/irc.env` (loaded by the user unit drop-in):
+
+```bash
+RELAY_OPS_MAIL_IRC=1
+RELAY_OPS_MAIL_IRC_ACCOUNT=clevertree   # SASL account that may receive/notify + run !mail
+# RELAY_OPS_MAIL_IRC_NICK=clevertree    # optional PRIVMSG target; defaults to account / learned nick
+```
+
+| Behavior | Detail |
+|----------|--------|
+| Notify | One line per *newly seen* Maildir id (dedup in `~/.local/state/relay-ops/mail-irc-seen.json`). First poll seeds without flooding; optional digest `MAIL: N unread across B boxes`. |
+| Format | `MAIL new [clevertree.net] from=… subj=… id=d7335ada` (`id` = short hash; map lives in relay-ops) |
+| Commands (DM only) | `!mail help` · `!mail list [box]` · `!mail latest [box]` · `!mail read <id>` · `!mail mark <id>` · `!mail markall` |
+| Auth | Server-stamped `account` tag must match `RELAY_OPS_MAIL_IRC_ACCOUNT`. Nick spoofing is ignored. Channel `!mail` is never honored. |
+| Privacy | Metadata on notify; body only via explicit `!mail read` (capped ~1.5–2KB). Never mirrored into `#logs`. |
+| Offline | If the laptop is off, Maildir still fills; Fleet UI / next connect catch up. |
+| Tray / badge | Fresh IRC notify also refreshes the tray blue-dot + Inbox nav badge in the same cycle; poll backstop ~20s when `RELAY_OPS_MAIL_IRC=1`. |
+
+Same Maildir APIs as the Inbox UI / Clevertree MCP `mail_*` tools.
+
+### Fleet UI Chat embed (Direct @relay-ops)
+
+Local Fleet UI (`http://127.0.0.1:7780` → **Chat**) embeds the Clevertree room (`/chat-embed.html`, assets from `clevertree.chat`) against `api.clevertree.chat` / visitor IRC:
+
+- Unlock **Identity** as reserved admin nick **`clevertree`** (NickServ/SASL) — same account as `RELAY_OPS_MAIL_IRC_ACCOUNT`. Guest soft-claim nicks will not receive mail DMs.
+- Ops channels: `#logs`, `#staff`, `#relay`, `#alerts` (buttons + Search). Deep links: `#chat`, `#chat/dm`.
+- **Direct @relay-ops** shows `MAIL new …` lines as soon as Ergo delivers them. Bodies remain Fleet **Inbox** SoT (or `!mail read <id>` in that DM). Nothing is mirrored into `#logs`.
+
+Header chrome shows **Signed in: clevertree** once the embed posts the room nick (Identity menu).
 
 ### SSH (fallback)
 

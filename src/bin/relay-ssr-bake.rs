@@ -101,6 +101,13 @@ fn main() -> ExitCode {
                         failed = true;
                         continue;
                     }
+                    // Optional theme CSS for shell refresh (relay-ssr-theme).
+                    if !out.css.trim().is_empty() {
+                        let css_dest = d.join("relay-ssr-theme.css");
+                        let _ = std::fs::write(&css_dest, &out.css);
+                    }
+                    let shell_dest = d.join("_shell.from-bake.html");
+                    let _ = std::fs::write(&shell_dest, &out.html);
                 } else if !as_json {
                     let _ = writeln!(std::io::stdout(), "{}", out.body_html);
                 }
@@ -108,11 +115,15 @@ fn main() -> ExitCode {
                     "path": path,
                     "ok": true,
                     "bodyBytes": out.body_html.len(),
+                    "cssBytes": out.css.len(),
                 }));
             }
             Err(e) => {
                 eprintln!("SSR bake QA failed: {e}");
                 failed = true;
+                if let Some(ref d) = out_dir {
+                    let _ = std::fs::write(d.join("qa-fail.reason.txt"), &e.reason);
+                }
                 results.push(serde_json::json!({
                     "path": path,
                     "ok": false,

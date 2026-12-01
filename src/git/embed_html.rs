@@ -518,6 +518,114 @@ pub fn apply_ssr_static_policy(html: &str, repo_root: &std::path::Path, branch: 
     strip_embed_js_scripts(html)
 }
 
+/// Ensure SSR-cache composed HTML can CleverScript-hydrate (Directory / QUERY / chrome).
+///
+/// Older baked shells used `#relay-root` and a no-op module comment with no `embed.js`.
+/// Normalize to `#root[data-relay-ssr=1]` + `relay-embed-config` + `/assets/embed.js`, and
+/// stamp `initialPath` from the request path so article URLs do not hydrate as `/`.
+pub fn ensure_ssr_cache_client_hydrate(
+    html: &str,
+    content_repo: &str,
+    request_path: &str,
+) -> String {
+    let mut out = html.to_string();
+    let path = if request_path.trim().is_empty() {
+        "/".to_string()
+    } else if request_path.starts_with('/') {
+        request_path.to_string()
+    } else {
+        format!("/{request_path}")
+    };
+    let hook = crate::catalog_policy::resolve_client_hook_rel(content_repo, None);
+    let hook_http = if hook.starts_with('/') {
+        hook
+    } else {
+        format!("/{hook}")
+    };
+    let branch = "main";
+    let cfg_json = escape_json_for_html_script(
+        &serde_json::json!({
+            "repo": content_repo,
+            "branch": branch,
+            "initialPath": path,
+            "clientHookPath": hook_http,
+        })
+        .to_string(),
+    );
+
+    // Prefer #root for embed.js; rename legacy #relay-root when needed.
+    if !out.contains("id=\"root\"") && !out.contains("id='root'") {
+        if out.contains("id=\"relay-root\"") {
+            out = out.replacen(
+                "id=\"relay-root\"",
+                "id=\"root\" data-relay-ssr=\"1\"",
+                1,
+            );
+        } else if out.contains("id='relay-root'") {
+            out = out.replacen(
+                "id='relay-root'",
+                "id=\"root\" data-relay-ssr=\"1\"",
+                1,
+            );
+        }
+    }
+    if out.contains("id=\"root\"") && !out.contains("data-relay-ssr=\"1\"") {
+        out = out.replacen("id=\"root\"", "id=\"root\" data-relay-ssr=\"1\"", 1);
+    }
+
+    // Keep park CSS in the waiting state until embed promotes live.
+    if out.contains(r#"data-pt-hydrated="1""#) {
+        out = out.replacen(r#"data-pt-hydrated="1""#, r#"data-pt-hydrated="0""#, 1);
+    } else if let Some(idx) = out.find("<html") {
+        if let Some(end) = out[idx..].find('>') {
+            let tag_end = idx + end;
+            let tag = &out[idx..=tag_end];
+            if !tag.contains("data-pt-hydrated=") {
+                out.insert_str(tag_end, r#" data-pt-hydrated="0""#);
+            }
+        }
+    }
+
+    let has_embed_js = out.contains("embed.js");
+    let has_cfg = out.contains("id=\"relay-embed-config\"")
+        || out.contains("id='relay-embed-config'");
+
+    if has_cfg {
+        // Refresh initialPath inside existing config JSON.
+        if let Some(start) = out.find("id=\"relay-embed-config\"") {
+            if let Some(gt) = out[start..].find('>') {
+                let json_start = start + gt + 1;
+                if let Some(close) = out[json_start..].find("</script>") {
+                    let json_end = json_start + close;
+                    out.replace_range(json_start..json_end, &cfg_json);
+                }
+            }
+        }
+    }
+
+    if has_embed_js && has_cfg {
+        return out;
+    }
+
+    let mut snip = String::new();
+    if !has_cfg {
+        snip.push_str(&format!(
+            r#"  <script type="application/json" id="relay-embed-config">{cfg_json}</script>
+"#
+        ));
+    }
+    if !has_embed_js {
+        snip.push_str(r#"  <script type="module" src="/assets/embed.js"></script>
+"#);
+    }
+    if let Some(idx) = out.rfind("</body>") {
+        out.insert_str(idx, &snip);
+    } else {
+        out.push_str(&snip);
+    }
+    out
+}
+
 /// Compact JSON-LD for crawlers (`Article` or home `WebSite` + `SearchAction`).
 fn build_json_ld(
     title: &str,
@@ -721,7 +829,7 @@ pub fn inject_park_native_host_scripts_with_assets(
     const PLACEHOLDER: &str = "data-relay-park-native";
     const CSR_FALLBACK: &str = "data-relay-ssr-fallback";
     // Bump when always-injected host list changes (cache-bust + skip re-inject).
-    const CURRENT: &str = "park-host-common.js?v=52";
+    const CURRENT: &str = "park-host-common.js?v=55";
     if !html.contains(PLACEHOLDER)
         && !html.contains(CSR_FALLBACK)
         && !html.contains("data-fb-pop-image")
@@ -782,12 +890,13 @@ pub fn inject_park_native_host_scripts_with_assets(
     // v=50: ct-songwalker-embed custom element + inline frame sizing.
     // v=51: drop header LobbyAudio + CSR Affirmation; inject ClevertreeChat + MovieSi hosts.
     // v=52: PT park-native boots <pt-bottom-overlay> + fullscreen ClevertreeChat (SSR-static).
+    // v=53: park host drops .pt-tts-dock (theme display:none) so overlay paints like Vercel.
     let _assets_prefix = assets_prefix;
     let chat_common = "/hooks/client/native/ChatCommon.host.js?v=32".to_string();
     let chat_live = "/hooks/client/native/LiveChat.host.js?v=32".to_string();
     let chat_app = "/hooks/client/native/ChatApp.host.js?v=32".to_string();
     let mut snip = String::from(
-        "<script data-fb-park-native=\"1\" src=\"/hooks/client/native/park-host-common.js?v=52\"></script>\
+        "<script data-fb-park-native=\"1\" src=\"/hooks/client/native/park-host-common.js?v=55\"></script>\
 <script data-fb-park-native=\"1\" src=\"/hooks/client/native/telemetry.js?v=34\"></script>\
 <script data-fb-park-native=\"1\" src=\"/hooks/client/native/Hits.host.js?v=34\"></script>\
 <script data-fb-park-native=\"1\" src=\"/hooks/client/lobby/LobbyPlaylist.js?v=46\"></script>",
@@ -1145,7 +1254,7 @@ mod tests {
         );
         let out = inject_park_native_host_scripts(sample);
         assert!(out.contains("TreeGrow.host.js?v=9"), "{out}");
-        assert!(out.contains("park-host-common.js?v=52"), "{out}");
+        assert!(out.contains("park-host-common.js?v=55"), "{out}");
         assert!(!out.contains("LobbyAudio.host.js"), "{out}");
         assert!(!out.contains("ChatEmbed.host.js"), "{out}");
         assert!(!out.contains("SongWalkerEmbed.host.js"), "{out}");
@@ -1159,7 +1268,7 @@ mod tests {
         );
         let out = inject_park_native_host_scripts(sample);
         assert!(out.contains("ChatEmbed.host.js?v=2"), "{out}");
-        assert!(out.contains("park-host-common.js?v=52"), "{out}");
+        assert!(out.contains("park-host-common.js?v=55"), "{out}");
         assert!(!out.contains("TreeGrow.host.js"), "{out}");
         assert!(!out.contains("SongWalkerEmbed.host.js"), "{out}");
     }
@@ -1172,7 +1281,7 @@ mod tests {
         );
         let out = inject_park_native_host_scripts(sample);
         assert!(out.contains("SongWalkerEmbed.host.js?v=2"), "{out}");
-        assert!(out.contains("park-host-common.js?v=52"), "{out}");
+        assert!(out.contains("park-host-common.js?v=55"), "{out}");
         assert!(!out.contains("ChatEmbed.host.js"), "{out}");
     }
 
@@ -1396,6 +1505,30 @@ mod tests {
         );
         assert!(html.contains(r#""@type":"WebSite""#), "{html}");
         assert!(html.contains("SearchAction"), "{html}");
+    }
+
+    #[test]
+    fn ensure_ssr_cache_client_hydrate_fixes_legacy_relay_root_shell() {
+        let legacy = concat!(
+            r#"<!DOCTYPE html><html lang="en"><body data-relay-ssr-cache="1">"#,
+            r#"<main id="relay-root"><div class="pt-shell">hi</div></main>"#,
+            "\n<script type=\"module\">\n/* Client hooks own navigation / open-closed UI after hydrate. */\n</script>\n",
+            "</body></html>",
+        );
+        let out = ensure_ssr_cache_client_hydrate(
+            legacy,
+            "paradigm-threat-files",
+            "/science/health/get-ready-for-trumpcare.md",
+        );
+        assert!(out.contains("id=\"root\""), "{out}");
+        assert!(out.contains("data-relay-ssr=\"1\""), "{out}");
+        assert!(out.contains("embed.js"), "{out}");
+        assert!(out.contains("relay-embed-config"), "{out}");
+        assert!(
+            out.contains("/science/health/get-ready-for-trumpcare.md"),
+            "{out}"
+        );
+        assert!(!out.contains("id=\"relay-root\""), "{out}");
     }
 
     #[test]

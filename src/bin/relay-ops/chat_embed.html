@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay Fleet · Ops chat</title>
+<!-- Room UI SoT is chat-host fronts (api.clevertree.chat), not stale clevertree.chat CDN. -->
+<link rel="stylesheet" href="https://api.clevertree.chat/fronts/room/tokens.css?v=20261201-privacy">
+<link rel="stylesheet" href="https://api.clevertree.chat/fronts/room/clevertree-room.css?v=20261201-privacy">
+<style>
+  html, body { margin: 0; height: 100%; background: #0f1419; color: #e7ecf1; }
+  #root { height: 100%; min-height: 420px; }
+  [data-gather], .refreshbar, .refreshbutton { display: none !important; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script src="https://api.clevertree.chat/fronts/room/context-tags.js?v=20261201-privacy"></script>
+<script src="https://api.clevertree.chat/fronts/room/guest-nicks.js?v=20261201-privacy"></script>
+<script src="https://api.clevertree.chat/fronts/room/i18n.js?v=20261201-privacy"></script>
+<script src="https://api.clevertree.chat/fronts/room/clevertree-room.js?v=20261201-privacy"></script>
+<script>
+(function () {
+  var q = new URLSearchParams(location.search);
+  var wantDm = q.get("dm") === "1" || q.get("channel") === "@relay-ops" || /^dm:relay-ops$/i.test(q.get("channel") || "");
+  var channel = wantDm
+    ? "@relay-ops"
+    : (q.get("channel") || "#logs");
+  if (channel.charAt(0) !== "#" && channel.charAt(0) !== "@" && !/^dm:/i.test(channel)) {
+    channel = "#" + channel;
+  }
+  var API = "https://api.clevertree.chat";
+
+  function postNick() {
+    try {
+      var nick = localStorage.getItem("clevertree.nick") || "";
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ type: "relay-ops-chat-nick", nick: nick }, "*");
+      }
+    } catch (e) {}
+  }
+
+  function mountRoom() {
+    if (!window.CleverTreeRoom || !CleverTreeRoom.mount) {
+      document.getElementById("root").textContent = "Clevertree room failed to load.";
+      return;
+    }
+    CleverTreeRoom.mount(document.getElementById("root"), {
+      mode: "embed",
+      channel: channel,
+      title: wantDm ? "Mail · relay-ops" : "Fleet ops chat",
+      context: {},
+      apiBase: API,
+      showNetworker: false,
+      showGather: false,
+      aiOpen: false,
+      /* Ops channels beyond network_channels (#staff / #alerts already shipped). */
+      siteChannels: ["#logs", "#relay", "#staff", "#alerts"],
+    });
+    postNick();
+    setInterval(postNick, 2000);
+  }
+
+  if (window.ClevertreeI18n && ClevertreeI18n.ensure) {
+    ClevertreeI18n.ensure({}).then(mountRoom).catch(mountRoom);
+  } else {
+    mountRoom();
+  }
+})();
+</script>
+</body>
+</html>

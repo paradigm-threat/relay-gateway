@@ -8,6 +8,7 @@ Usage:
   maildir_inbox.py list <maildir>
   maildir_inbox.py get <maildir> <id>
   maildir_inbox.py mark-read <maildir> <id>
+  maildir_inbox.py mark-read-all <maildir>
 
 Prints one JSON document on stdout. Exit 2 if message id not found.
 """
@@ -194,7 +195,8 @@ def cmd_get(root: str, mid: str) -> None:
     )
 
 
-def cmd_mark_read(root: str, mid: str) -> None:
+def _mark_one(root: str, mid: str) -> dict:
+    """Move ``new/<id>`` → ``cur/<id>`` (idempotent if already in cur)."""
     _validate_id(mid)
     src = os.path.join(root, "new", mid)
     dst_dir = os.path.join(root, "cur")
@@ -204,8 +206,7 @@ def cmd_mark_read(root: str, mid: str) -> None:
         if os.path.isfile(cur):
             path, folder = cur, "cur"
         else:
-            sys.stderr.write("not found\n")
-            sys.exit(2)
+            raise FileNotFoundError(mid)
     else:
         os.makedirs(dst_dir, exist_ok=True)
         shutil.move(src, dst)
@@ -214,27 +215,51 @@ def cmd_mark_read(root: str, mid: str) -> None:
     with open(path, "rb") as f:
         raw = f.read(65536)
     msg = email.message_from_bytes(raw)
-    print(
-        json.dumps(
-            {
-                "id": mid,
-                "folder": folder,
-                "from": _dec(msg.get("From", "")),
-                "to": _dec(msg.get("To", "")),
-                "subject": _dec(msg.get("Subject", "")),
-                "date": _dec(msg.get("Date", "")),
-                "unread": False,
-                "mtime": float(st.st_mtime),
-            }
-        )
-    )
+    return {
+        "id": mid,
+        "folder": folder,
+        "from": _dec(msg.get("From", "")),
+        "to": _dec(msg.get("To", "")),
+        "subject": _dec(msg.get("Subject", "")),
+        "date": _dec(msg.get("Date", "")),
+        "unread": False,
+        "mtime": float(st.st_mtime),
+    }
+
+
+def cmd_mark_read(root: str, mid: str) -> None:
+    try:
+        item = _mark_one(root, mid)
+    except FileNotFoundError:
+        sys.stderr.write("not found\n")
+        sys.exit(2)
+    print(json.dumps(item))
+
+
+def cmd_mark_read_all(root: str) -> None:
+    """Mark every message in ``new/`` as read (move to ``cur/``)."""
+    new_dir = os.path.join(root, "new")
+    marked: list[dict] = []
+    if os.path.isdir(new_dir):
+        for name in sorted(os.listdir(new_dir)):
+            path = os.path.join(new_dir, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                marked.append(_mark_one(root, name))
+            except FileNotFoundError:
+                continue
+            except ValueError:
+                # skip odd filenames that fail id validation
+                continue
+    print(json.dumps({"marked": len(marked), "messages": marked}))
 
 
 def main(argv: list[str] | None = None) -> None:
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) < 2:
         sys.stderr.write(
-            "usage: maildir_inbox.py <list|get|mark-read> <maildir> [id]\n"
+            "usage: maildir_inbox.py <list|get|mark-read|mark-read-all> <maildir> [id]\n"
         )
         sys.exit(1)
     cmd, root = args[0], args[1]
@@ -250,6 +275,8 @@ def main(argv: list[str] | None = None) -> None:
             sys.stderr.write("usage: maildir_inbox.py mark-read <maildir> <id>\n")
             sys.exit(1)
         cmd_mark_read(root, args[2])
+    elif cmd in ("mark-read-all", "mark_read_all"):
+        cmd_mark_read_all(root)
     else:
         sys.stderr.write("unknown command: %s\n" % cmd)
         sys.exit(1)

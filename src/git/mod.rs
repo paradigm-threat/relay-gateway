@@ -41,6 +41,7 @@ pub mod ssr_limits;
 pub mod ssr_policy;
 pub mod ssr_pre_receive;
 pub mod ssr_render;
+pub mod offline_ssr_pack;
 pub mod ssr_static_cache;
 pub mod web_assets;
 pub mod worktree;

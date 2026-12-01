@@ -33,6 +33,10 @@ pub struct Inner {
     pub ingress: Option<IngressProbe>,
     pub live_peers: Vec<String>,
     pub last_error: Option<String>,
+    /// Last tray snapshot (so mail-only polls can refresh the blue inbox dot).
+    #[cfg(unix)]
+    pub last_tray: Option<crate::tray::TrayView>,
+    pub inbox_unread: usize,
 }
 
 #[derive(Serialize)]
@@ -172,16 +176,30 @@ pub async fn refresh_inner(app: &App) {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
+            let (inbox_total, inbox_unread, inbox_boxes) =
+                if let Some(items) = load_inbox_list_opt(&cfg, &fleet).await {
+                    crate::mail_irc::on_inbox_poll(app, &items);
+                    crate::mail::summarize_inbox(&items)
+                } else {
+                    (0, 0, Vec::new())
+                };
             #[cfg(unix)]
             let tray_view = {
                 let inv = crate::inventory::Inventory::collect(&cfg);
+                let mut summary = summary.clone();
+                if inbox_unread > 0 {
+                    summary = format!("{summary}\n{inbox_unread} unread in Inbox");
+                }
                 crate::tray::TrayView {
                     unhealthy,
+                    inbox_unread,
+                    inbox_total,
+                    inbox_boxes: inbox_boxes.clone(),
                     down,
                     sync,
                     index_stale,
                     nodes: nlen,
-                    summary: summary.clone(),
+                    summary,
                     mode: if inv.admin_ready {
                         "Admin".into()
                     } else {
@@ -196,13 +214,18 @@ pub async fn refresh_inner(app: &App) {
             g.nodes = nodes;
             g.ingress = ingress;
             g.live_peers = live_peers;
-            
+            g.inbox_unread = inbox_unread;
+            #[cfg(unix)]
+            {
+                g.last_tray = Some(tray_view.clone());
+            }
             g.last_error = None;
             drop(g);
             #[cfg(unix)]
             if let Some(tx) = &app.tray_tx {
                 let _ = tx.send(tray_view);
             }
+            let _ = (inbox_total, inbox_boxes);
         }
         Err(e) => {
             app.inner.lock().await.last_error = Some(format!("{e:#}"));
@@ -213,6 +236,106 @@ pub async fn refresh_inner(app: &App) {
 async fn attach_ssh_diags(cfg: &OpsConfig, fleet: &FleetFile, nodes: &mut [NodeProbe]) {
     crate::ssh::attach_diags(cfg, fleet, nodes).await;
     crate::ssh::attach_repo_ownership(cfg, fleet, nodes).await;
+}
+
+/// Full Maildir list. `None` on failure so callers can keep the previous badge.
+async fn load_inbox_list_opt(
+    cfg: &OpsConfig,
+    fleet: &FleetFile,
+) -> Option<Vec<crate::mail::MailListItem>> {
+    let cfg = cfg.clone();
+    let fleet = fleet.clone();
+    match tokio::task::spawn_blocking(move || crate::mail::list_messages(&cfg, &fleet)).await {
+        Ok(Ok(items)) => Some(items),
+        Ok(Err(e)) => {
+            tracing::debug!("inbox poll: {e:#}");
+            None
+        }
+        Err(e) => {
+            tracing::debug!("inbox poll join: {e:#}");
+            None
+        }
+    }
+}
+
+#[cfg(unix)]
+fn apply_inbox_to_tray_view(
+    view: &mut crate::tray::TrayView,
+    total: usize,
+    unread: usize,
+    boxes: Vec<crate::mail::InboxBox>,
+) {
+    view.inbox_total = total;
+    view.inbox_unread = unread;
+    view.inbox_boxes = boxes;
+    view.summary = view
+        .summary
+        .lines()
+        .filter(|l| !l.contains("unread in Inbox"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if unread > 0 {
+        view.summary = format!("{}\n{unread} unread in Inbox", view.summary.trim_end());
+    }
+}
+
+/// Refresh tray inbox section (blue dot + per-box menu), reusing last fleet tray view.
+/// Also drives IRC DM “new mail” notifies when `RELAY_OPS_MAIL_IRC=1`.
+async fn refresh_inbox_badge(app: &App) {
+    let (cfg, fleet, prev_unread, prev_boxes) = {
+        let g = app.inner.lock().await;
+        #[cfg(unix)]
+        let boxes = g
+            .last_tray
+            .as_ref()
+            .map(|v| v.inbox_boxes.clone())
+            .unwrap_or_default();
+        #[cfg(not(unix))]
+        let boxes: Vec<crate::mail::InboxBox> = Vec::new();
+        (app.cfg.clone(), g.fleet.clone(), g.inbox_unread, boxes)
+    };
+    let Some(items) = load_inbox_list_opt(&cfg, &fleet).await else {
+        return;
+    };
+    // IRC notify uses the full id list (dedup via local seen set) even when counts unchanged.
+    crate::mail_irc::on_inbox_poll(app, &items);
+
+    let (total, unread, boxes) = crate::mail::summarize_inbox(&items);
+    let same = unread == prev_unread
+        && boxes.len() == prev_boxes.len()
+        && boxes.iter().zip(prev_boxes.iter()).all(|(a, b)| {
+            a.domain == b.domain && a.total == b.total && a.unread == b.unread
+        });
+    if same {
+        return;
+    }
+    let mut g = app.inner.lock().await;
+    g.inbox_unread = unread;
+    #[cfg(unix)]
+    if let Some(mut view) = g.last_tray.clone() {
+        apply_inbox_to_tray_view(&mut view, total, unread, boxes);
+        g.last_tray = Some(view.clone());
+        if let Some(tx) = &app.tray_tx {
+            let _ = tx.send(view);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (total, boxes);
+    }
+}
+
+fn push_tray_inbox(app: &App, _inbox_unread: usize) {
+    // Re-list so per-domain tray rows stay accurate after mark-read / mark-all.
+    let app = app.clone();
+    tokio::spawn(async move {
+        refresh_inbox_badge(&app).await;
+    });
+}
+
+/// Public alias for mail_irc mark/read paths (same tray refresh).
+pub fn push_tray_inbox_public(app: &App) {
+    push_tray_inbox(app, 0);
 }
 
 pub async fn serve(app: App, bind: &str) -> anyhow::Result<()> {
@@ -232,8 +355,20 @@ pub async fn serve(app: App, bind: &str) -> anyhow::Result<()> {
             refresh_inner(&bg).await;
         }
     });
+    // Inbox blue-dot + IRC mail notify poll — lighter than full fleet probe.
+    // When MAIL_IRC is on, poll faster so tray/badge catch up even if a push path misses.
+    let mail_bg = app.clone();
+    tokio::spawn(async move {
+        refresh_inbox_badge(&mail_bg).await;
+        let secs = if crate::mail_irc::enabled() { 20u64 } else { 60u64 };
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            refresh_inbox_badge(&mail_bg).await;
+        }
+    });
     let router = Router::new()
         .route("/", get(ui))
+        .route("/chat-embed.html", get(chat_embed))
         .route("/icon.png", get(icon_png))
         .route("/favicon.png", get(favicon_png))
         .route("/favicon.ico", get(favicon_png))
@@ -252,7 +387,9 @@ pub async fn serve(app: App, bind: &str) -> anyhow::Result<()> {
         .route("/api/mail/list", get(mail_list))
         .route("/api/mail/message", get(mail_message))
         .route("/api/mail/mark-read", post(mail_mark_read))
+        .route("/api/mail/mark-read-all", post(mail_mark_read_all))
         .route("/api/mcp-tools", get(mcp_tools))
+        .route("/api/mcp-auth", get(mcp_auth_proxy))
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("relay-ops UI http://{bind}");
@@ -262,6 +399,10 @@ pub async fn serve(app: App, bind: &str) -> anyhow::Result<()> {
 
 async fn ui() -> Html<&'static str> {
     Html(include_str!("ui.html"))
+}
+
+async fn chat_embed() -> Html<&'static str> {
+    Html(include_str!("chat_embed.html"))
 }
 
 async fn icon_png() -> impl IntoResponse {
@@ -294,6 +435,62 @@ async fn mcp_tools() -> impl IntoResponse {
         Err(e) => (
             StatusCode::NOT_FOUND,
             format!("ops/mcp-tools.json: {e}"),
+        )
+            .into_response(),
+    }
+}
+
+/// Proxy Clevertree chat-host MCP auth fleet snapshot (pending challenges + codes).
+async fn mcp_auth_proxy() -> impl IntoResponse {
+    // Prefer explicit URL. Default to public chat-host path when a fleet secret is
+    // configured (operator laptop); otherwise loopback for colocated pub1.
+    let base = std::env::var("RELAY_CLEVERTREE_MCP_AUTH_URL").unwrap_or_else(|_| {
+        if std::env::var("CLEVERTREE_MCP_AUTH_FLEET_SECRET")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            "https://api.clevertree.chat/api/mcp-auth/fleet".to_string()
+        } else {
+            "http://127.0.0.1:8790/api/mcp-auth/fleet".to_string()
+        }
+    });
+    let url = base.trim().to_string();
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                [("content-type", "application/json")],
+                format!(r#"{{"ok":false,"error":"client:{e}"}}"#),
+            )
+                .into_response();
+        }
+    };
+    let mut req = client.get(&url);
+    if let Ok(secret) = std::env::var("CLEVERTREE_MCP_AUTH_FLEET_SECRET") {
+        let s = secret.trim();
+        if !s.is_empty() {
+            req = req.header("X-Clevertree-Fleet-Auth", s);
+        }
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_else(|_| "{}".into());
+            let code = if status.is_success() {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            (code, [("content-type", "application/json")], body).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            [("content-type", "application/json")],
+            format!(r#"{{"ok":false,"error":"unreachable","detail":"{e}","url":"{url}"}}"#),
         )
             .into_response(),
     }
@@ -945,7 +1142,14 @@ async fn mail_message(State(app): State<App>, Query(q): Query<MailIdQ>) -> Respo
     };
     let id = q.id;
     match tokio::task::spawn_blocking(move || crate::mail::get_message(&cfg, &fleet, &id)).await {
-        Ok(Ok(msg)) => Json(msg).into_response(),
+        Ok(Ok(msg)) => {
+            // Opening marks unread → cur/; refresh tray blue dot.
+            let app2 = app.clone();
+            tokio::spawn(async move {
+                refresh_inbox_badge(&app2).await;
+            });
+            Json(msg).into_response()
+        }
         Ok(Err(e)) => {
             let code = if e.to_string().contains("invalid mail id") {
                 StatusCode::BAD_REQUEST
@@ -969,7 +1173,14 @@ async fn mail_mark_read(State(app): State<App>, Json(body): Json<MailIdQ>) -> Re
     };
     let id = body.id;
     match tokio::task::spawn_blocking(move || crate::mail::mark_read(&cfg, &fleet, &id)).await {
-        Ok(Ok(item)) => Json(item).into_response(),
+        Ok(Ok(item)) => {
+            // Re-count so the tray blue dot clears when the last unread is opened.
+            let app2 = app.clone();
+            tokio::spawn(async move {
+                refresh_inbox_badge(&app2).await;
+            });
+            Json(item).into_response()
+        }
         Ok(Err(e)) => {
             let code = if e.to_string().contains("invalid mail id") {
                 StatusCode::BAD_REQUEST
@@ -978,6 +1189,29 @@ async fn mail_mark_read(State(app): State<App>, Json(body): Json<MailIdQ>) -> Re
             };
             (code, Json(serde_json::json!({"error": format!("{e:#}")}))).into_response()
         }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("{e:#}")})),
+        )
+            .into_response(),
+    }
+}
+
+async fn mail_mark_read_all(State(app): State<App>) -> Response {
+    let (cfg, fleet) = {
+        let g = app.inner.lock().await;
+        (app.cfg.clone(), g.fleet.clone())
+    };
+    match tokio::task::spawn_blocking(move || crate::mail::mark_read_all(&cfg, &fleet)).await {
+        Ok(Ok(out)) => {
+            push_tray_inbox(&app, 0);
+            Json(out).into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({"error": format!("{e:#}")})),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": format!("{e:#}")})),

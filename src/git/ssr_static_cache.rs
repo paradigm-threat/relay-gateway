@@ -235,9 +235,13 @@ pub fn try_compose_ssr_cache(
         Some(body) => {
             // Normalize park-native host scripts on every hit so baked shells do not
             // keep retired hosts (LobbyAudio / Affirmation) after gateway upgrades.
-            let html = crate::git::embed_html::inject_park_native_host_scripts(
-                &compose_html(&shell, &body),
+            let composed = compose_html(&shell, &body);
+            let composed = crate::git::embed_html::ensure_ssr_cache_client_hydrate(
+                &composed,
+                content_repo,
+                request_path,
             );
+            let html = crate::git::embed_html::inject_park_native_host_scripts(&composed);
             Some(html_response(
                 StatusCode::OK,
                 html,

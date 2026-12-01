@@ -39,8 +39,19 @@
   .list .mail-item:hover, .list .mail-item.on { background:#0b1016; border-color:var(--line); }
   .list .mail-item.unread strong { color:var(--fg); }
   .banner { background:#3d2a12; border:1px solid #6b3a12; border-radius:8px; padding:8px 10px; margin-top:8px; color:var(--warn); }
+  .banner.info { background:#163a66; border-color:#2a5a8a; color:#8ec5ff; }
+  .banner.ok { background:#143528; border-color:#2a6a45; color:var(--ok); }
+  .banner.busy { background:#1b2a3d; border-color:#3a5070; color:var(--accent); }
+  .mail-progress { height:6px; background:#0b1016; border:1px solid var(--line); border-radius:999px; overflow:hidden; margin-top:8px; display:none; }
+  .mail-progress.on { display:block; }
+  .mail-progress > i { display:block; height:100%; width:0%; background:linear-gradient(90deg,#3a7abd,var(--accent)); transition:width .12s ease-out; }
+  .list.busy { opacity:.72; pointer-events:none; }
+  .list .mail-item.marking { outline:1px solid var(--accent); background:#0f1a28; }
+  .list .mail-item.just-read { transition:opacity .25s ease, background .25s ease; opacity:.55; }
+  button.busy-label { min-width:9.5rem; font-variant-numeric:tabular-nums; }
   code { font-size:12px; }
-  .nav-badge { display:inline-block; min-width:1.25em; margin-left:6px; padding:0 6px; border-radius:999px; background:#6b3a12; color:var(--warn); font-size:11px; font-weight:650; }
+  /* Inbox unread badge — blue to match tray inbox dot (errors stay red on the tray icon). */
+  .nav-badge { display:inline-block; min-width:1.25em; margin-left:6px; padding:0 6px; border-radius:999px; background:#163a66; color:#8ec5ff; font-size:11px; font-weight:650; }
   .nav-badge.empty { display:none; }
   .filter-chip.on { border-color:var(--accent); background:#1b3a55; }
   .autosync { margin-top:8px; padding:8px 10px; border-radius:8px; border:1px solid #6b3a12; background:#2a1c0e; display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
@@ -59,6 +70,18 @@
   #meshRepos .nodechip.ack, #meshRepos .nodechip.index { color:#66d19e; border-color:#2d6b4a; }
   #meshRepos .nodechip.err { color:#ff8585; border-color:#a44; }
   #meshRepos .nodechip.pending { color:var(--warn); border-color:#6b3a12; }
+  #panelChat.on { display:flex; flex-direction:column; min-height:min(70vh, 720px); }
+  #chatFrameWrap { flex:1; min-height:480px; border:1px solid var(--line); border-radius:10px; overflow:hidden; background:#0b1016; }
+  #chatFrame { width:100%; height:100%; min-height:480px; border:0; display:block; background:#0b1016; }
+  #chatSignedIn.ok { color:var(--ok); }
+  #chatSignedIn.warn { color:var(--warn); }
+  #mcpAuthBanner { display:none; margin:0; border-radius:0; border-left:0; border-right:0; padding:12px 20px; }
+  #mcpAuthBanner.on { display:block; }
+  #mcpAuthBanner .code {
+    font: 700 1.35rem/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: 0.12em; color: var(--ok); margin: 0 8px;
+  }
+  #mcpAuthBanner .row { gap: 10px; }
 </style>
 </head>
 <body>
@@ -67,14 +90,24 @@
   <div class="row">
     <button type="button" class="on" id="navFleet">Fleet</button>
     <button type="button" id="navInbox">Inbox<span id="inboxBadge" class="nav-badge empty">0</span></button>
+    <button type="button" id="navChat">Chat</button>
   </div>
   <div class="row" style="margin-left:auto">
+    <span id="chatSignedIn" class="muted" title="Clevertree room Identity in the Chat panel">Signed in: —</span>
     <button id="refresh">Refresh</button>
     <button id="warmAll">Warm indexes</button>
     <button id="fleetDns">Fleet DNS</button>
     <button id="knownHosts">Reset known_hosts</button>
   </div>
 </header>
+<div id="mcpAuthBanner" class="banner info" role="status" aria-live="polite">
+  <div class="row">
+    <strong>MCP Auth</strong>
+    <span id="mcpAuthText" class="muted">—</span>
+    <span id="mcpAuthCode" class="code" hidden></span>
+    <button type="button" id="mcpAuthCopy" hidden>Copy code</button>
+  </div>
+</div>
 <main>
   <div id="panelFleet" class="panel on">
     <div id="banner" class="card muted">Loading…</div>
@@ -95,6 +128,34 @@
     </div>
   </div>
 
+  <div id="panelChat" class="panel">
+    <div class="card" style="padding-bottom:10px">
+      <div class="row">
+        <h2 style="margin:0">Ops chat</h2>
+        <span class="muted">Ergo via Clevertree room · unlock Identity as <code>clevertree</code></span>
+      </div>
+      <p class="muted" style="margin:6px 0 8px;font-size:13px">
+        Channels: <code>#logs</code> / <code>#staff</code> (public read, staff-only speak) /
+        <code>#relay</code> / <code>#alerts</code>.
+        MCP: <code>!mcp allow &lt;id&gt;</code> in <code>#staff</code> or Direct — code arrives
+        in PM + Auth banner (never paste codes in-channel).
+        Mail notifies arrive as Direct <code>@relay-ops</code> (same SASL account as
+        <code>RELAY_OPS_MAIL_IRC_ACCOUNT</code>). Bodies stay in Fleet <strong>Inbox</strong> or
+        <code>!mail read</code> in that DM — never in <code>#logs</code>.
+      </p>
+      <div class="actions" style="margin-top:0">
+        <button type="button" id="btnChatLogs">#logs</button>
+        <button type="button" id="btnChatStaff">#staff</button>
+        <button type="button" id="btnChatRelay">#relay</button>
+        <button type="button" id="btnChatMailDm">Direct @relay-ops</button>
+        <button type="button" id="btnChatReload">Reload room</button>
+      </div>
+    </div>
+    <div id="chatFrameWrap">
+      <iframe id="chatFrame" title="Clevertree ops chat" src="about:blank" allow="clipboard-write"></iframe>
+    </div>
+  </div>
+
   <div id="panelInbox" class="panel">
     <div class="card">
       <div class="row">
@@ -104,10 +165,12 @@
       <p class="muted" style="margin:6px 0 10px;font-size:13px">
         Receive-only OpenSMTPD catch-all on <strong>pub1</strong>. Opening a message moves it
         <code>new/</code> → <code>cur/</code>. Filter by unread status or recipient domain (“box”).
+        New mail is also pushed over IRC DM to <code>clevertree</code> (Chat → Direct @relay-ops).
       </p>
       <div class="actions" style="margin-top:0">
         <button type="button" id="btnMailRefresh">Refresh</button>
         <button type="button" id="btnMailRead" disabled title="Already applied on open; use if list is stale">Mark read</button>
+        <button type="button" id="btnMailReadAll" title="Move every Maildir new/ message to cur/">Mark all read</button>
         <span class="muted" style="margin-left:4px">Status</span>
         <button type="button" class="filter-chip on" data-filter="all" id="filtAll">All</button>
         <button type="button" class="filter-chip" data-filter="unread" id="filtUnread">Unread</button>
@@ -115,6 +178,8 @@
       </div>
       <div class="actions" id="mailBoxes" style="margin-top:8px"></div>
       <div id="mailErr" class="banner" style="display:none"></div>
+      <div id="mailStatus" class="banner info" style="display:none" role="status" aria-live="polite"></div>
+      <div id="mailProgress" class="mail-progress" aria-hidden="true"><i id="mailProgressBar"></i></div>
       <div class="mail-cols" style="margin-top:12px">
         <div>
           <h2>Messages <span id="mailCount" class="muted"></span></h2>
@@ -160,14 +225,125 @@ function esc(s) {
   })[c]);
 }
 
+let chatMounted = false;
+let chatChannel = '#logs';
+
+function chatEmbedSrc(channel) {
+  const ch = channel || '#logs';
+  if (ch === '@relay-ops' || ch === 'dm:relay-ops') {
+    return '/chat-embed.html?dm=1';
+  }
+  return '/chat-embed.html?channel=' + encodeURIComponent(ch);
+}
+
+function ensureChatFrame(channel) {
+  if (channel) chatChannel = channel;
+  const frame = $('chatFrame');
+  if (!frame) return;
+  const src = chatEmbedSrc(chatChannel);
+  if (!chatMounted || frame.dataset.ch !== chatChannel) {
+    frame.dataset.ch = chatChannel;
+    frame.src = src;
+    chatMounted = true;
+  }
+}
+
+function setChatSignedIn(nick) {
+  const el = $('chatSignedIn');
+  if (!el) return;
+  const n = String(nick || '').trim();
+  if (!n) {
+    el.textContent = 'Signed in: —';
+    el.className = 'muted';
+    el.title = 'Open Chat → Identity and unlock as clevertree';
+    return;
+  }
+  const ok = n.toLowerCase() === 'clevertree';
+  el.textContent = 'Signed in: ' + n + (ok ? '' : ' (use clevertree for mail DMs)');
+  el.className = ok ? 'ok' : 'warn';
+  el.title = ok
+    ? 'SASL/admin nick matches RELAY_OPS_MAIL_IRC_ACCOUNT'
+    : 'Mail IRC allowlists SASL account clevertree — unlock that Identity';
+}
+
+window.addEventListener('message', (ev) => {
+  const d = ev && ev.data;
+  if (!d || d.type !== 'relay-ops-chat-nick') return;
+  setChatSignedIn(d.nick);
+});
+
 function showPanel(name) {
   activePanel = name;
   $('panelFleet').classList.toggle('on', name === 'fleet');
   $('panelInbox').classList.toggle('on', name === 'inbox');
+  $('panelChat').classList.toggle('on', name === 'chat');
   $('navFleet').classList.toggle('on', name === 'fleet');
   $('navInbox').classList.toggle('on', name === 'inbox');
-  if (name === 'inbox') mailRefresh();
+  $('navChat').classList.toggle('on', name === 'chat');
+  if (name === 'inbox') {
+    // Keep URL shareable / tray deep-links working (`#inbox` / `#inbox/domain`).
+    const box = mailState.box && mailState.box !== 'all'
+      ? '#inbox/' + encodeURIComponent(mailState.box)
+      : '#inbox';
+    if (location.hash !== box) {
+      try { history.replaceState(null, '', box); } catch (_) { location.hash = box; }
+    }
+    mailRefresh();
+  } else if (name === 'chat') {
+    const hash = chatChannel === '@relay-ops' ? '#chat/dm' : '#chat';
+    if (location.hash !== hash && location.hash !== '#chat/' + encodeURIComponent(chatChannel.replace(/^#/, ''))) {
+      try { history.replaceState(null, '', hash); } catch (_) { location.hash = hash; }
+    }
+    ensureChatFrame(chatChannel);
+  } else if (name === 'fleet') {
+    if (location.hash && (location.hash.startsWith('#inbox') || location.hash.startsWith('#chat'))) {
+      try { history.replaceState(null, '', location.pathname + location.search); } catch (_) { location.hash = ''; }
+    }
+  }
 }
+
+/** Tray / bookmark deep-link: `#inbox` or `#inbox/clevertree.net`. */
+function applyInboxDeepLink() {
+  const raw = (location.hash || '').replace(/^#/, '');
+  if (!raw.startsWith('inbox')) return false;
+  let box = 'all';
+  if (raw.startsWith('inbox/')) {
+    try { box = decodeURIComponent(raw.slice(6)) || 'all'; }
+    catch (_) { box = raw.slice(6) || 'all'; }
+  }
+  mailState.box = box || 'all';
+  showPanel('inbox');
+  return true;
+}
+
+/** `#chat`, `#chat/dm` (Direct @relay-ops), or `#chat/logs`. */
+function applyChatDeepLink() {
+  const raw = (location.hash || '').replace(/^#/, '');
+  if (!raw.startsWith('chat')) return false;
+  let ch = '#logs';
+  if (raw === 'chat/dm' || raw === 'chat/mail') ch = '@relay-ops';
+  else if (raw.startsWith('chat/')) {
+    try { ch = decodeURIComponent(raw.slice(5)); } catch (_) { ch = raw.slice(5); }
+    if (ch && ch.charAt(0) !== '#' && ch.charAt(0) !== '@') ch = '#' + ch;
+  }
+  chatChannel = ch || '#logs';
+  chatMounted = false;
+  showPanel('chat');
+  return true;
+}
+
+window.addEventListener('hashchange', () => {
+  const raw = (location.hash || '').replace(/^#/, '');
+  if (raw.startsWith('inbox')) {
+    applyInboxDeepLink();
+    return;
+  }
+  if (raw.startsWith('chat')) {
+    applyChatDeepLink();
+    return;
+  }
+  if (activePanel === 'inbox' || activePanel === 'chat') showPanel('fleet');
+});
 
 function setInboxBadge(n) {
   const el = $('inboxBadge');
@@ -703,7 +879,43 @@ function mailShowErr(msg) {
   const el = $('mailErr');
   if (!msg) { el.style.display = 'none'; el.textContent = ''; return; }
   el.style.display = 'block';
+  el.className = 'banner';
   el.textContent = msg;
+}
+
+let mailStatusTimer = 0;
+function mailShowStatus(msg, kind) {
+  const el = $('mailStatus');
+  if (!el) return;
+  if (mailStatusTimer) { clearTimeout(mailStatusTimer); mailStatusTimer = 0; }
+  if (!msg) { el.style.display = 'none'; el.textContent = ''; el.className = 'banner info'; return; }
+  el.className = 'banner ' + (kind || 'info');
+  el.style.display = 'block';
+  el.textContent = msg;
+}
+
+function mailSetProgress(done, total) {
+  const wrap = $('mailProgress');
+  const bar = $('mailProgressBar');
+  if (!wrap || !bar) return;
+  if (!total) {
+    wrap.classList.remove('on');
+    bar.style.width = '0%';
+    wrap.setAttribute('aria-hidden', 'true');
+    return;
+  }
+  wrap.classList.add('on');
+  wrap.setAttribute('aria-hidden', 'false');
+  const pct = Math.max(0, Math.min(100, Math.round((done / total) * 100)));
+  bar.style.width = pct + '%';
+}
+
+function mailSetBusy(busy) {
+  const list = $('mailList');
+  if (list) list.classList.toggle('busy', !!busy);
+  $('btnMailRefresh').disabled = !!busy;
+  $('btnMailReadAll').disabled = !!busy;
+  if (busy) $('btnMailRead').disabled = true;
 }
 
 function mailFiltered() {
@@ -738,6 +950,12 @@ function mailRenderBoxes() {
   $('mailBoxes').querySelectorAll('[data-box]').forEach(el => {
     el.onclick = () => {
       mailState.box = el.dataset.box;
+      if (activePanel === 'inbox') {
+        const box = mailState.box && mailState.box !== 'all'
+          ? '#inbox/' + encodeURIComponent(mailState.box)
+          : '#inbox';
+        try { history.replaceState(null, '', box); } catch (_) { location.hash = box; }
+      }
       mailRenderBoxes();
       mailRenderList();
     };
@@ -863,10 +1081,112 @@ async function mailMarkRead() {
   }
 }
 
+async function mailMarkReadAll() {
+  const ids = mailState.messages.filter(m => m.unread).map(m => m.id);
+  const total = ids.length;
+  if (!total) {
+    mailShowErr('');
+    mailShowStatus('No unread messages.', 'ok');
+    mailStatusTimer = setTimeout(() => mailShowStatus(''), 2500);
+    return;
+  }
+  if (!confirm(`Mark all ${total} unread message${total === 1 ? '' : 's'} as read?`)) return;
+
+  const btn = $('btnMailReadAll');
+  const label = btn.textContent;
+  mailShowErr('');
+  mailSetBusy(true);
+  btn.classList.add('busy-label');
+  let done = 0;
+  let failed = 0;
+  const t0 = Date.now();
+  mailSetProgress(0, total);
+  mailShowStatus(`Marking 0 / ${total}…`, 'busy');
+  btn.textContent = `0 / ${total}`;
+
+  // Live batch: mark one-by-one so the list/badge update as each succeeds.
+  // (Single mark-read-all is faster but gives no progress until the SSH round-trip ends.)
+  try {
+    for (const id of ids) {
+      const escId = (window.CSS && CSS.escape) ? CSS.escape(id) : id.replace(/"/g, '\\"');
+      const rowPre = $('mailList') && $('mailList').querySelector(`[data-id="${escId}"]`);
+      if (rowPre) rowPre.classList.add('marking');
+      try {
+        await api('/api/mail/mark-read', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id }),
+        });
+        mailApplyReadLocal(id);
+        const rowPost = $('mailList') && $('mailList').querySelector(`[data-id="${escId}"]`);
+        if (rowPost) rowPost.classList.add('just-read');
+      } catch (e) {
+        failed += 1;
+        if (rowPre) rowPre.classList.remove('marking');
+        mailShowErr(`Failed on message ${done + failed}/${total}: ${e.message || e}`);
+        // continue remaining so one bad id does not abort the whole inbox
+      }
+      done = total - mailState.messages.filter(m => m.unread).length;
+      const shown = Math.min(total, done + failed);
+      mailSetProgress(shown, total);
+      btn.textContent = `${shown} / ${total}`;
+      mailShowStatus(
+        failed
+          ? `Marking ${shown} / ${total}… (${failed} failed)`
+          : `Marking ${shown} / ${total}…`,
+        'busy'
+      );
+    }
+    const left = mailState.messages.filter(m => m.unread).length;
+    const marked = total - left;
+    const secs = Math.max(1, Math.round((Date.now() - t0) / 1000));
+    mailRenderBoxes();
+    mailRenderList();
+    $('btnMailRead').disabled = true;
+    $('mailMeta').textContent =
+      'MX: ' + (mailState.host || '?') +
+      (mailState.maildir ? ' · ' + mailState.maildir : '') +
+      ' · ' + mailState.messages.length + ' msg · ' + left + ' unread' +
+      (marked ? ` · marked ${marked}` : '');
+    if (failed && left) {
+      mailShowStatus(`Marked ${marked} of ${total} in ${secs}s — ${left} still unread.`, 'info');
+    } else if (failed) {
+      mailShowStatus(`Marked ${marked} in ${secs}s (${failed} error${failed === 1 ? '' : 's'}).`, 'ok');
+    } else {
+      mailShowStatus(`Marked ${marked} message${marked === 1 ? '' : 's'} as read (${secs}s).`, 'ok');
+    }
+    mailStatusTimer = setTimeout(() => mailShowStatus(''), 5000);
+  } catch (e) {
+    mailShowErr(String(e.message || e));
+    await mailRefresh();
+  } finally {
+    mailSetProgress(0, 0);
+    mailSetBusy(false);
+    btn.classList.remove('busy-label');
+    btn.textContent = label;
+    const still = mailState.messages.filter(m => m.unread).length;
+    btn.disabled = still === 0;
+  }
+}
+
 $('navFleet').onclick = () => showPanel('fleet');
-$('navInbox').onclick = () => showPanel('inbox');
+$('navInbox').onclick = () => {
+  mailState.box = 'all';
+  showPanel('inbox');
+};
+$('navChat').onclick = () => {
+  chatChannel = '#logs';
+  chatMounted = false;
+  showPanel('chat');
+};
+$('btnChatLogs').onclick = () => { chatMounted = false; ensureChatFrame('#logs'); };
+$('btnChatStaff').onclick = () => { chatMounted = false; ensureChatFrame('#staff'); };
+$('btnChatRelay').onclick = () => { chatMounted = false; ensureChatFrame('#relay'); };
+$('btnChatMailDm').onclick = () => { chatMounted = false; ensureChatFrame('@relay-ops'); };
+$('btnChatReload').onclick = () => { chatMounted = false; ensureChatFrame(chatChannel); };
 $('btnMailRefresh').onclick = () => mailRefresh();
 $('btnMailRead').onclick = () => mailMarkRead();
+$('btnMailReadAll').onclick = () => mailMarkReadAll();
 for (const id of ['filtAll', 'filtUnread', 'filtRead']) {
   $(id).onclick = () => {
     mailState.filter = $(id).dataset.filter;
@@ -890,8 +1210,72 @@ $('knownHosts').onclick = async () => {
   } catch (e) { alert(e.message); }
 };
 
-load();
-mailBadgeOnly();
+let mcpAuthLastCode = '';
+async function refreshMcpAuth() {
+  const banner = $('mcpAuthBanner');
+  const text = $('mcpAuthText');
+  const codeEl = $('mcpAuthCode');
+  const copyBtn = $('mcpAuthCopy');
+  try {
+    const j = await api('/api/mcp-auth');
+    const rows = (j && j.challenges) || [];
+    if (!rows.length) {
+      banner.classList.remove('on', 'ok', 'busy');
+      banner.classList.add('info');
+      text.textContent = '';
+      codeEl.hidden = true;
+      copyBtn.hidden = true;
+      mcpAuthLastCode = '';
+      return;
+    }
+    const top = rows[0];
+    banner.classList.add('on');
+    if (top.status === 'code_issued' && top.code) {
+      banner.classList.remove('info', 'busy');
+      banner.classList.add('ok');
+      text.textContent = `id=${top.challenge_id} agent=${top.agent_label || '—'} — paste code to agent (mcp_auth_complete)`;
+      codeEl.textContent = top.code;
+      codeEl.hidden = false;
+      copyBtn.hidden = false;
+      mcpAuthLastCode = top.code;
+    } else {
+      banner.classList.remove('ok', 'info');
+      banner.classList.add('busy');
+      text.textContent =
+        `Pending ${top.status}: id=${top.challenge_id} agent=${top.agent_label || '—'} ` +
+        `— PM bridge: !mcp allow ${top.challenge_id} (SASL admin)`;
+      codeEl.hidden = true;
+      copyBtn.hidden = true;
+      mcpAuthLastCode = '';
+    }
+  } catch (e) {
+    banner.classList.add('on', 'info');
+    banner.classList.remove('ok', 'busy');
+    text.textContent = 'MCP auth unreachable (' + (e.message || e) + ')';
+    codeEl.hidden = true;
+    copyBtn.hidden = true;
+  }
+}
+$('mcpAuthCopy').onclick = async () => {
+  if (!mcpAuthLastCode) return;
+  try {
+    await navigator.clipboard.writeText(mcpAuthLastCode);
+    $('mcpAuthCopy').textContent = 'Copied';
+    setTimeout(() => { $('mcpAuthCopy').textContent = 'Copy code'; }, 1200);
+  } catch (_) {
+    prompt('Copy MCP auth code', mcpAuthLastCode);
+  }
+};
+setInterval(() => { void refreshMcpAuth(); }, 2000);
+void refreshMcpAuth();
+
+if (applyInboxDeepLink() || applyChatDeepLink()) {
+  load();
+  if (!location.hash.replace(/^#/, '').startsWith('inbox')) mailBadgeOnly();
+} else {
+  load();
+  mailBadgeOnly();
+}
 setInterval(load, 8000);
 setInterval(mailBadgeOnly, 60000);
 setInterval(autoSyncTick, 1000);

@@ -27,6 +27,62 @@ pub struct MailListItem {
     pub mtime: f64,
 }
 
+/// Per recipient-domain mailbox (“box”) — same grouping as the Fleet Inbox UI.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InboxBox {
+    pub domain: String,
+    pub total: usize,
+    pub unread: usize,
+}
+
+/// `(total, unread, boxes)` grouped by recipient domain.
+pub fn summarize_inbox(items: &[MailListItem]) -> (usize, usize, Vec<InboxBox>) {
+    use std::collections::BTreeMap;
+    let mut map: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut unread = 0usize;
+    for m in items {
+        if m.unread {
+            unread += 1;
+        }
+        let dom = recipient_domain(&m.to);
+        let e = map.entry(dom).or_insert((0, 0));
+        e.0 += 1;
+        if m.unread {
+            e.1 += 1;
+        }
+    }
+    let mut boxes: Vec<InboxBox> = map
+        .into_iter()
+        .map(|(domain, (total, u))| InboxBox {
+            domain,
+            total,
+            unread: u,
+        })
+        .collect();
+    boxes.sort_by(|a, b| {
+        b.unread
+            .cmp(&a.unread)
+            .then_with(|| a.domain.cmp(&b.domain))
+    });
+    (items.len(), unread, boxes)
+}
+
+pub(crate) fn recipient_domain(to: &str) -> String {
+    let s = to.trim();
+    if let Some(at) = s.rfind('@') {
+        let rest = &s[at + 1..];
+        let host: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+            .collect();
+        let host = host.trim_end_matches(['>', ',', ';', ' ', '\t']);
+        if host.contains('.') && host.len() >= 3 {
+            return host.to_ascii_lowercase();
+        }
+    }
+    "(other)".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MailMessage {
     pub id: String,
@@ -153,6 +209,20 @@ pub fn mark_read(cfg: &OpsConfig, fleet: &FleetFile, id: &str) -> Result<MailLis
     Ok(item)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MailMarkAllResult {
+    pub marked: usize,
+    pub messages: Vec<MailListItem>,
+}
+
+/// Move every Maildir ``new/`` message to ``cur/`` (mark all unread as read).
+pub fn mark_read_all(cfg: &OpsConfig, fleet: &FleetFile) -> Result<MailMarkAllResult> {
+    let stdout = run_mail_py(cfg, fleet, "mark-read-all", &[])?;
+    let out: MailMarkAllResult = serde_json::from_str(&stdout)
+        .with_context(|| format!("parse mark-read-all: {stdout}"))?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +232,51 @@ mod tests {
         assert!(validate_mail_id("../etc/passwd").is_err());
         assert!(validate_mail_id("a/b").is_err());
         assert!(validate_mail_id("1792248367.6634f390.prod-instance-17901615903190413").is_ok());
+    }
+
+    #[test]
+    fn summarize_groups_by_domain() {
+        let items = vec![
+            MailListItem {
+                id: "1".into(),
+                folder: "new".into(),
+                from: "a@x".into(),
+                to: "ari@clevertree.net".into(),
+                subject: "hi".into(),
+                date: "".into(),
+                unread: true,
+                mtime: 1.0,
+            },
+            MailListItem {
+                id: "2".into(),
+                folder: "cur".into(),
+                from: "b@x".into(),
+                to: "batch@quizgate.app".into(),
+                subject: "q".into(),
+                date: "".into(),
+                unread: false,
+                mtime: 2.0,
+            },
+            MailListItem {
+                id: "3".into(),
+                folder: "new".into(),
+                from: "c@x".into(),
+                to: "ops@clevertree.net".into(),
+                subject: "o".into(),
+                date: "".into(),
+                unread: true,
+                mtime: 3.0,
+            },
+        ];
+        let (total, unread, boxes) = summarize_inbox(&items);
+        assert_eq!(total, 3);
+        assert_eq!(unread, 2);
+        assert_eq!(boxes.len(), 2);
+        assert_eq!(boxes[0].domain, "clevertree.net");
+        assert_eq!(boxes[0].total, 2);
+        assert_eq!(boxes[0].unread, 2);
+        assert_eq!(boxes[1].domain, "quizgate.app");
+        assert_eq!(boxes[1].unread, 0);
     }
 
     #[test]
@@ -193,5 +308,7 @@ mod tests {
     fn shared_helper_mentions_commands() {
         assert!(MAILDIR_INBOX_PY.contains("cmd_list"));
         assert!(MAILDIR_INBOX_PY.contains("mark-read"));
+        assert!(MAILDIR_INBOX_PY.contains("mark-read-all"));
+        assert!(MAILDIR_INBOX_PY.contains("cmd_mark_read_all"));
     }
 }

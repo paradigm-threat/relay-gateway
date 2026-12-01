@@ -242,6 +242,32 @@ impl MeshLog {
         Ok(())
     }
 
+    /// Send a direct query (DM). Used for mail inbox notifies / `!mail` replies.
+    /// Does **not** echo into the `#relay` ring buffer.
+    pub fn send_privmsg(&self, target: &str, text: &str) -> Result<(), String> {
+        let connected = self.inner.lock().map(|g| g.connected).unwrap_or(false);
+        if !connected {
+            return Err("not connected to IRC".into());
+        }
+        let nick: String = target
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '[' | ']' | '\\' | '`' | '{' | '}' | '|'))
+            .take(32)
+            .collect();
+        if nick.is_empty() || nick.starts_with('#') {
+            return Err("invalid PRIVMSG target".into());
+        }
+        let clean: String = text
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(400)
+            .collect();
+        self.tx
+            .send(format!("PRIVMSG {nick} :{clean}"))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn resync(&self, node: &str) -> Result<(), String> {
         let n: String = node
             .chars()
@@ -531,19 +557,45 @@ async fn run_session(
                     }
                     "PRIVMSG" => {
                         let target = l.params.first().map(String::as_str).unwrap_or("");
-                        if !target.eq_ignore_ascii_case(&log.channel) { continue; }
                         let text = l.params.get(1).cloned().unwrap_or_default();
-                        let ll = LogLine {
-                            time: l.tags.get("time").cloned().unwrap_or_else(iso_now),
-                            nick: l.nick().unwrap_or("?").to_string(),
-                            account: l.tags.get("account").cloned().unwrap_or_default(),
-                            kind: classify(&text).to_string(),
-                            text,
-                        };
-                        let mid = l.tags.get("msgid").cloned();
-                        match l.tags.get("batch").and_then(|b| batches.get_mut(b)) {
-                            Some(v) => v.push((mid, ll)),
-                            None => log.push(mid.as_deref(), ll),
+                        let nick = l.nick().unwrap_or("?").to_string();
+                        let account = l.tags.get("account").cloned().unwrap_or_default();
+
+                        // Channel traffic → mesh log ring (unchanged).
+                        if target.eq_ignore_ascii_case(&log.channel) {
+                            let ll = LogLine {
+                                time: l.tags.get("time").cloned().unwrap_or_else(iso_now),
+                                nick,
+                                account,
+                                kind: classify(&text).to_string(),
+                                text,
+                            };
+                            let mid = l.tags.get("msgid").cloned();
+                            match l.tags.get("batch").and_then(|b| batches.get_mut(b)) {
+                                Some(v) => v.push((mid, ll)),
+                                None => log.push(mid.as_deref(), ll),
+                            }
+                            continue;
+                        }
+
+                        // DM to us → optional !mail command loop (never honor channel !mail).
+                        let to_us = target.eq_ignore_ascii_case(&log.account);
+                        if to_us {
+                            if let Some(replies) =
+                                crate::mail_irc::handle_dm(app, &account, &nick, &text).await
+                            {
+                                for reply in replies {
+                                    let clean: String = reply
+                                        .chars()
+                                        .map(|c| if c.is_control() { ' ' } else { c })
+                                        .take(400)
+                                        .collect();
+                                    if clean.is_empty() {
+                                        continue;
+                                    }
+                                    send(&mut wr, &format!("PRIVMSG {nick} :{clean}")).await?;
+                                }
+                            }
                         }
                     }
                     _ => {}

@@ -1,8 +1,6 @@
-# Mesh IRC (optional Relay feature pack)
+# Mesh IRC (Relay feature pack)
 
-Treat Ergo + per-node **irc-agent** as a sidecar ops bus complementary to HTTP peer hooks and `relay-ops` probing.
-
-Shared browser hosts + channel prefixes (`fb` / `ct` / `pt`, `#logs-*`): [`RELAY_CHAT.md`](RELAY_CHAT.md).
+Ergo + per-node **irc-agent** are the preferred **control-plane signal bus**. HTTP **`POST /hooks/peer`** remains a **legacy fallback** when `RELAY_IRC_MESH` is off. Product chat rooms share the same Ergo network (separate channels); see [`RELAY_CHAT.md`](RELAY_CHAT.md).
 
 ## Architecture
 
@@ -11,7 +9,7 @@ Shared browser hosts + channel prefixes (`fb` / `ct` / `pt`, `#logs-*`): [`RELAY
 - Each fleet node runs **irc-agent** (nick = short hostname: `pub1` / `mesh1` / `mesh2`). Historical Rackspace nicks `iad1` / `ord1` / `hkg1` are retired for this fleet.
 - **Trim policy:** journal mirror is **warn/error only** (`PRIORITY ≤ 4`) into `#logs`. Curated `/emit` info is allowed on `#relay` / `#relay-stats` (tip apply, heartbeats); info is **not** accepted into `#logs*`. Ergo durable history is for **chat**, not server INFO.
 - **Web traffic + RUM** stay on HTTP: `/api/status` `http` (`http_stats.sqlite`) and `/api/rum` — not IRC.
-- Tip sync authority remains **`POST /hooks/peer`**. Fleet health authority remains **`relay-ops` probe**.
+- **Tip sync signals:** preferred **`RELAY_IRC_MESH=1`** (`#relay` SYNC). Legacy **`POST /hooks/peer`** when IRC mesh is disabled. Fleet health authority remains **`relay-ops` probe**. Git objects still move over `git://` / `git fetch` only.
 
 ## Enable on gateway nodes
 
@@ -71,6 +69,18 @@ as *Replica ahead* and does not offer Sync. relay-ops reaches Ergo over **direct
 Fleet mesh clients (`RELAY_IRC_TLS=1`, `RELAY_IRC_MESH_ADDR=pub1.relaygateway.net:6697`,
 `RELAY_IRC_CLIENT_CERT` / `RELAY_IRC_CLIENT_KEY`) use the same path. Provision with
 `scripts/ensure-irc-mesh-certs.sh`. Plaintext IRC stays on `127.0.0.1:6667` for local chat-edge only.
+
+## Mail inbox over IRC DM
+
+relay-ops (same CertFP/SASL session as the `#relay` mesh log) can also act as a **private mail bot**:
+
+- **Push:** new Maildir messages → `PRIVMSG` to the allowlisted SASL account (`RELAY_OPS_MAIL_IRC_*`).
+- **Pull:** that account DMs `relay-ops` with `!mail list` / `latest` / `read` / `mark` / `markall`.
+- **Not** for `#relay` or `#logs` (ops noise + leak risk). Authorize by **account tag**, not nick.
+
+**Fleet UI surface:** Chat panel embeds Clevertree visitor IRC (`Direct @relay-ops` for mail; `#logs` / `#staff` / `#relay` / `#alerts` for ops). Operator Identity must be SASL **`clevertree`**. Human DMs use visitor_irc sessions on the chat host; the SI bridge stays ingest/system only.
+
+See [`MAIL_INBOUND.md`](./MAIL_INBOUND.md) § IRC DM and § Fleet UI Chat embed.
 
 ## Non-goals
 

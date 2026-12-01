@@ -604,6 +604,12 @@ fn try_ssr_client_hook_inner(req: &ClientHookSsrRequest<'_>) -> Option<ClientHoo
             reason = %e.reason,
             "SSR body failed quality gate; falling back"
         );
+        if let Ok(dir) = std::env::var("RELAY_SSR_DUMP_FAIL_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("fail.body.html"), &body_html);
+            let _ = std::fs::write(dir.join("fail.reason.txt"), &e.reason);
+        }
         return None;
     }
     tracing::info!(
