@@ -25,7 +25,7 @@ A dense stretch of fleet + park work. Two **major** capability adds; most of the
 |------|----------------|
 | **Email (receive-only)** | OpenSMTPD catch-all → Maildir as an optional install feature (`RELAY_FEAT_INBOUND_MAIL`); **relay-ops Inbox** is standard on every deployment (SSH-read of the MX host Maildir). No outbound SMTP — DNS MX stays a manual step. **[`docs/MAIL_INBOUND.md`](docs/MAIL_INBOUND.md)** · **[`docs/INSTALL_FEATURES.md`](docs/INSTALL_FEATURES.md)** |
 | **IRC / mesh chat** | Park LiveChat / ChatApp over Ergo + shared chat hosts; ops-side IRC bus docs (**[`docs/MESH_IRC.md`](docs/MESH_IRC.md)**, **[`docs/RELAY_CHAT.md`](docs/RELAY_CHAT.md)**); Caddy chat routes kept when regenerating park TLS. Chat is a **sidecar plane**, not inside the gateway binary. |
-| **SI routine cache (planned)** | Edge-style HIT/MISS for common SI asks (OS routine templates + slots first). Stub: `RELAY_INFERENCE_CACHE` / `src/inference_cache.rs`. Doc: **[`docs/SI_ROUTINE_CACHE.md`](docs/SI_ROUTINE_CACHE.md)**. Product language: **SI**, not “AI.” |
+| **SI OS MCP (M1)** | Seed cache (14 demo routines) + **`POST /api/mcp/clevos-os`** (`si_classify` / `si_cache_lookup` + stub `os_*`). Env: `RELAY_INFERENCE_CACHE` / `RELAY_SI_CACHE`. Docs: **[`docs/CLEVOS_OS_MCP.md`](docs/CLEVOS_OS_MCP.md)** · **[`docs/SI_ROUTINE_CACHE.md`](docs/SI_ROUTINE_CACHE.md)**. Product language: **SI**, not “AI.” |
 
 ### Hardening, ops, and park front-end (highlights)
 

@@ -87,10 +87,12 @@ struct SeedFile {
 
 #[derive(Debug, Clone)]
 struct CacheEntry {
+    #[allow(dead_code)]
     slots_schema: Vec<String>,
     plan: Vec<ToolPlanStep>,
     summary: String,
     confirm_required: bool,
+    #[allow(dead_code)]
     privacy: String,
     source: String,
 }
