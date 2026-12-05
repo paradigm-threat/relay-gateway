@@ -137,12 +137,25 @@ fn tools_list() -> Value {
         "type": "object",
         "properties": { "confirm": { "type": "boolean" } }
     });
+    let mesh_hist = json!({
+        "type": "object",
+        "properties": {
+            "ask": { "type": "string", "description": "Optional ask / substring to filter recent mesh events" },
+            "limit": { "type": "number", "description": "Max events (1–200, default 50)" }
+        }
+    });
 
     let mut tools = vec![
         tool_def("si_classify", "Classify an ask into OS routine template_id + slots (or non_os)", ask, true),
         tool_def("si_cache_lookup", "Lookup SI routine cache by template_id; returns HIT plan or MISS", lookup, true),
         tool_def("si_cache_put", "Store a templatized MCP tool plan in the local SI cache", put, false),
         tool_def("si_cache_stats", "SI routine cache counts and armed flag", empty.clone(), true),
+        tool_def(
+            "si_mesh_history",
+            "Prefer-local fleet IRC mesh history snapshot (before remote Chat backends)",
+            mesh_hist,
+            true,
+        ),
         tool_def("os_sys_status", "Uptime, load, mem, disk summary (stub OK)", empty.clone(), true),
         tool_def("os_sys_shutdown", "Shut down — requires confirm: true (simulated unless RELAY_OS_MCP_REAL_EXEC=1)", confirm_obj.clone(), false),
         tool_def("os_sys_restart", "Restart — requires confirm: true (simulated unless RELAY_OS_MCP_REAL_EXEC=1)", confirm_obj, false),
@@ -429,6 +442,18 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 )
             }
             "si_cache_stats" => Ok(store().stats()),
+            "si_mesh_history" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(50);
+                let ask = args
+                    .get("ask")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| args.get("q").and_then(|v| v.as_str()));
+                Ok(crate::irc_mesh::mesh_history_for_si(limit, ask))
+            }
             "os_sys_status" => Ok(json!({
                 "stub": true,
                 "uptime_hint_sec": uptime_secs() % 86400,
@@ -674,6 +699,7 @@ pub async fn get_mcp_os(
             "seedCount": store().seed_count(),
             "seedOrigin": store().seed_origin(),
             "schemaVersion": store().schema_version(),
+            "meshHistoryPrefer": true,
         }),
     )
 }

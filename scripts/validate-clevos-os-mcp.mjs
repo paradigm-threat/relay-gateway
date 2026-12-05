@@ -210,11 +210,34 @@ async function main () {
   console.log('peer lookup', peerLookup.status, peerLookupJ?.status, peerLookupJ?.source)
   if (peerLookupJ?.status !== 'HIT' || peerLookupJ?.source !== 'lan') failed = true
 
+  // Mesh-history prefer (hub may be down — still must return JSON shape)
+  const meshHist = await fetch(`${base}/api/si-cache/mesh-history?limit=10`)
+  const meshJ = await meshHist.json()
+  console.log('mesh-history', meshHist.status, {
+    ok: meshJ.ok,
+    available: meshJ.available,
+    events: Array.isArray(meshJ.events) ? meshJ.events.length : null,
+  })
+  if (!meshHist.ok || meshJ.ok !== true || !Array.isArray(meshJ.events)) {
+    console.error('mesh-history shape failed')
+    failed = true
+  }
+  const meshTool = await rpc('tools/call', {
+    name: 'si_mesh_history',
+    arguments: { ask: 'SI_CACHE', limit: 8 },
+  }, 14)
+  const meshToolBody = toolPayload(meshTool.body)
+  console.log('si_mesh_history tool', meshToolBody?.ok, meshToolBody?.source)
+  if (meshToolBody?.ok !== true || meshToolBody?.source !== 'mesh') {
+    console.error('si_mesh_history tool failed')
+    failed = true
+  }
+
   if (failed) {
     console.error('FAIL')
     process.exitCode = 1
   } else {
-    console.log('OK — classify → distro seed HIT + M2 confirm + M4 persist/HTTP + M5 seedOrigin')
+    console.log('OK — classify → distro seed HIT + M2 confirm + M4 persist/HTTP + M5 seedOrigin + mesh-history prefer')
   }
 }
 

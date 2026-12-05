@@ -41,6 +41,8 @@ Env:
 
 Lookup order for `si_cache_lookup`: tip-local → LAN peers → miss (`backend: deferred`). HIT chip `source`: `local` \| `lan` \| `distro`.
 
+**Mesh-history prefer:** `si_mesh_history` / `GET /api/si-cache/mesh-history` returns recent fleet IRC events so Chat/console can answer from local mesh before remote backends. Clevertree `!question` probes local OS MCP first when reachable.
+
 `si_cache_put` with `privacy: fleet|distro` requires `confirm: true`, persists, pushes to peers, and posts `SI_CACHE WARM` on IRC when connected. **`privacy: distro`** redacts home paths / emails before store/propagate; LAN (`fleet`) may stay richer.
 
 ## Confirm + execute (M2)

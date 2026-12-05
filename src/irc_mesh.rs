@@ -1182,6 +1182,94 @@ pub fn announce_si_cache_warm(template_id: &str) -> bool {
     true
 }
 
+/// Snapshot of recent fleet mesh events for SI / Chat prefer-local (before remote backends).
+/// Filter `q` is a case-insensitive substring over account + text. Empty hub → `available: false`.
+pub fn mesh_history_for_si(limit: usize, q: Option<&str>) -> serde_json::Value {
+    let limit = limit.clamp(1, 200);
+    let Some(hub) = hub() else {
+        return serde_json::json!({
+            "ok": true,
+            "available": false,
+            "source": "mesh",
+            "irc_connected": false,
+            "irc_enabled": mesh_mode_active(),
+            "events": [],
+            "nodes": {},
+            "message": "mesh hub not running",
+        });
+    };
+    let needle = q
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let mut events: Vec<serde_json::Value> = hub
+        .recent_events(limit.saturating_mul(2).min(EVENT_RING))
+        .into_iter()
+        .filter(|ev| {
+            let Some(ref n) = needle else {
+                return true;
+            };
+            let hay = format!("{} {}", ev.account, ev.text).to_ascii_lowercase();
+            hay.contains(n)
+        })
+        .take(limit)
+        .map(|ev| {
+            serde_json::json!({
+                "ts": ev.ts,
+                "account": ev.account,
+                "text": ev.text,
+                "replay": ev.replay,
+            })
+        })
+        .collect();
+    // Prefer newest-last for Chat hydrate consumers.
+    if needle.is_some() {
+        // already filtered; keep chronological from ring
+    }
+    let nodes = hub.known_nodes();
+    let node_map: serde_json::Map<String, serde_json::Value> = nodes
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k,
+                serde_json::json!({
+                    "role": v.role,
+                    "ver": v.ver,
+                    "last_seen": v.last_seen,
+                }),
+            )
+        })
+        .collect();
+    // If filter emptied the list, still return unfiltered tip so callers know mesh is live.
+    let filtered = needle.is_some();
+    if events.is_empty() && filtered {
+        events = hub
+            .recent_events(limit.min(20))
+            .into_iter()
+            .map(|ev| {
+                serde_json::json!({
+                    "ts": ev.ts,
+                    "account": ev.account,
+                    "text": ev.text,
+                    "replay": ev.replay,
+                })
+            })
+            .collect();
+    }
+    serde_json::json!({
+        "ok": true,
+        "available": true,
+        "source": "mesh",
+        "prefer": "local",
+        "irc_connected": hub.is_connected(),
+        "irc_enabled": mesh_mode_active(),
+        "account": hub.cfg.account,
+        "channel": hub.cfg.channel,
+        "events": events,
+        "nodes": serde_json::Value::Object(node_map),
+        "q": q.unwrap_or(""),
+    })
+}
+
 /// Keep only the newest `SYNC` per (repo, branch) from a chathistory replay batch.
 pub fn collapse_replay(batch: Vec<Inbound>, own_account: &str) -> Vec<Inbound> {
     let mut latest: HashMap<(String, String), Inbound> = HashMap::new();

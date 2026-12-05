@@ -92,3 +92,21 @@ pub async fn put_si_cache_entry(Json(body): Json<Value>) -> impl IntoResponse {
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     }
 }
+
+#[derive(Debug, Deserialize)]
+pub struct MeshHistoryQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+    /// Optional substring filter (case-insensitive) over event text / account.
+    #[serde(default)]
+    pub q: Option<String>,
+}
+
+/// `GET /api/si-cache/mesh-history` — recent fleet IRC mesh events for Chat /
+/// console prefer-local (before remote backends). Empty when mesh hub is down.
+pub async fn get_si_cache_mesh_history(Query(q): Query<MeshHistoryQuery>) -> impl IntoResponse {
+    Json(crate::irc_mesh::mesh_history_for_si(
+        q.limit.unwrap_or(50),
+        q.q.as_deref(),
+    ))
+}
