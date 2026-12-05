@@ -82,19 +82,21 @@ Do **not** flip Profile D `HOME=yes` for this work.
 ## Smoke
 
 ```bash
-# with gateway listening on :8080
-node scripts/validate-clevos-os-mcp.mjs http://127.0.0.1:8080
+# Dev/fleet default :8080 (run-debug / RELAY_HTTP_PORT). Appliance image: :8088
+# (relay-os systemd RELAY_BIND=127.0.0.1:8088); console UI defaults to :8088.
+GW="${GW:-http://127.0.0.1:8080}"
+node scripts/validate-clevos-os-mcp.mjs "$GW"
 
 # seed + store health (M5: seedOrigin / seedPath)
-curl -sS 'http://127.0.0.1:8080/api/si-cache'
-curl -sS 'http://127.0.0.1:8080/api/mcp/clevos-os?health=1'
+curl -sS "$GW/api/si-cache"
+curl -sS "$GW/api/mcp/clevos-os?health=1"
 
 # peer LAN put → HIT (two gateways; B has RELAY_SI_CACHE_PEERS=http://A:port)
-curl -sS -X POST 'http://127.0.0.1:8080/api/mcp/clevos-os' \
+curl -sS -X POST "$GW/api/mcp/clevos-os" \
   -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"si_classify","arguments":{"ask":"Shut down"}}}'
 
-curl -sS -X POST 'http://127.0.0.1:8080/api/mcp/clevos-os' \
+curl -sS -X POST "$GW/api/mcp/clevos-os" \
   -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"si_cache_lookup","arguments":{"template_id":"os.sys.shutdown","slots":{}}}}'
 ```
