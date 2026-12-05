@@ -72,6 +72,12 @@ pub fn build_router(state: AppState) -> Router {
                 .post(handlers::api_hits),
         )
         .route(
+            "/api/mcp/clevos-os",
+            get(handlers::mcp_os::get_mcp_os)
+                .post(handlers::mcp_os::post_mcp_os)
+                .delete(handlers::mcp_os::delete_mcp_os),
+        )
+        .route(
             "/api/mcp/:repo",
             get(handlers::mcp::get_mcp)
                 .post(handlers::mcp::post_mcp)

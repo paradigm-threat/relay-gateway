@@ -1,0 +1,192 @@
+{
+  "schema_version": "1",
+  "routines": [
+    {
+      "template_id": "os.pkg.install",
+      "slots_schema": ["package"],
+      "summary": "Install package {{package}}",
+      "confirm_required": true,
+      "plan": [
+        {
+          "tool": "os_pkg_install",
+          "args": { "package": "{{package}}", "confirm": true },
+          "confirm_required": true
+        }
+      ]
+    },
+    {
+      "template_id": "os.pkg.update",
+      "slots_schema": ["package"],
+      "summary": "Update {{package}}",
+      "confirm_required": true,
+      "plan": [
+        {
+          "tool": "os_pkg_update",
+          "args": { "package": "{{package}}", "confirm": true },
+          "confirm_required": true
+        }
+      ]
+    },
+    {
+      "template_id": "os.pkg.remove",
+      "slots_schema": ["package"],
+      "summary": "Remove package {{package}}",
+      "confirm_required": true,
+      "plan": [
+        {
+          "tool": "os_pkg_remove",
+          "args": { "package": "{{package}}", "confirm": true },
+          "confirm_required": true
+        }
+      ]
+    },
+    {
+      "template_id": "os.apps.list",
+      "slots_schema": ["query"],
+      "summary": "List installed / catalog apps",
+      "confirm_required": false,
+      "plan": [
+        {
+          "tool": "os_apps_list",
+          "args": { "query": "{{query}}" },
+          "confirm_required": false
+        }
+      ]
+    },
+    {
+      "template_id": "os.sys.shutdown",
+      "slots_schema": [],
+      "summary": "Shut down the system",
+      "confirm_required": true,
+      "plan": [
+        {
+          "tool": "os_sys_shutdown",
+          "args": { "confirm": true },
+          "confirm_required": true
+        }
+      ]
+    },
+    {
+      "template_id": "os.sys.restart",
+      "slots_schema": [],
+      "summary": "Restart the system",
+      "confirm_required": true,
+      "plan": [
+        {
+          "tool": "os_sys_restart",
+          "args": { "confirm": true },
+          "confirm_required": true
+        }
+      ]
+    },
+    {
+      "template_id": "os.settings.open",
+      "slots_schema": ["panel"],
+      "summary": "Open Settings{{panel}}",
+      "confirm_required": false,
+      "plan": [
+        {
+          "tool": "os_settings_open",
+          "args": { "panel": "{{panel}}" },
+          "confirm_required": false
+        }
+      ]
+    },
+    {
+      "template_id": "os.sys.status",
+      "slots_schema": [],
+      "summary": "Report system status (uptime, load, mem, disk)",
+      "confirm_required": false,
+      "plan": [
+        {
+          "tool": "os_sys_status",
+          "args": {},
+          "confirm_required": false
+        }
+      ]
+    },
+    {
+      "template_id": "os.net.wifi_list",
+      "slots_schema": [],
+      "summary": "List nearby Wi-Fi networks",
+      "confirm_required": false,
+      "plan": [
+        {
+          "tool": "os_wifi_list",
+          "args": {},
+          "confirm_required": false
+        }
+      ]
+    },
+    {
+      "template_id": "os.net.wifi_connect",
+      "slots_schema": ["ssid"],
+      "summary": "Connect to Wi-Fi {{ssid}}",
+      "confirm_required": true,
+      "plan": [
+        {
+          "tool": "os_wifi_list",
+          "args": {},
+          "confirm_required": false
+        },
+        {
+          "tool": "os_wifi_connect",
+          "args": { "ssid": "{{ssid}}", "confirm": true },
+          "confirm_required": true
+        }
+      ]
+    },
+    {
+      "template_id": "os.net.status",
+      "slots_schema": [],
+      "summary": "Report network interface status",
+      "confirm_required": false,
+      "plan": [
+        {
+          "tool": "os_net_status",
+          "args": {},
+          "confirm_required": false
+        }
+      ]
+    },
+    {
+      "template_id": "os.mesh.receiver_enter",
+      "slots_schema": [],
+      "summary": "Enter receiver mode (accept fleet share / cast / sync)",
+      "confirm_required": true,
+      "plan": [
+        {
+          "tool": "os_receiver_enter",
+          "args": { "confirm": true },
+          "confirm_required": true
+        }
+      ]
+    },
+    {
+      "template_id": "os.mesh.receiver_leave",
+      "slots_schema": [],
+      "summary": "Leave receiver mode",
+      "confirm_required": false,
+      "plan": [
+        {
+          "tool": "os_receiver_leave",
+          "args": {},
+          "confirm_required": false
+        }
+      ]
+    },
+    {
+      "template_id": "os.mesh.status",
+      "slots_schema": [],
+      "summary": "Report fleet / mesh status",
+      "confirm_required": false,
+      "plan": [
+        {
+          "tool": "os_mesh_status",
+          "args": {},
+          "confirm_required": false
+        }
+      ]
+    }
+  ]
+}

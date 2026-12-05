@@ -1,0 +1,677 @@
+//! Streamable HTTP MCP for manage-my-OS (`/api/mcp/clevos-os`).
+//!
+//! Same tools for onboard SI agent and user/console clients.
+//! See `relay-os/docs/SI_OS_MCP.md`.
+
+use crate::inference_cache::{self, store};
+use axum::{
+    extract::{Query, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::types::{AppState, ServeContext};
+
+const SERVER_NAME: &str = "clevos-os";
+const SERVER_VERSION: &str = "0.1.0";
+
+/// Mild session flag for receiver mode (in-process stub).
+static RECEIVER_MODE: Mutex<bool> = Mutex::new(false);
+
+fn json_response(status: StatusCode, body: Value) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        Json(body),
+    )
+        .into_response()
+}
+
+fn json_tool_result(data: Value) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".into())
+        }],
+        "isError": false
+    })
+}
+
+fn json_tool_error(message: impl AsRef<str>) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": message.as_ref()
+        }],
+        "isError": true
+    })
+}
+
+fn tool_def(
+    name: &str,
+    description: &str,
+    schema: Value,
+    read_only: bool,
+) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": schema,
+        "annotations": { "readOnlyHint": read_only }
+    })
+}
+
+fn tools_list() -> Value {
+    let empty = json!({ "type": "object", "properties": {} });
+    let ask = json!({
+        "type": "object",
+        "required": ["ask"],
+        "properties": { "ask": { "type": "string", "description": "User ask to classify into an OS routine template" } }
+    });
+    let lookup = json!({
+        "type": "object",
+        "required": ["template_id"],
+        "properties": {
+            "template_id": { "type": "string" },
+            "slots": { "type": "object" },
+            "schema_version": { "type": "string" }
+        }
+    });
+    let put = json!({
+        "type": "object",
+        "required": ["template_id", "plan"],
+        "properties": {
+            "template_id": { "type": "string" },
+            "slots_schema": { "type": "array", "items": { "type": "string" } },
+            "plan": {},
+            "summary": { "type": "string" },
+            "privacy": { "type": "string", "enum": ["local", "fleet", "distro"] },
+            "confirm_required": { "type": "boolean" },
+            "confirm": { "type": "boolean" }
+        }
+    });
+    let confirm_obj = json!({
+        "type": "object",
+        "properties": {
+            "confirm": { "type": "boolean" },
+            "delay_sec": { "type": "number" }
+        }
+    });
+    let pkg = json!({
+        "type": "object",
+        "required": ["package"],
+        "properties": {
+            "package": { "type": "string" },
+            "confirm": { "type": "boolean" }
+        }
+    });
+    let pkg_opt = json!({
+        "type": "object",
+        "properties": {
+            "package": { "type": "string" },
+            "confirm": { "type": "boolean" }
+        }
+    });
+    let settings = json!({
+        "type": "object",
+        "properties": { "panel": { "type": "string" } }
+    });
+    let apps = json!({
+        "type": "object",
+        "properties": { "query": { "type": "string" } }
+    });
+    let wifi = json!({
+        "type": "object",
+        "required": ["ssid"],
+        "properties": {
+            "ssid": { "type": "string" },
+            "confirm": { "type": "boolean" }
+        }
+    });
+    let receiver = json!({
+        "type": "object",
+        "properties": { "confirm": { "type": "boolean" } }
+    });
+
+    let mut tools = vec![
+        tool_def("si_classify", "Classify an ask into OS routine template_id + slots (or non_os)", ask, true),
+        tool_def("si_cache_lookup", "Lookup SI routine cache by template_id; returns HIT plan or MISS", lookup, true),
+        tool_def("si_cache_put", "Store a templatized MCP tool plan in the local SI cache", put, false),
+        tool_def("si_cache_stats", "SI routine cache counts and armed flag", empty.clone(), true),
+        tool_def("os_sys_status", "Uptime, load, mem, disk summary (stub OK)", empty.clone(), true),
+        tool_def("os_sys_shutdown", "Shut down (M1 stub — requires confirm; does not power off)", confirm_obj.clone(), false),
+        tool_def("os_sys_restart", "Restart (M1 stub — requires confirm; does not reboot)", confirm_obj, false),
+        tool_def("os_settings_open", "Open Settings panel (stub URL / status)", settings, true),
+        tool_def("os_apps_list", "List installed / catalog apps (demo stub)", apps, true),
+        tool_def("os_pkg_install", "Install package (M1 stub — requires confirm)", pkg.clone(), false),
+        tool_def("os_pkg_update", "Update package or system (M1 stub — requires confirm)", pkg_opt, false),
+        tool_def("os_pkg_remove", "Remove package (M1 stub — requires confirm)", pkg, false),
+        tool_def("os_net_status", "Network iface / IP summary (stub)", empty.clone(), true),
+        tool_def("os_wifi_list", "List Wi-Fi SSIDs (stub list)", empty.clone(), true),
+        tool_def("os_wifi_connect", "Connect to Wi-Fi (M1 stub — requires confirm)", wifi, false),
+        tool_def("os_mesh_status", "Fleet / IRC mesh status + cache armed", empty.clone(), true),
+        tool_def("os_receiver_enter", "Enter receiver mode (mild confirm; in-process stub)", receiver, false),
+        tool_def("os_receiver_leave", "Leave receiver mode", empty, true),
+    ];
+    tools.sort_by(|a, b| {
+        a.get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .cmp(b.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+    });
+    json!({ "tools": tools })
+}
+
+fn confirm_true(args: &Value) -> bool {
+    match args.get("confirm") {
+        Some(Value::Bool(true)) => true,
+        Some(Value::String(s)) => s == "true" || s == "1",
+        Some(Value::Number(n)) => n.as_u64() == Some(1),
+        _ => false,
+    }
+}
+
+fn destructive_stub(tool: &str, args: &Value, detail: Value) -> Value {
+    if !confirm_true(args) {
+        return json!({
+            "status": "confirm_required",
+            "tool": tool,
+            "executed": false,
+            "message": format!("{tool} requires confirm: true (destructive; never auto-executes on cache HIT)"),
+            "plan_hint": detail,
+        });
+    }
+    json!({
+        "status": "stubbed",
+        "tool": tool,
+        "executed": false,
+        "confirm": true,
+        "message": format!("{tool} accepted confirm but execution is deferred to M2"),
+        "detail": detail,
+    })
+}
+
+fn uptime_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn call_tool(name: &str, args: &Value) -> Value {
+    let result = (|| -> Result<Value, String> {
+        match name {
+            "si_classify" => {
+                let ask = args
+                    .get("ask")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "ask is required".to_string())?;
+                Ok(store().classify(ask))
+            }
+            "si_cache_lookup" => {
+                let template_id = args
+                    .get("template_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "template_id is required".to_string())?;
+                let slots = args.get("slots").cloned().unwrap_or(json!({}));
+                let schema_version = args.get("schema_version").and_then(|v| v.as_str());
+                Ok(store().lookup(template_id, &slots, schema_version))
+            }
+            "si_cache_put" => {
+                let template_id = args
+                    .get("template_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "template_id is required".to_string())?;
+                let plan = args
+                    .get("plan")
+                    .cloned()
+                    .ok_or_else(|| "plan is required".to_string())?;
+                let slots_schema: Vec<String> = args
+                    .get("slots_schema")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let privacy = args
+                    .get("privacy")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("local");
+                let summary = args
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                let confirm_required = args
+                    .get("confirm_required")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                store().put_with_confirm(
+                    template_id,
+                    &slots_schema,
+                    plan,
+                    summary,
+                    privacy,
+                    confirm_required,
+                    confirm_true(args),
+                )
+            }
+            "si_cache_stats" => Ok(store().stats()),
+            "os_sys_status" => Ok(json!({
+                "stub": true,
+                "uptime_hint_sec": uptime_secs() % 86400,
+                "load": [0.12, 0.18, 0.15],
+                "mem": { "total_mb": 8192, "used_mb": 3200, "avail_mb": 4992 },
+                "disk": { "root_pct": 42, "free_gb": 48.5 },
+            })),
+            "os_sys_shutdown" => Ok(destructive_stub(
+                name,
+                args,
+                json!({ "delay_sec": args.get("delay_sec").cloned().unwrap_or(json!(0)) }),
+            )),
+            "os_sys_restart" => Ok(destructive_stub(
+                name,
+                args,
+                json!({ "delay_sec": args.get("delay_sec").cloned().unwrap_or(json!(0)) }),
+            )),
+            "os_settings_open" => {
+                let panel = args.get("panel").and_then(|v| v.as_str()).unwrap_or("");
+                Ok(json!({
+                    "opened": true,
+                    "stub": true,
+                    "panel": if panel.is_empty() { Value::Null } else { json!(panel) },
+                    "url": if panel.is_empty() {
+                        "/settings/".to_string()
+                    } else {
+                        format!("/settings/?panel={panel}")
+                    }
+                }))
+            }
+            "os_apps_list" => {
+                let query = args
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let apps = vec![
+                    json!({ "id": "firefox", "name": "Firefox", "kind": "catalog" }),
+                    json!({ "id": "vlc", "name": "VLC", "kind": "catalog" }),
+                    json!({ "id": "settings", "name": "Settings", "kind": "system" }),
+                    json!({ "id": "chat", "name": "Chat", "kind": "system" }),
+                ];
+                let filtered: Vec<Value> = if query.is_empty() {
+                    apps
+                } else {
+                    apps.into_iter()
+                        .filter(|a| {
+                            a.get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .contains(&query)
+                                || a.get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase()
+                                    .contains(&query)
+                        })
+                        .collect()
+                };
+                Ok(json!({ "stub": true, "apps": filtered, "count": filtered.len() }))
+            }
+            "os_pkg_install" => {
+                let package = args
+                    .get("package")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "package is required".to_string())?;
+                Ok(destructive_stub(
+                    name,
+                    args,
+                    json!({ "package": package }),
+                ))
+            }
+            "os_pkg_update" => {
+                let package = args
+                    .get("package")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("*");
+                Ok(destructive_stub(
+                    name,
+                    args,
+                    json!({ "package": package }),
+                ))
+            }
+            "os_pkg_remove" => {
+                let package = args
+                    .get("package")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "package is required".to_string())?;
+                Ok(destructive_stub(
+                    name,
+                    args,
+                    json!({ "package": package }),
+                ))
+            }
+            "os_net_status" => Ok(json!({
+                "stub": true,
+                "ifaces": [
+                    { "name": "lo", "up": true, "addrs": ["127.0.0.1/8"] },
+                    { "name": "eth0", "up": true, "addrs": ["192.168.1.50/24"] }
+                ]
+            })),
+            "os_wifi_list" => Ok(json!({
+                "stub": true,
+                "ssids": [
+                    { "ssid": "HomeNet", "signal": -48 },
+                    { "ssid": "Guest", "signal": -67 },
+                    { "ssid": "FleetLab", "signal": -55 }
+                ]
+            })),
+            "os_wifi_connect" => {
+                let ssid = args
+                    .get("ssid")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "ssid is required".to_string())?;
+                Ok(destructive_stub(name, args, json!({ "ssid": ssid })))
+            }
+            "os_mesh_status" => {
+                let receiver = *RECEIVER_MODE.lock().expect("receiver lock");
+                Ok(json!({
+                    "stub": true,
+                    "irc_connected": false,
+                    "peers": [],
+                    "cache_armed": inference_cache::cache_armed(),
+                    "fleet_armed": inference_cache::enabled(),
+                    "seed_count": store().seed_count(),
+                    "receiver_mode": receiver,
+                }))
+            }
+            "os_receiver_enter" => {
+                // Mild confirm: accept without confirm but note it; with confirm set flag.
+                let mut mode = RECEIVER_MODE.lock().expect("receiver lock");
+                if !confirm_true(args) && !*mode {
+                    return Ok(json!({
+                        "status": "confirm_required",
+                        "tool": name,
+                        "executed": false,
+                        "message": "os_receiver_enter recommends confirm: true (mild mutate)",
+                        "mode": if *mode { "receiver" } else { "normal" },
+                    }));
+                }
+                *mode = true;
+                Ok(json!({ "mode": "receiver", "stub": true }))
+            }
+            "os_receiver_leave" => {
+                *RECEIVER_MODE.lock().expect("receiver lock") = false;
+                Ok(json!({ "mode": "normal", "stub": true }))
+            }
+            other => Err(format!("Unknown tool: {other}")),
+        }
+    })();
+
+    match result {
+        Ok(data) => json_tool_result(data),
+        Err(e) => json_tool_error(e),
+    }
+}
+
+fn handle_jsonrpc(body: &Value) -> Value {
+    let id = body.get("id").cloned().unwrap_or(Value::Null);
+    let method = body.get("method").and_then(|m| m.as_str()).unwrap_or("");
+
+    if body.get("id").is_none() && (method.starts_with("notifications/") || method == "initialized")
+    {
+        return json!({});
+    }
+
+    let result = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {
+                "tools": { "listChanged": false }
+            },
+            "serverInfo": {
+                "name": SERVER_NAME,
+                "version": SERVER_VERSION
+            }
+        })),
+        "tools/list" | "list_tools" => Ok(tools_list()),
+        "tools/call" | "call_tool" => {
+            let params = body.get("params").cloned().unwrap_or(json!({}));
+            let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            if name.is_empty() {
+                Err("params.name is required".to_string())
+            } else {
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                Ok(call_tool(name, &args))
+            }
+        }
+        "ping" => Ok(json!({})),
+        "" => Err("missing method".into()),
+        other => Err(format!("Method not found: {other}")),
+    };
+
+    match result {
+        Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
+        Err(e) => {
+            let code = if e.starts_with("Method not found") {
+                -32601
+            } else if e.contains("required") {
+                -32602
+            } else {
+                -32000
+            };
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": e }
+            })
+        }
+    }
+}
+
+/// GET /api/mcp/clevos-os?health=1
+pub async fn get_mcp_os(
+    State(_state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if q.get("health").map(|s| s.as_str()) != Some("1") {
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "POST, GET, DELETE")],
+            "Use POST for MCP JSON-RPC, GET ?health=1, or DELETE for session teardown",
+        )
+            .into_response();
+    }
+    let tool_count = tools_list()
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    json_response(
+        StatusCode::OK,
+        json!({
+            "name": SERVER_NAME,
+            "version": SERVER_VERSION,
+            "status": "ok",
+            "transport": "streamable-http",
+            "stateless": true,
+            "mcpEnabled": true,
+            "toolCount": tool_count,
+            "cacheArmed": inference_cache::cache_armed(),
+            "fleetArmed": inference_cache::enabled(),
+            "seedCount": store().seed_count(),
+            "schemaVersion": store().schema_version(),
+        }),
+    )
+}
+
+/// DELETE /api/mcp/clevos-os — stateless session teardown.
+pub async fn delete_mcp_os(State(_state): State<AppState>) -> Response {
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// POST /api/mcp/clevos-os — MCP JSON-RPC (stateless).
+pub async fn post_mcp_os(
+    State(_state): State<AppState>,
+    body: Option<Json<Value>>,
+) -> Response {
+    let Some(Json(body)) = body else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "JSON body required" }),
+        );
+    };
+
+    if let Value::Array(batch) = &body {
+        let out: Vec<Value> = batch
+            .iter()
+            .map(handle_jsonrpc)
+            .filter(|r| r.as_object().map(|o| !o.is_empty()).unwrap_or(true))
+            .collect();
+        return json_response(StatusCode::OK, Value::Array(out));
+    }
+
+    let resp = handle_jsonrpc(&body);
+    if resp.as_object().map(|o| o.is_empty()).unwrap_or(false) {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    json_response(StatusCode::OK, resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use std::path::PathBuf;
+
+    fn test_state() -> AppState {
+        // Minimal state — mcp_os does not touch repos.
+        AppState {
+            repo_path: PathBuf::from("/tmp"),
+            serve_context: ServeContext::BareFleet,
+            static_paths: Vec::new(),
+            node_fqdn: None,
+            relay_server_id: None,
+            authorized_repos: None,
+            parked_domains: None,
+            features_manifest: None,
+            git_ensure_bare_enabled: false,
+            web_assets_repo: None,
+            web_assets_branch: "main".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn health_reports_seed_and_tools() {
+        let resp = get_mcp_os(
+            State(test_state()),
+            Query([("health".into(), "1".into())].into_iter().collect()),
+        )
+        .await;
+        let (p, b) = resp.into_response().into_parts();
+        assert_eq!(p.status, StatusCode::OK);
+        let j: Value = serde_json::from_slice(&to_bytes(b, usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(j["mcpEnabled"], true);
+        assert_eq!(j["seedCount"], 14);
+        assert!(j["toolCount"].as_u64().unwrap() >= 18);
+        assert_eq!(j["cacheArmed"], true);
+    }
+
+    #[tokio::test]
+    async fn classify_lookup_shutdown_hit() {
+        let state = test_state();
+        let classify = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "si_classify", "arguments": { "ask": "Shut down please" } }
+        });
+        let resp = post_mcp_os(State(state.clone()), Some(Json(classify))).await;
+        let (p, b) = resp.into_response().into_parts();
+        assert_eq!(p.status, StatusCode::OK);
+        let j: Value = serde_json::from_slice(&to_bytes(b, usize::MAX).await.unwrap()).unwrap();
+        let text = j["result"]["content"][0]["text"].as_str().unwrap();
+        let inner: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(inner["template_id"], "os.sys.shutdown");
+
+        let lookup = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "si_cache_lookup",
+                "arguments": { "template_id": "os.sys.shutdown", "slots": {} }
+            }
+        });
+        let resp2 = post_mcp_os(State(state), Some(Json(lookup))).await;
+        let (p2, b2) = resp2.into_response().into_parts();
+        assert_eq!(p2.status, StatusCode::OK);
+        let j2: Value = serde_json::from_slice(&to_bytes(b2, usize::MAX).await.unwrap()).unwrap();
+        let text2 = j2["result"]["content"][0]["text"].as_str().unwrap();
+        let hit: Value = serde_json::from_str(text2).unwrap();
+        assert_eq!(hit["status"], "HIT");
+        assert_eq!(hit["plan"]["steps"][0]["tool"], "os_sys_shutdown");
+        assert_eq!(hit["plan"]["steps"][0]["confirm_required"], true);
+    }
+
+    #[tokio::test]
+    async fn classify_lookup_install_hit() {
+        let state = test_state();
+        let classify = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "si_classify", "arguments": { "ask": "Install Firefox" } }
+        });
+        let resp = post_mcp_os(State(state.clone()), Some(Json(classify))).await;
+        let (_, b) = resp.into_response().into_parts();
+        let j: Value = serde_json::from_slice(&to_bytes(b, usize::MAX).await.unwrap()).unwrap();
+        let inner: Value =
+            serde_json::from_str(j["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["template_id"], "os.pkg.install");
+        assert_eq!(inner["slots"]["package"], "firefox");
+
+        let lookup = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "si_cache_lookup",
+                "arguments": {
+                    "template_id": inner["template_id"],
+                    "slots": inner["slots"]
+                }
+            }
+        });
+        let resp2 = post_mcp_os(State(state), Some(Json(lookup))).await;
+        let (_, b2) = resp2.into_response().into_parts();
+        let j2: Value = serde_json::from_slice(&to_bytes(b2, usize::MAX).await.unwrap()).unwrap();
+        let hit: Value =
+            serde_json::from_str(j2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(hit["status"], "HIT");
+        assert_eq!(hit["plan"]["steps"][0]["args"]["package"], "firefox");
+    }
+
+    #[tokio::test]
+    async fn shutdown_without_confirm_is_gated() {
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "os_sys_shutdown", "arguments": {} }
+        });
+        let resp = post_mcp_os(State(test_state()), Some(Json(call))).await;
+        let (_, b) = resp.into_response().into_parts();
+        let j: Value = serde_json::from_slice(&to_bytes(b, usize::MAX).await.unwrap()).unwrap();
+        let inner: Value =
+            serde_json::from_str(j["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["status"], "confirm_required");
+        assert_eq!(inner["executed"], false);
+    }
+}
