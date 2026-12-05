@@ -9,7 +9,7 @@
 |-------|------------|-------|
 | `RELAY_INFERENCE_CACHE=1` / `RELAY_SI_CACHE=1` | Arms fleet flag; seed always loaded | Persist + LAN HTTP (M4) |
 | In-process seed | 14 demo routines (`src/si_routine_seed.json`) | Distro promotion (M5) |
-| OS MCP | **`POST /api/mcp/clevos-os`** — `si_*` + stub `os_*` | Destructive execute (M2); Chat prefer cache (M3) |
+| OS MCP | **`POST /api/mcp/clevos-os`** — `si_*` + confirm-gated `os_*` (M2 simulated execute) | Chat prefer cache (M3); LAN persist (M4) |
 | IRC mesh | Live HELLO / RESYNC / SYNC | Warm / invalidate signals for cache |
 | Per-repo MCP | `POST /api/mcp/:repo` | Unchanged sibling |
 

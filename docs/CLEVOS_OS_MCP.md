@@ -1,6 +1,6 @@
 # clevos OS MCP (`/api/mcp/clevos-os`)
 
-**Milestone:** M1 — seed cache + MCP surface  
+**Milestone:** **M2** — destructive tools execute only with `confirm: true` (simulated by default; host via `RELAY_OS_MCP_REAL_EXEC=1`)  
 **Canonical catalog:** sibling `relay-os/docs/SI_OS_MCP.md` · cache plan `relay-os/docs/SI_ROUTINE_CACHE.md`
 
 ## Endpoint
@@ -22,26 +22,36 @@ Env (fleet arm, optional for local HIT demos):
 - `RELAY_INFERENCE_CACHE=1`
 - alias `RELAY_SI_CACHE=1`
 
-## Tools (M1)
+## Confirm + execute (M2)
+
+| Call | Result |
+|------|--------|
+| Destructive tool **without** `confirm: true` | `{ status: "confirm_required", executed: false }` — even after a cache HIT |
+| Destructive tool **with** `confirm: true` | `{ executed: true, mode: "simulated"\|"host", … }` |
+
+Default mode is **simulated** (safe for demos/tests — never powers off or runs apt). Set `RELAY_OS_MCP_REAL_EXEC=1` for host `shutdown` / `apt-get` / `nmcli` (appliance only).
+
+## Tools
 
 **SI spine:** `si_classify`, `si_cache_lookup`, `si_cache_put`, `si_cache_stats`  
 **OS (read / stub):** `os_sys_status`, `os_apps_list`, `os_net_status`, `os_wifi_list`, `os_mesh_status`, `os_settings_open`, `os_receiver_leave`  
-**OS (confirm-gated stubs — no real execute until M2):** `os_sys_shutdown`, `os_sys_restart`, `os_pkg_install`, `os_pkg_update`, `os_pkg_remove`, `os_wifi_connect`, `os_receiver_enter`
+**OS (confirm-gated execute — M2):** `os_sys_shutdown`, `os_sys_restart`, `os_pkg_install`, `os_pkg_update`, `os_pkg_remove`, `os_wifi_connect`  
+**OS (mild confirm):** `os_receiver_enter`
 
 ## Chat / console (M3)
 
 Canonical console model: sibling **`relay-os/docs/CHAT.md`** (dual input + non-blocking).
 
-Later Profile C Chat or console should:
+Profile C `/chat/` / `/si-chat/` ships a local **SI console** strip (`relay-os` `/assets/clevos-si-console.js`) that:
 
-1. Accept **both** command-line style and plain spoken natural language on one surface (product: **SI**, not “AI”)
-2. `tools/call` → `si_classify` with the user ask (SI decides CLI vs NL / how to route)
+1. Accepts **both** command-line style and plain spoken natural language (product: **SI**, not “AI”)
+2. `tools/call` → `si_classify` with the user ask
 3. On OS template → `si_cache_lookup`
-4. On HIT → show plan; call named `os_*` tools (with `confirm: true` when required)
-5. Same URL as ops clients: `http://127.0.0.1:<port>/api/mcp/clevos-os`
-6. Stay **non-blocking**: do not treat the console as a wait-for-reply REPL — users may send more while prior classify/lookup/tool jobs run (queue / schedule / concurrent jobs)
+4. On HIT → shows plan + truthful `SI cache: local` chip; destructive steps need an explicit Confirm click (`confirm: true`)
+5. Same URL as ops clients: `http://127.0.0.1:<port>/api/mcp/clevos-os` (override `?mcp=` / `localStorage.clevosMcpBase`)
+6. Stays **non-blocking**: jobs run concurrently; input never waits for a reply
 
-Agent and user share this MCP endpoint only — no private host APIs.
+Clevertree Chat iframe remains the cloud SI surface. Agent and user share this MCP endpoint only — no private host APIs.
 
 Do **not** flip Profile D `HOME=yes` for this work.
 
@@ -60,9 +70,5 @@ curl -sS -X POST 'http://127.0.0.1:8080/api/mcp/clevos-os' \
 
 curl -sS -X POST 'http://127.0.0.1:8080/api/mcp/clevos-os' \
   -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"si_cache_lookup","arguments":{"template_id":"os.sys.shutdown","slots":{}}}}'
-
-curl -sS -X POST 'http://127.0.0.1:8080/api/mcp/clevos-os' \
-  -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"si_classify","arguments":{"ask":"Install Firefox"}}}'
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"os_sys_shutdown","arguments":{"confirm":true,"delay_sec":60}}}'
 ```

@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::types::{AppState, ServeContext};
 
 const SERVER_NAME: &str = "clevos-os";
-const SERVER_VERSION: &str = "0.1.0";
+const SERVER_VERSION: &str = "0.2.0";
 
 /// Mild session flag for receiver mode (in-process stub).
 static RECEIVER_MODE: Mutex<bool> = Mutex::new(false);
@@ -144,16 +144,16 @@ fn tools_list() -> Value {
         tool_def("si_cache_put", "Store a templatized MCP tool plan in the local SI cache", put, false),
         tool_def("si_cache_stats", "SI routine cache counts and armed flag", empty.clone(), true),
         tool_def("os_sys_status", "Uptime, load, mem, disk summary (stub OK)", empty.clone(), true),
-        tool_def("os_sys_shutdown", "Shut down (M1 stub — requires confirm; does not power off)", confirm_obj.clone(), false),
-        tool_def("os_sys_restart", "Restart (M1 stub — requires confirm; does not reboot)", confirm_obj, false),
+        tool_def("os_sys_shutdown", "Shut down — requires confirm: true (simulated unless RELAY_OS_MCP_REAL_EXEC=1)", confirm_obj.clone(), false),
+        tool_def("os_sys_restart", "Restart — requires confirm: true (simulated unless RELAY_OS_MCP_REAL_EXEC=1)", confirm_obj, false),
         tool_def("os_settings_open", "Open Settings panel (stub URL / status)", settings, true),
         tool_def("os_apps_list", "List installed / catalog apps (demo stub)", apps, true),
-        tool_def("os_pkg_install", "Install package (M1 stub — requires confirm)", pkg.clone(), false),
-        tool_def("os_pkg_update", "Update package or system (M1 stub — requires confirm)", pkg_opt, false),
-        tool_def("os_pkg_remove", "Remove package (M1 stub — requires confirm)", pkg, false),
+        tool_def("os_pkg_install", "Install package — requires confirm: true (simulated unless RELAY_OS_MCP_REAL_EXEC=1)", pkg.clone(), false),
+        tool_def("os_pkg_update", "Update package or system — requires confirm: true", pkg_opt, false),
+        tool_def("os_pkg_remove", "Remove package — requires confirm: true", pkg, false),
         tool_def("os_net_status", "Network iface / IP summary (stub)", empty.clone(), true),
         tool_def("os_wifi_list", "List Wi-Fi SSIDs (stub list)", empty.clone(), true),
-        tool_def("os_wifi_connect", "Connect to Wi-Fi (M1 stub — requires confirm)", wifi, false),
+        tool_def("os_wifi_connect", "Connect to Wi-Fi — requires confirm: true", wifi, false),
         tool_def("os_mesh_status", "Fleet / IRC mesh status + cache armed", empty.clone(), true),
         tool_def("os_receiver_enter", "Enter receiver mode (mild confirm; in-process stub)", receiver, false),
         tool_def("os_receiver_leave", "Leave receiver mode", empty, true),
@@ -176,24 +176,190 @@ fn confirm_true(args: &Value) -> bool {
     }
 }
 
-fn destructive_stub(tool: &str, args: &Value, detail: Value) -> Value {
-    if !confirm_true(args) {
-        return json!({
-            "status": "confirm_required",
-            "tool": tool,
-            "executed": false,
-            "message": format!("{tool} requires confirm: true (destructive; never auto-executes on cache HIT)"),
-            "plan_hint": detail,
-        });
-    }
+/// When true, destructive tools may invoke host commands (shutdown/apt/nmcli).
+/// Default off — M2 still returns `executed: true` in simulated mode so demos
+/// and tests never power off or mutate packages accidentally.
+fn real_exec_enabled() -> bool {
+    matches!(
+        std::env::var("RELAY_OS_MCP_REAL_EXEC")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn delay_sec(args: &Value) -> u64 {
+    args.get("delay_sec")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+        .unwrap_or(0)
+}
+
+fn confirm_required(tool: &str, detail: Value) -> Value {
     json!({
-        "status": "stubbed",
+        "status": "confirm_required",
         "tool": tool,
         "executed": false,
-        "confirm": true,
-        "message": format!("{tool} accepted confirm but execution is deferred to M2"),
-        "detail": detail,
+        "message": format!("{tool} requires confirm: true (destructive; never auto-executes on cache HIT)"),
+        "plan_hint": detail,
     })
+}
+
+/// Spawn a host command; returns Ok(stdout_summary) or Err(message).
+fn spawn_host(program: &str, args: &[&str]) -> Result<String, String> {
+    use std::process::Command;
+    let out = Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed to spawn {program}: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.success() {
+        Ok(if stdout.is_empty() { stderr } else { stdout })
+    } else {
+        Err(format!(
+            "{program} exited {}: {}",
+            out.status.code().unwrap_or(-1),
+            if stderr.is_empty() { stdout } else { stderr }
+        ))
+    }
+}
+
+fn execute_power(tool: &str, args: &Value, action: &str) -> Value {
+    let detail = json!({ "delay_sec": delay_sec(args) });
+    if !confirm_true(args) {
+        return confirm_required(tool, detail);
+    }
+    let delay = delay_sec(args);
+    if real_exec_enabled() {
+        // `shutdown` accepts +minutes; map seconds → minutes (ceil), 0 → now.
+        let when = if delay == 0 {
+            "now".to_string()
+        } else {
+            format!("+{}", delay.div_ceil(60).max(1))
+        };
+        let flag = if action == "reboot" { "-r" } else { "-h" };
+        match spawn_host("shutdown", &[flag, &when]) {
+            Ok(msg) => json!({
+                "scheduled": true,
+                "delay_sec": delay,
+                "executed": true,
+                "mode": "host",
+                "tool": tool,
+                "message": msg,
+            }),
+            Err(e) => json!({
+                "status": "error",
+                "scheduled": false,
+                "executed": false,
+                "mode": "host",
+                "tool": tool,
+                "message": e,
+            }),
+        }
+    } else {
+        json!({
+            "scheduled": true,
+            "delay_sec": delay,
+            "executed": true,
+            "mode": "simulated",
+            "tool": tool,
+            "message": format!("{tool} scheduled (simulated; set RELAY_OS_MCP_REAL_EXEC=1 for host {action})"),
+        })
+    }
+}
+
+fn execute_pkg(tool: &str, args: &Value, action: &str, package: &str) -> Value {
+    let detail = json!({ "package": package });
+    if !confirm_true(args) {
+        return confirm_required(tool, detail);
+    }
+    if real_exec_enabled() {
+        let result = match action {
+            "install" => spawn_host("apt-get", &["install", "-y", package]),
+            "remove" => spawn_host("apt-get", &["remove", "-y", package]),
+            "update" if package == "*" || package.is_empty() => {
+                spawn_host("apt-get", &["update"]).and_then(|_| {
+                    spawn_host("apt-get", &["upgrade", "-y"])
+                })
+            }
+            "update" => spawn_host("apt-get", &["install", "--only-upgrade", "-y", package]),
+            other => Err(format!("unknown pkg action: {other}")),
+        };
+        match result {
+            Ok(msg) => json!({
+                "status": "ok",
+                "queued": false,
+                "installed": action == "install",
+                "removed": action == "remove",
+                "updated": action == "update",
+                "package": package,
+                "executed": true,
+                "mode": "host",
+                "tool": tool,
+                "message": msg,
+            }),
+            Err(e) => json!({
+                "status": "error",
+                "package": package,
+                "executed": false,
+                "mode": "host",
+                "tool": tool,
+                "message": e,
+            }),
+        }
+    } else {
+        json!({
+            "status": "ok",
+            "queued": true,
+            "package": package,
+            "executed": true,
+            "mode": "simulated",
+            "tool": tool,
+            "message": format!("{tool} queued for {package} (simulated; set RELAY_OS_MCP_REAL_EXEC=1 for host apt)"),
+        })
+    }
+}
+
+fn execute_wifi_connect(tool: &str, args: &Value, ssid: &str) -> Value {
+    let detail = json!({ "ssid": ssid });
+    if !confirm_true(args) {
+        return confirm_required(tool, detail);
+    }
+    if real_exec_enabled() {
+        match spawn_host(
+            "nmcli",
+            &["device", "wifi", "connect", ssid],
+        ) {
+            Ok(msg) => json!({
+                "connected": true,
+                "ssid": ssid,
+                "executed": true,
+                "mode": "host",
+                "tool": tool,
+                "message": msg,
+            }),
+            Err(e) => json!({
+                "connected": false,
+                "ssid": ssid,
+                "executed": false,
+                "mode": "host",
+                "status": "error",
+                "tool": tool,
+                "message": e,
+            }),
+        }
+    } else {
+        json!({
+            "connected": true,
+            "stubbed": false,
+            "ssid": ssid,
+            "executed": true,
+            "mode": "simulated",
+            "tool": tool,
+            "message": format!("wifi connect to {ssid} (simulated; set RELAY_OS_MCP_REAL_EXEC=1 for nmcli)"),
+        })
+    }
 }
 
 fn uptime_secs() -> u64 {
@@ -270,16 +436,8 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 "mem": { "total_mb": 8192, "used_mb": 3200, "avail_mb": 4992 },
                 "disk": { "root_pct": 42, "free_gb": 48.5 },
             })),
-            "os_sys_shutdown" => Ok(destructive_stub(
-                name,
-                args,
-                json!({ "delay_sec": args.get("delay_sec").cloned().unwrap_or(json!(0)) }),
-            )),
-            "os_sys_restart" => Ok(destructive_stub(
-                name,
-                args,
-                json!({ "delay_sec": args.get("delay_sec").cloned().unwrap_or(json!(0)) }),
-            )),
+            "os_sys_shutdown" => Ok(execute_power(name, args, "poweroff")),
+            "os_sys_restart" => Ok(execute_power(name, args, "reboot")),
             "os_settings_open" => {
                 let panel = args.get("panel").and_then(|v| v.as_str()).unwrap_or("");
                 Ok(json!({
@@ -329,33 +487,21 @@ fn call_tool(name: &str, args: &Value) -> Value {
                     .get("package")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "package is required".to_string())?;
-                Ok(destructive_stub(
-                    name,
-                    args,
-                    json!({ "package": package }),
-                ))
+                Ok(execute_pkg(name, args, "install", package))
             }
             "os_pkg_update" => {
                 let package = args
                     .get("package")
                     .and_then(|v| v.as_str())
                     .unwrap_or("*");
-                Ok(destructive_stub(
-                    name,
-                    args,
-                    json!({ "package": package }),
-                ))
+                Ok(execute_pkg(name, args, "update", package))
             }
             "os_pkg_remove" => {
                 let package = args
                     .get("package")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "package is required".to_string())?;
-                Ok(destructive_stub(
-                    name,
-                    args,
-                    json!({ "package": package }),
-                ))
+                Ok(execute_pkg(name, args, "remove", package))
             }
             "os_net_status" => Ok(json!({
                 "stub": true,
@@ -377,7 +523,7 @@ fn call_tool(name: &str, args: &Value) -> Value {
                     .get("ssid")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "ssid is required".to_string())?;
-                Ok(destructive_stub(name, args, json!({ "ssid": ssid })))
+                Ok(execute_wifi_connect(name, args, ssid))
             }
             "os_mesh_status" => {
                 let receiver = *RECEIVER_MODE.lock().expect("receiver lock");
@@ -671,6 +817,90 @@ mod tests {
         let j: Value = serde_json::from_slice(&to_bytes(b, usize::MAX).await.unwrap()).unwrap();
         let inner: Value =
             serde_json::from_str(j["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["status"], "confirm_required");
+        assert_eq!(inner["executed"], false);
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_confirm_executes_simulated() {
+        // Ensure host power is not invoked in tests.
+        std::env::remove_var("RELAY_OS_MCP_REAL_EXEC");
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "os_sys_shutdown",
+                "arguments": { "confirm": true, "delay_sec": 30 }
+            }
+        });
+        let resp = post_mcp_os(State(test_state()), Some(Json(call))).await;
+        let (_, b) = resp.into_response().into_parts();
+        let j: Value = serde_json::from_slice(&to_bytes(b, usize::MAX).await.unwrap()).unwrap();
+        let inner: Value =
+            serde_json::from_str(j["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["scheduled"], true);
+        assert_eq!(inner["executed"], true);
+        assert_eq!(inner["mode"], "simulated");
+        assert_eq!(inner["delay_sec"], 30);
+    }
+
+    #[tokio::test]
+    async fn pkg_install_with_confirm_queues_simulated() {
+        std::env::remove_var("RELAY_OS_MCP_REAL_EXEC");
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "os_pkg_install",
+                "arguments": { "package": "firefox", "confirm": true }
+            }
+        });
+        let resp = post_mcp_os(State(test_state()), Some(Json(call))).await;
+        let (_, b) = resp.into_response().into_parts();
+        let j: Value = serde_json::from_slice(&to_bytes(b, usize::MAX).await.unwrap()).unwrap();
+        let inner: Value =
+            serde_json::from_str(j["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["executed"], true);
+        assert_eq!(inner["queued"], true);
+        assert_eq!(inner["package"], "firefox");
+        assert_eq!(inner["mode"], "simulated");
+    }
+
+    #[tokio::test]
+    async fn cache_hit_plan_still_requires_confirm_on_execute() {
+        // HIT returns a plan with confirm_required; calling the tool without
+        // confirm must not execute (silent HIT execute forbidden).
+        let lookup = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "si_cache_lookup",
+                "arguments": { "template_id": "os.sys.shutdown", "slots": {} }
+            }
+        });
+        let resp = post_mcp_os(State(test_state()), Some(Json(lookup))).await;
+        let (_, b) = resp.into_response().into_parts();
+        let j: Value = serde_json::from_slice(&to_bytes(b, usize::MAX).await.unwrap()).unwrap();
+        let hit: Value =
+            serde_json::from_str(j["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(hit["status"], "HIT");
+        assert_eq!(hit["plan"]["steps"][0]["confirm_required"], true);
+
+        let step_tool = hit["plan"]["steps"][0]["tool"].as_str().unwrap();
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": step_tool, "arguments": {} }
+        });
+        let resp2 = post_mcp_os(State(test_state()), Some(Json(call))).await;
+        let (_, b2) = resp2.into_response().into_parts();
+        let j2: Value = serde_json::from_slice(&to_bytes(b2, usize::MAX).await.unwrap()).unwrap();
+        let inner: Value =
+            serde_json::from_str(j2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(inner["status"], "confirm_required");
         assert_eq!(inner["executed"], false);
     }

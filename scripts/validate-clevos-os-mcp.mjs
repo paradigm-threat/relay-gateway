@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * M1 smoke: SI classify → cache lookup HIT for shutdown / install-app style asks.
+ * M1+M2 smoke: SI classify → cache lookup HIT; destructive tools gate without
+ * confirm and execute (simulated) with confirm: true.
  * Usage: node scripts/validate-clevos-os-mcp.mjs [baseUrl]
  *
  * Endpoint: POST /api/mcp/clevos-os  (sibling of per-repo /api/mcp/:repo)
@@ -90,20 +91,48 @@ async function main () {
   if (hit2?.status !== 'HIT' || hit2?.plan?.steps?.[0]?.args?.package !== 'firefox') failed = true
   if (hit2?.plan?.steps?.[0]?.confirm_required !== true) failed = true
 
-  // Destructive gate
+  // Destructive gate (M1/M2): no confirm → confirm_required
   const shut = await rpc('tools/call', { name: 'os_sys_shutdown', arguments: {} }, 7)
   const shutBody = toolPayload(shut.body)
   console.log('shutdown no confirm', shutBody?.status, shutBody?.executed)
   if (shutBody?.status !== 'confirm_required' || shutBody?.executed !== false) failed = true
 
-  const stats = await rpc('tools/call', { name: 'si_cache_stats', arguments: {} }, 8)
+  // M2: confirm: true → executed (simulated; never host power in this smoke)
+  const shutOk = await rpc('tools/call', {
+    name: 'os_sys_shutdown',
+    arguments: { confirm: true, delay_sec: 60 },
+  }, 8)
+  const shutOkBody = toolPayload(shutOk.body)
+  console.log('shutdown confirm', shutOkBody?.scheduled, shutOkBody?.executed, shutOkBody?.mode)
+  if (shutOkBody?.scheduled !== true || shutOkBody?.executed !== true || shutOkBody?.mode !== 'simulated') {
+    failed = true
+  }
+
+  const pkgOk = await rpc('tools/call', {
+    name: 'os_pkg_install',
+    arguments: { package: 'firefox', confirm: true },
+  }, 9)
+  const pkgOkBody = toolPayload(pkgOk.body)
+  console.log('pkg install confirm', pkgOkBody?.queued, pkgOkBody?.executed, pkgOkBody?.mode)
+  if (pkgOkBody?.executed !== true || pkgOkBody?.package !== 'firefox') failed = true
+
+  // HIT plan never silent-executes
+  const hitExec = await rpc('tools/call', {
+    name: hit1?.plan?.steps?.[0]?.tool || 'os_sys_shutdown',
+    arguments: {},
+  }, 10)
+  const hitExecBody = toolPayload(hitExec.body)
+  console.log('HIT step without confirm', hitExecBody?.status, hitExecBody?.executed)
+  if (hitExecBody?.status !== 'confirm_required' || hitExecBody?.executed !== false) failed = true
+
+  const stats = await rpc('tools/call', { name: 'si_cache_stats', arguments: {} }, 11)
   console.log('stats', toolPayload(stats.body))
 
   if (failed) {
     console.error('FAIL')
     process.exitCode = 1
   } else {
-    console.log('OK — classify → lookup HIT demos passed')
+    console.log('OK — classify → lookup HIT + M2 confirm execute demos passed')
   }
 }
 
