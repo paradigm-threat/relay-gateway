@@ -1,0 +1,113 @@
+#!/usr/bin/env node
+/**
+ * M1 smoke: SI classify → cache lookup HIT for shutdown / install-app style asks.
+ * Usage: node scripts/validate-clevos-os-mcp.mjs [baseUrl]
+ *
+ * Endpoint: POST /api/mcp/clevos-os  (sibling of per-repo /api/mcp/:repo)
+ */
+const base = (process.argv[2] || 'http://127.0.0.1:8080').replace(/\/$/, '')
+const path = `${base}/api/mcp/clevos-os`
+
+async function rpc (method, params, id = 1) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id, method, params: params || {} }),
+  })
+  const body = await res.json()
+  return { status: res.status, body }
+}
+
+function toolPayload (body) {
+  const text = body?.result?.content?.[0]?.text
+  if (!text) return null
+  try {
+    return JSON.parse(text)
+  } catch {
+    return { raw: text }
+  }
+}
+
+async function main () {
+  let failed = false
+
+  const health = await fetch(`${path}?health=1`)
+  const hj = await health.json()
+  console.log('health', health.status, hj)
+  if (!health.ok || hj.mcpEnabled !== true || hj.seedCount !== 14) {
+    console.error('health check failed (need mcpEnabled + seedCount=14)')
+    failed = true
+  }
+
+  const del = await fetch(path, { method: 'DELETE' })
+  console.log('delete', del.status)
+  if (del.status !== 204) failed = true
+
+  const init = await rpc('initialize', {
+    protocolVersion: '2024-11-05',
+    capabilities: {},
+    clientInfo: { name: 'validate-clevos-os', version: '0' },
+  }, 1)
+  console.log('initialize', init.status, init.body?.result?.serverInfo)
+  if (init.status !== 200 || init.body?.result?.serverInfo?.name !== 'clevos-os') failed = true
+
+  const list = await rpc('tools/list', {}, 2)
+  const tools = (list.body?.result?.tools || []).map((t) => t.name)
+  console.log('tools/list', list.status, tools.join(', '))
+  for (const need of ['si_classify', 'si_cache_lookup', 'os_sys_shutdown', 'os_pkg_install']) {
+    if (!tools.includes(need)) {
+      console.error('missing tool', need)
+      failed = true
+    }
+  }
+
+  // Demo 1: shutdown
+  const c1 = await rpc('tools/call', { name: 'si_classify', arguments: { ask: 'Shut down' } }, 3)
+  const class1 = toolPayload(c1.body)
+  console.log('classify shutdown', class1)
+  if (class1?.template_id !== 'os.sys.shutdown') failed = true
+
+  const l1 = await rpc('tools/call', {
+    name: 'si_cache_lookup',
+    arguments: { template_id: class1.template_id, slots: class1.slots || {} },
+  }, 4)
+  const hit1 = toolPayload(l1.body)
+  console.log('lookup shutdown', hit1?.status, hit1?.plan?.steps?.[0]?.tool)
+  if (hit1?.status !== 'HIT' || hit1?.plan?.steps?.[0]?.tool !== 'os_sys_shutdown') failed = true
+
+  // Demo 2: install app (slot rebind)
+  const c2 = await rpc('tools/call', { name: 'si_classify', arguments: { ask: 'Install Firefox' } }, 5)
+  const class2 = toolPayload(c2.body)
+  console.log('classify install', class2)
+  if (class2?.template_id !== 'os.pkg.install' || class2?.slots?.package !== 'firefox') failed = true
+
+  const l2 = await rpc('tools/call', {
+    name: 'si_cache_lookup',
+    arguments: { template_id: class2.template_id, slots: class2.slots },
+  }, 6)
+  const hit2 = toolPayload(l2.body)
+  console.log('lookup install', hit2?.status, hit2?.plan?.steps?.[0]?.args)
+  if (hit2?.status !== 'HIT' || hit2?.plan?.steps?.[0]?.args?.package !== 'firefox') failed = true
+  if (hit2?.plan?.steps?.[0]?.confirm_required !== true) failed = true
+
+  // Destructive gate
+  const shut = await rpc('tools/call', { name: 'os_sys_shutdown', arguments: {} }, 7)
+  const shutBody = toolPayload(shut.body)
+  console.log('shutdown no confirm', shutBody?.status, shutBody?.executed)
+  if (shutBody?.status !== 'confirm_required' || shutBody?.executed !== false) failed = true
+
+  const stats = await rpc('tools/call', { name: 'si_cache_stats', arguments: {} }, 8)
+  console.log('stats', toolPayload(stats.body))
+
+  if (failed) {
+    console.error('FAIL')
+    process.exitCode = 1
+  } else {
+    console.log('OK — classify → lookup HIT demos passed')
+  }
+}
+
+main().catch((e) => {
+  console.error(e)
+  process.exitCode = 1
+})
