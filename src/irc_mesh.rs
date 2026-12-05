@@ -590,6 +590,8 @@ struct HubInner {
     nodes: HashMap<String, NodeInfo>,
     connected: bool,
     last_manifest: Option<Instant>,
+    role: Option<String>,
+    last_hello: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1004,6 +1006,26 @@ impl MeshHub {
         true
     }
 
+    /// Post `HELLO` with our joined role; at most once per 5s so a burst of `RESYNC`s cannot flood.
+    fn send_hello(&self, role: Option<&str>) {
+        let role = {
+            let mut g = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            if let Some(r) = role {
+                g.role = Some(r.to_string());
+            }
+            if g.last_hello.map(|t| t.elapsed() < Duration::from_secs(5)).unwrap_or(false) {
+                return;
+            }
+            let Some(r) = g.role.clone() else { return };
+            g.last_hello = Some(Instant::now());
+            r
+        };
+        self.send_mesh(&MeshMsg::Hello { role, ver: env!("CARGO_PKG_VERSION").into() });
+    }
+
     fn request_manifest(&self) {
         let recent = self
             .inner
@@ -1083,12 +1105,14 @@ pub fn handle_inbound(hub: &MeshHub, inb: &Inbound) {
             }
         }
         MeshMsg::Resync { .. } => {
-            if inb.replay {
+            if inb.replay || account == own {
                 return;
             }
+            // A late joiner only sees our earlier HELLO if history replays it; answer so it learns us.
+            hub.send_hello(None);
             let allowed = hub.cfg.control_accounts.iter().any(|a| *a == account)
                 || expected_replica_accounts().iter().any(|a| *a == account);
-            if allowed && account != own {
+            if allowed {
                 hub.request_manifest();
             }
         }
@@ -1479,7 +1503,7 @@ async fn run_session(
                             let role = if crate::git::bare_repo_names(&state.repo_path).iter().any(|n| {
                                 crate::git::publish_origin_record(&state.repo_path.join(format!("{n}.git")), cfg.node_fqdn.as_deref()).is_some()
                             }) { "publisher" } else { "replica" };
-                            hub.send_mesh(&MeshMsg::Hello { role: role.into(), ver: env!("CARGO_PKG_VERSION").into() });
+                            hub.send_hello(Some(role));
                             if acked_caps.contains("draft/chathistory") || acked_caps.contains("chathistory") {
                                 send(&mut wr, &format!("CHATHISTORY LATEST {} * 150", cfg.channel)).await?;
                             }
@@ -1919,6 +1943,32 @@ mod tests {
         let job = pulls.try_recv().expect("pub1 SYNC accepted");
         assert_eq!(job.repo, "clevertree-site");
         assert_eq!(job.source, PullSource::Live);
+    }
+
+    #[test]
+    fn resync_from_late_joiner_is_answered_with_hello() {
+        let (hub, mut out, _pulls) = MeshHub::new(test_cfg("node-a"));
+        let resync = |account: &str, replay: bool| Inbound {
+            account: account.into(),
+            text: "RESYNC node=node-b".into(),
+            replay,
+        };
+        handle_inbound(&hub, &resync("node-b", false));
+        assert!(out.try_recv().is_err(), "no HELLO before we have joined with a role");
+
+        hub.send_hello(Some("replica"));
+        assert!(out.try_recv().unwrap().contains("HELLO role=replica"));
+        hub.inner.lock().unwrap().last_hello = None;
+
+        handle_inbound(&hub, &resync("node-b", true));
+        handle_inbound(&hub, &resync("node-a", false));
+        assert!(out.try_recv().is_err(), "replayed and own RESYNC are ignored");
+
+        handle_inbound(&hub, &resync("node-b", false));
+        let line = out.try_recv().expect("HELLO answer");
+        assert!(line.starts_with("PRIVMSG #relay :HELLO role=replica ver="), "{line}");
+        handle_inbound(&hub, &resync("node-c", false));
+        assert!(out.try_recv().is_err(), "HELLO answers are rate limited");
     }
 
     #[test]
