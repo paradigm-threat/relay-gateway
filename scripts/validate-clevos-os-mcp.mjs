@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * M1–M5 smoke: SI classify → cache lookup HIT (distro seed); destructive confirm;
- * durable/peer HTTP; seed HIT after empty store (source=distro).
+ * M1–M6 smoke: SI classify → cache lookup HIT (distro seed); destructive confirm;
+ * durable/peer HTTP; seed HIT after empty store (source=distro); backends on miss
+ * (extended OS template → builtin → put → HIT source=backend).
  * Usage: node scripts/validate-clevos-os-mcp.mjs [baseUrl]
  *
  * Endpoint: POST /api/mcp/clevos-os  (sibling of per-repo /api/mcp/:repo)
@@ -233,11 +234,46 @@ async function main () {
     failed = true
   }
 
+  // M6: backends on miss — extended OS template not in distro seed
+  const cFs = await rpc('tools/call', {
+    name: 'si_classify',
+    arguments: { ask: 'Delete ~/Downloads/old.zip' },
+  }, 15)
+  const classFs = toolPayload(cFs.body)
+  console.log('classify fs.delete', classFs)
+  if (classFs?.template_id !== 'os.fs.delete' || !classFs?.slots?.path) failed = true
+
+  const lFs = await rpc('tools/call', {
+    name: 'si_cache_lookup',
+    arguments: { template_id: classFs.template_id, slots: classFs.slots },
+  }, 16)
+  const hitFs = toolPayload(lFs.body)
+  console.log('lookup fs.delete backend', hitFs?.status, hitFs?.source, hitFs?.backend, hitFs?.plan?.steps?.[0]?.tool)
+  if (
+    hitFs?.status !== 'HIT' ||
+    hitFs?.source !== 'backend' ||
+    hitFs?.backend !== 'builtin' ||
+    hitFs?.plan?.steps?.[0]?.tool !== 'os_fs_delete'
+  ) {
+    console.error('M6 backend-on-miss failed')
+    failed = true
+  }
+  // Second lookup with different slot → local HIT (cached put)
+  const lFs2 = await rpc('tools/call', {
+    name: 'si_cache_lookup',
+    arguments: { template_id: 'os.fs.delete', slots: { path: '/tmp/x' } },
+  }, 17)
+  const hitFs2 = toolPayload(lFs2.body)
+  console.log('lookup fs.delete cached', hitFs2?.status, hitFs2?.source, hitFs2?.plan?.steps?.[0]?.args?.path)
+  if (hitFs2?.status !== 'HIT' || hitFs2?.source !== 'local' || hitFs2?.plan?.steps?.[0]?.args?.path !== '/tmp/x') {
+    failed = true
+  }
+
   if (failed) {
     console.error('FAIL')
     process.exitCode = 1
   } else {
-    console.log('OK — classify → distro seed HIT + M2 confirm + M4 persist/HTTP + M5 seedOrigin + mesh-history prefer')
+    console.log('OK — classify → distro seed HIT + M2 confirm + M4 persist/HTTP + M5 seedOrigin + mesh-history + M6 backends-on-miss')
   }
 }
 

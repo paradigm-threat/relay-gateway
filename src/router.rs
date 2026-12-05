@@ -96,6 +96,10 @@ pub fn build_router(state: AppState) -> Router {
             get(handlers::si_cache::get_si_cache_mesh_history),
         )
         .route(
+            "/api/si-cache/channel-history",
+            get(handlers::si_cache::get_si_cache_channel_history),
+        )
+        .route(
             "/api/mcp/:repo",
             get(handlers::mcp::get_mcp)
                 .post(handlers::mcp::post_mcp)

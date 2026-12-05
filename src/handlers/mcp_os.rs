@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::types::{AppState, ServeContext};
 
 const SERVER_NAME: &str = "clevos-os";
-const SERVER_VERSION: &str = "0.2.0";
+const SERVER_VERSION: &str = "0.3.0";
 
 /// Mild session flag for receiver mode (in-process stub).
 static RECEIVER_MODE: Mutex<bool> = Mutex::new(false);
@@ -133,6 +133,28 @@ fn tools_list() -> Value {
             "confirm": { "type": "boolean" }
         }
     });
+    let fs_del = json!({
+        "type": "object",
+        "required": ["path"],
+        "properties": {
+            "path": { "type": "string" },
+            "confirm": { "type": "boolean" }
+        }
+    });
+    let fs_move = json!({
+        "type": "object",
+        "required": ["src", "dst"],
+        "properties": {
+            "src": { "type": "string" },
+            "dst": { "type": "string" },
+            "confirm": { "type": "boolean" }
+        }
+    });
+    let port_owner = json!({
+        "type": "object",
+        "required": ["port"],
+        "properties": { "port": { "type": ["string", "number"] } }
+    });
     let receiver = json!({
         "type": "object",
         "properties": { "confirm": { "type": "boolean" } }
@@ -147,7 +169,7 @@ fn tools_list() -> Value {
 
     let mut tools = vec![
         tool_def("si_classify", "Classify an ask into OS routine template_id + slots (or non_os)", ask, true),
-        tool_def("si_cache_lookup", "Lookup SI routine cache by template_id; returns HIT plan or MISS", lookup, true),
+        tool_def("si_cache_lookup", "Lookup SI routine cache by template_id; MISS may call built-in backends then put", lookup, true),
         tool_def("si_cache_put", "Store a templatized MCP tool plan in the local SI cache", put, false),
         tool_def("si_cache_stats", "SI routine cache counts and armed flag", empty.clone(), true),
         tool_def(
@@ -167,6 +189,9 @@ fn tools_list() -> Value {
         tool_def("os_net_status", "Network iface / IP summary (stub)", empty.clone(), true),
         tool_def("os_wifi_list", "List Wi-Fi SSIDs (stub list)", empty.clone(), true),
         tool_def("os_wifi_connect", "Connect to Wi-Fi — requires confirm: true", wifi, false),
+        tool_def("os_fs_delete", "Delete a path — requires confirm: true (simulated unless RELAY_OS_MCP_REAL_EXEC=1)", fs_del, false),
+        tool_def("os_fs_move", "Move/rename a path — requires confirm: true (simulated unless RELAY_OS_MCP_REAL_EXEC=1)", fs_move, false),
+        tool_def("os_net_port_owner", "Report process owning a TCP/UDP port (stub OK)", port_owner, true),
         tool_def("os_mesh_status", "Fleet / IRC mesh status + cache armed", empty.clone(), true),
         tool_def("os_receiver_enter", "Enter receiver mode (mild confirm; in-process stub)", receiver, false),
         tool_def("os_receiver_leave", "Leave receiver mode", empty, true),
@@ -330,6 +355,83 @@ fn execute_pkg(tool: &str, args: &Value, action: &str, package: &str) -> Value {
             "mode": "simulated",
             "tool": tool,
             "message": format!("{tool} queued for {package} (simulated; set RELAY_OS_MCP_REAL_EXEC=1 for host apt)"),
+        })
+    }
+}
+
+fn execute_fs_delete(tool: &str, args: &Value, path: &str) -> Value {
+    let detail = json!({ "path": path });
+    if !confirm_true(args) {
+        return confirm_required(tool, detail);
+    }
+    if real_exec_enabled() {
+        match spawn_host("rm", &["-f", "--", path]) {
+            Ok(msg) => json!({
+                "deleted": true,
+                "path": path,
+                "executed": true,
+                "mode": "host",
+                "tool": tool,
+                "message": msg,
+            }),
+            Err(e) => json!({
+                "deleted": false,
+                "path": path,
+                "executed": false,
+                "mode": "host",
+                "status": "error",
+                "tool": tool,
+                "message": e,
+            }),
+        }
+    } else {
+        json!({
+            "deleted": true,
+            "path": path,
+            "executed": true,
+            "mode": "simulated",
+            "tool": tool,
+            "message": format!("delete {path} (simulated; set RELAY_OS_MCP_REAL_EXEC=1 for host rm)"),
+        })
+    }
+}
+
+fn execute_fs_move(tool: &str, args: &Value, src: &str, dst: &str) -> Value {
+    let detail = json!({ "src": src, "dst": dst });
+    if !confirm_true(args) {
+        return confirm_required(tool, detail);
+    }
+    if real_exec_enabled() {
+        match spawn_host("mv", &["--", src, dst]) {
+            Ok(msg) => json!({
+                "moved": true,
+                "src": src,
+                "dst": dst,
+                "executed": true,
+                "mode": "host",
+                "tool": tool,
+                "message": msg,
+            }),
+            Err(e) => json!({
+                "moved": false,
+                "src": src,
+                "dst": dst,
+                "executed": false,
+                "mode": "host",
+                "status": "error",
+                "tool": tool,
+                "message": e,
+            }),
+        }
+    } else {
+        json!({
+            "moved": true,
+            "src": src,
+            "dst": dst,
+            "executed": true,
+            "mode": "simulated",
+            "tool": tool,
+            "message": format!("move {src} → {dst} (simulated; set RELAY_OS_MCP_REAL_EXEC=1 for host mv)"),
         })
     }
 }
@@ -549,6 +651,41 @@ fn call_tool(name: &str, args: &Value) -> Value {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "ssid is required".to_string())?;
                 Ok(execute_wifi_connect(name, args, ssid))
+            }
+            "os_fs_delete" => {
+                let path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "path is required".to_string())?;
+                Ok(execute_fs_delete(name, args, path))
+            }
+            "os_fs_move" => {
+                let src = args
+                    .get("src")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "src is required".to_string())?;
+                let dst = args
+                    .get("dst")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "dst is required".to_string())?;
+                Ok(execute_fs_move(name, args, src, dst))
+            }
+            "os_net_port_owner" => {
+                let port = args
+                    .get("port")
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        _ => String::new(),
+                    })
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "port is required".to_string())?;
+                Ok(json!({
+                    "stub": true,
+                    "port": port,
+                    "owner": null,
+                    "message": format!("port {port} owner lookup (stub; set RELAY_OS_MCP_REAL_EXEC=1 for ss/lsof later)"),
+                }))
             }
             "os_mesh_status" => {
                 let receiver = *RECEIVER_MODE.lock().expect("receiver lock");
@@ -772,7 +909,7 @@ mod tests {
         let j: Value = serde_json::from_slice(&to_bytes(b, usize::MAX).await.unwrap()).unwrap();
         assert_eq!(j["mcpEnabled"], true);
         assert_eq!(j["seedCount"], 14);
-        assert!(j["toolCount"].as_u64().unwrap() >= 18);
+        assert!(j["toolCount"].as_u64().unwrap() >= 21);
         assert_eq!(j["cacheArmed"], true);
     }
 

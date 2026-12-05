@@ -1,7 +1,8 @@
-//! SI routine / inference cache (Phase 10 / M5).
+//! SI routine / inference cache (Phase 10 / M6).
 //!
-//! Distro seed catalog + durable local store + LAN peer HTTP. MCP tools
-//! (`si_classify`, `si_cache_lookup`, …) remain the sole agent/user contract on
+//! Distro seed catalog + durable local store + LAN peer HTTP + **built-in
+//! backends on miss** (no end-user API keys). MCP tools (`si_classify`,
+//! `si_cache_lookup`, …) remain the sole agent/user contract on
 //! `POST /api/mcp/clevos-os`. Peer plumbing is `GET|PUT /api/si-cache/*`.
 //! Product language: SI (not "AI").
 //!
@@ -11,6 +12,9 @@
 //! or `~/.local/state/clevos/si-routine-cache.json`.
 //! Distro seed (M5): `RELAY_SI_SEED_PATH` or `$RELAY_INSTALL_ROOT/si-cache/si_routine_seed.json`
 //! (appliance `/opt/clevos/si-cache/…`); else embedded `si_routine_seed.json`.
+//! Backends on miss (M6): default **on** (local OS planner); opt out with
+//! `RELAY_SI_BACKEND=0`. Optional Clevertree/fleet HTTP:
+//! `RELAY_SI_BACKEND_URL` (+ `RELAY_SI_BACKEND_TOKEN` for ops — not end-user keys).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -201,7 +205,31 @@ struct Stats {
     misses: u64,
     puts: u64,
     lan_hits: u64,
+    backend_hits: u64,
     last_status: Option<String>,
+}
+
+/// Whether miss path may call built-in backends (default **on**).
+pub fn backends_enabled() -> bool {
+    match std::env::var("RELAY_SI_BACKEND")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "0" | "false" | "no" | "off" | "disabled" => false,
+        _ => true,
+    }
+}
+
+/// Optional Clevertree / fleet SI planner URL (ops-configured; not an end-user API key).
+pub fn backend_url() -> Option<String> {
+    let u = std::env::var("RELAY_SI_BACKEND_URL").unwrap_or_default();
+    let t = u.trim().trim_end_matches('/').to_string();
+    if t.starts_with("http://") || t.starts_with("https://") {
+        Some(t)
+    } else {
+        None
+    }
 }
 
 pub struct SiRoutineStore {
@@ -294,7 +322,7 @@ impl SiRoutineStore {
         }
     }
 
-    /// MCP lookup: tip-local → LAN peers → miss (backends deferred).
+    /// MCP lookup: tip-local → LAN peers → built-in backends on miss → put → HIT.
     pub fn lookup(&self, template_id: &str, slots: &Value, schema_version: Option<&str>) -> Value {
         if let Some(sv) = schema_version {
             if !sv.is_empty() && sv != self.schema_version {
@@ -329,12 +357,47 @@ impl SiRoutineStore {
             }
         }
 
+        // M6: built-in backends (local OS planner, optional fleet URL) — no user API keys.
+        if backends_enabled() {
+            if let Some(synth) = try_backends(template_id, slots) {
+                let put = self.put_with_confirm(
+                    template_id,
+                    &synth.slots_schema,
+                    json!({ "steps": synth.plan }),
+                    Some(synth.summary.clone()),
+                    "local",
+                    synth.confirm_required,
+                    false,
+                );
+                match put {
+                    Ok(_) => {
+                        if let Some(mut hit) = self.lookup_local(template_id, slots) {
+                            if let Some(obj) = hit.as_object_mut() {
+                                obj.insert("source".into(), json!("backend"));
+                                obj.insert("backend".into(), json!(synth.backend_id));
+                                obj.insert("cached".into(), json!(true));
+                            }
+                            self.record_backend_hit();
+                            return sanitize_hit(hit);
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, template_id, "inference_cache: backend put failed after synth");
+                    }
+                }
+            }
+        }
+
         self.record_miss();
         json!({
             "status": "MISS",
             "template_id": template_id,
-            "backend": "deferred",
-            "message": "No local/LAN HIT; built-in backends deferred (OS seed + LAN store are live)",
+            "backend": if backends_enabled() { "none" } else { "disabled" },
+            "message": if backends_enabled() {
+                "No local/LAN HIT; built-in backends could not synthesize an MCP plan"
+            } else {
+                "No local/LAN HIT; backends disabled (RELAY_SI_BACKEND=0)"
+            },
         })
     }
 
@@ -546,6 +609,8 @@ impl SiRoutineStore {
         json!({
             "armed": cache_armed(),
             "fleet_armed": enabled(),
+            "backends_enabled": backends_enabled(),
+            "backend_url": backend_url(),
             "schema_version": self.schema_version,
             "entries": n,
             "seed_count": self.seed_count,
@@ -554,6 +619,7 @@ impl SiRoutineStore {
             "misses": s.misses,
             "puts": s.puts,
             "lan_hits": s.lan_hits,
+            "backend_hits": s.backend_hits,
             "last_status": s.last_status,
             "persist_path": self.persist_path_display(),
             "peers": peer_bases(),
@@ -594,6 +660,304 @@ impl SiRoutineStore {
         s.misses += 1;
         s.last_status = Some("MISS".into());
     }
+
+    fn record_backend_hit(&self) {
+        let mut s = self.stats.lock().expect("si stats lock");
+        s.hits += 1;
+        s.backend_hits += 1;
+        s.last_status = Some("HIT_backend".into());
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SynthPlan {
+    slots_schema: Vec<String>,
+    plan: Vec<ToolPlanStep>,
+    summary: String,
+    confirm_required: bool,
+    /// `builtin` (local OS planner) or `hosted` (RELAY_SI_BACKEND_URL).
+    backend_id: &'static str,
+}
+
+fn try_backends(template_id: &str, slots: &Value) -> Option<SynthPlan> {
+    if let Some(p) = local_os_planner(template_id, slots) {
+        return Some(p);
+    }
+    remote_si_backend(template_id, slots)
+}
+
+/// Local built-in OS planner — synthesizes templatized MCP plans with **no network / no API keys**.
+/// Plans always keep `{{slot}}` placeholders so slot rebinding works on later HITs.
+fn local_os_planner(template_id: &str, _slots: &Value) -> Option<SynthPlan> {
+    let step = |tool: &str, args: Map<String, Value>, confirm: bool| ToolPlanStep {
+        tool: tool.into(),
+        args,
+        confirm_required: confirm,
+    };
+    let ph = |name: &str| Value::String(format!("{{{{{name}}}}}"));
+    let confirm_true_arg = || {
+        let mut m = Map::new();
+        m.insert("confirm".into(), Value::Bool(true));
+        m
+    };
+
+    match template_id {
+        // Recovery for seed catalog if seed somehow missing from store.
+        "os.pkg.install" => Some(SynthPlan {
+            slots_schema: vec!["package".into()],
+            summary: "Install package {{package}}".into(),
+            confirm_required: true,
+            backend_id: "builtin",
+            plan: vec![step(
+                "os_pkg_install",
+                {
+                    let mut m = confirm_true_arg();
+                    m.insert("package".into(), ph("package"));
+                    m
+                },
+                true,
+            )],
+        }),
+        "os.pkg.update" => Some(SynthPlan {
+            slots_schema: vec!["package".into()],
+            summary: "Update {{package}}".into(),
+            confirm_required: true,
+            backend_id: "builtin",
+            plan: vec![step(
+                "os_pkg_update",
+                {
+                    let mut m = confirm_true_arg();
+                    m.insert("package".into(), ph("package"));
+                    m
+                },
+                true,
+            )],
+        }),
+        "os.pkg.remove" => Some(SynthPlan {
+            slots_schema: vec!["package".into()],
+            summary: "Remove package {{package}}".into(),
+            confirm_required: true,
+            backend_id: "builtin",
+            plan: vec![step(
+                "os_pkg_remove",
+                {
+                    let mut m = confirm_true_arg();
+                    m.insert("package".into(), ph("package"));
+                    m
+                },
+                true,
+            )],
+        }),
+        "os.apps.list" => Some(SynthPlan {
+            slots_schema: vec!["query".into()],
+            summary: "List installed / catalog apps".into(),
+            confirm_required: false,
+            backend_id: "builtin",
+            plan: vec![step(
+                "os_apps_list",
+                {
+                    let mut m = Map::new();
+                    m.insert("query".into(), ph("query"));
+                    m
+                },
+                false,
+            )],
+        }),
+        "os.sys.shutdown" => Some(SynthPlan {
+            slots_schema: vec![],
+            summary: "Shut down the system".into(),
+            confirm_required: true,
+            backend_id: "builtin",
+            plan: vec![step("os_sys_shutdown", confirm_true_arg(), true)],
+        }),
+        "os.sys.restart" => Some(SynthPlan {
+            slots_schema: vec![],
+            summary: "Restart the system".into(),
+            confirm_required: true,
+            backend_id: "builtin",
+            plan: vec![step("os_sys_restart", confirm_true_arg(), true)],
+        }),
+        "os.settings.open" => Some(SynthPlan {
+            slots_schema: vec!["panel".into()],
+            summary: "Open Settings{{panel}}".into(),
+            confirm_required: false,
+            backend_id: "builtin",
+            plan: vec![step(
+                "os_settings_open",
+                {
+                    let mut m = Map::new();
+                    m.insert("panel".into(), ph("panel"));
+                    m
+                },
+                false,
+            )],
+        }),
+        "os.sys.status" => Some(SynthPlan {
+            slots_schema: vec![],
+            summary: "System status (uptime, mem, disk)".into(),
+            confirm_required: false,
+            backend_id: "builtin",
+            plan: vec![step("os_sys_status", Map::new(), false)],
+        }),
+        "os.net.wifi_list" => Some(SynthPlan {
+            slots_schema: vec![],
+            summary: "List Wi-Fi networks".into(),
+            confirm_required: false,
+            backend_id: "builtin",
+            plan: vec![step("os_wifi_list", Map::new(), false)],
+        }),
+        "os.net.wifi_connect" => Some(SynthPlan {
+            slots_schema: vec!["ssid".into()],
+            summary: "Connect to Wi-Fi {{ssid}}".into(),
+            confirm_required: true,
+            backend_id: "builtin",
+            plan: vec![
+                step("os_wifi_list", Map::new(), false),
+                step(
+                    "os_wifi_connect",
+                    {
+                        let mut m = confirm_true_arg();
+                        m.insert("ssid".into(), ph("ssid"));
+                        m
+                    },
+                    true,
+                ),
+            ],
+        }),
+        "os.net.status" => Some(SynthPlan {
+            slots_schema: vec![],
+            summary: "Network status".into(),
+            confirm_required: false,
+            backend_id: "builtin",
+            plan: vec![step("os_net_status", Map::new(), false)],
+        }),
+        "os.mesh.receiver_enter" => Some(SynthPlan {
+            slots_schema: vec![],
+            summary: "Enter receiver mode".into(),
+            confirm_required: true,
+            backend_id: "builtin",
+            plan: vec![step("os_receiver_enter", confirm_true_arg(), true)],
+        }),
+        "os.mesh.receiver_leave" => Some(SynthPlan {
+            slots_schema: vec![],
+            summary: "Leave receiver mode".into(),
+            confirm_required: false,
+            backend_id: "builtin",
+            plan: vec![step("os_receiver_leave", Map::new(), false)],
+        }),
+        "os.mesh.status" => Some(SynthPlan {
+            slots_schema: vec![],
+            summary: "Fleet / mesh status".into(),
+            confirm_required: false,
+            backend_id: "builtin",
+            plan: vec![step("os_mesh_status", Map::new(), false)],
+        }),
+        // Extended OS routines (not in distro seed) — synthesizable via MCP stubs.
+        "os.fs.delete" => Some(SynthPlan {
+            slots_schema: vec!["path".into()],
+            summary: "Delete {{path}}".into(),
+            confirm_required: true,
+            backend_id: "builtin",
+            plan: vec![step(
+                "os_fs_delete",
+                {
+                    let mut m = confirm_true_arg();
+                    m.insert("path".into(), ph("path"));
+                    m
+                },
+                true,
+            )],
+        }),
+        "os.fs.move" => Some(SynthPlan {
+            slots_schema: vec!["src".into(), "dst".into()],
+            summary: "Move {{src}} to {{dst}}".into(),
+            confirm_required: true,
+            backend_id: "builtin",
+            plan: vec![step(
+                "os_fs_move",
+                {
+                    let mut m = confirm_true_arg();
+                    m.insert("src".into(), ph("src"));
+                    m.insert("dst".into(), ph("dst"));
+                    m
+                },
+                true,
+            )],
+        }),
+        "os.net.port_owner" => Some(SynthPlan {
+            slots_schema: vec!["port".into()],
+            summary: "What is using port {{port}}".into(),
+            confirm_required: false,
+            backend_id: "builtin",
+            plan: vec![step(
+                "os_net_port_owner",
+                {
+                    let mut m = Map::new();
+                    m.insert("port".into(), ph("port"));
+                    m
+                },
+                false,
+            )],
+        }),
+        _ => None,
+    }
+}
+
+/// Optional hosted SI planner (`RELAY_SI_BACKEND_URL`). Ops token only — never end-user keys.
+fn remote_si_backend(template_id: &str, slots: &Value) -> Option<SynthPlan> {
+    let base = backend_url()?;
+    let template_id = template_id.to_string();
+    let slots = slots.clone();
+    off_runtime(move || {
+        let url = format!("{base}/api/si/plan");
+        let Ok(client) = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_millis(4000))
+            .build()
+        else {
+            return None;
+        };
+        let mut req = client.post(&url).json(&json!({
+            "template_id": template_id,
+            "slots": slots,
+            "schema_version": SCHEMA_VERSION,
+        }));
+        if let Ok(tok) = std::env::var("RELAY_SI_BACKEND_TOKEN") {
+            let t = tok.trim();
+            if !t.is_empty() {
+                req = req.bearer_auth(t);
+            }
+        }
+        let Ok(resp) = req.send() else { return None };
+        if !resp.status().is_success() {
+            return None;
+        }
+        let Ok(v) = resp.json::<Value>() else { return None };
+        let plan = v.get("plan").cloned()?;
+        let steps = parse_plan_steps(&plan).ok()?;
+        let slots_schema: Vec<String> = v
+            .get("slots_schema")
+            .and_then(|a| a.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(SynthPlan {
+            slots_schema,
+            plan: steps,
+            summary: v
+                .get("summary")
+                .and_then(|s| s.as_str())
+                .unwrap_or("Hosted SI plan")
+                .to_string(),
+            confirm_required: v
+                .get("confirm_required")
+                .and_then(|b| b.as_bool())
+                .unwrap_or(false),
+            backend_id: "hosted",
+        })
+    })
 }
 
 fn load_seed_file() -> (SeedFile, String) {
@@ -1302,6 +1666,37 @@ pub fn classify_ask(ask: &str) -> Option<(String, Map<String, Value>, f64)> {
         return Some(("os.sys.status".into(), Map::new(), 0.9));
     }
 
+    // Extended OS routines (M6 backends synthesize + cache; not in distro seed).
+    if let Some(port) = extract_port(&lower) {
+        return Some((
+            "os.net.port_owner".into(),
+            slot_map(&[("port", port)]),
+            0.88,
+        ));
+    }
+
+    if (lower.contains("delete ") || lower.contains("remove file ") || lower.contains("rm "))
+        && (lower.contains('/') || lower.contains('~') || lower.contains('.'))
+    {
+        if let Some(path) = extract_path_like(&raw) {
+            return Some((
+                "os.fs.delete".into(),
+                slot_map(&[("path", path)]),
+                0.86,
+            ));
+        }
+    }
+
+    if lower.contains("move ") && (lower.contains(" to ") || lower.contains(" → ")) {
+        if let Some((src, dst)) = extract_move_paths(&raw, &lower) {
+            return Some((
+                "os.fs.move".into(),
+                slot_map(&[("src", src), ("dst", dst)]),
+                0.85,
+            ));
+        }
+    }
+
     None
 }
 
@@ -1338,6 +1733,81 @@ fn looks_like_package(s: &str) -> bool {
             s,
             "the" | "a" | "an" | "my" | "this" | "that" | "system" | "all"
         )
+}
+
+fn extract_port(lower: &str) -> Option<String> {
+    // "port 8080" / "using :8080" / "what's on 443"
+    for marker in ["port ", "ports ", ":", "on "] {
+        if let Some(idx) = lower.find(marker) {
+            let rest = &lower[idx + marker.len()..];
+            let digits: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if !digits.is_empty() {
+                let n: u32 = digits.parse().ok()?;
+                if (1..=65535).contains(&n) {
+                    // Avoid matching "on the mesh" etc. when marker is "on "
+                    if marker == "on " && !lower.contains("port") && !lower.contains(':') {
+                        continue;
+                    }
+                    return Some(digits);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_path_like(raw: &str) -> Option<String> {
+    if let Some(start) = raw.find('`') {
+        if let Some(end) = raw[start + 1..].find('`') {
+            let s = raw[start + 1..start + 1 + end].trim();
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    if let Some(start) = raw.find('"') {
+        if let Some(end) = raw[start + 1..].find('"') {
+            let s = raw[start + 1..start + 1 + end].trim();
+            if s.contains('/') || s.starts_with('~') || s.contains('.') {
+                return Some(s.to_string());
+            }
+        }
+    }
+    for token in raw.split_whitespace() {
+        let t = token.trim_matches(|c: char| c == '.' || c == ',' || c == '?' || c == '!');
+        if t.starts_with("~/") || t.starts_with('/') || (t.contains('/') && t.contains('.')) {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+fn extract_move_paths(raw: &str, lower: &str) -> Option<(String, String)> {
+    let split_at = lower
+        .find(" to ")
+        .map(|i| (i, 4))
+        .or_else(|| lower.find(" → ").map(|i| (i, " → ".len())))?;
+    let (idx, sep_len) = split_at;
+    let left = raw[..idx].trim();
+    let right = raw[idx + sep_len..].trim();
+    let src = extract_path_like(left).or_else(|| {
+        left.split_whitespace()
+            .last()
+            .map(|s| s.trim_matches(|c: char| c == '.' || c == ',').to_string())
+    })?;
+    let dst = extract_path_like(right).or_else(|| {
+        right
+            .split_whitespace()
+            .next()
+            .map(|s| s.trim_matches(|c: char| c == '.' || c == '?' || c == '!').to_string())
+    })?;
+    if src.is_empty() || dst.is_empty() {
+        return None;
+    }
+    Some((src, dst))
 }
 
 fn extract_ssid(raw: &str, lower: &str) -> Option<String> {
@@ -1511,10 +1981,54 @@ mod tests {
     }
 
     #[test]
-    fn lookup_miss_unknown_template() {
-        let miss = store().lookup("os.fs.delete", &json!({}), None);
+    fn lookup_miss_truly_unknown_template() {
+        let path = unique_persist();
+        let _ = std::fs::remove_file(&path);
+        let s = store_with_path(path.clone());
+        let miss = s.lookup("os.unknown.never", &json!({}), None);
         assert_eq!(miss["status"], "MISS");
-        assert_eq!(miss["backend"], "deferred");
+        assert_eq!(miss["backend"], "none");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn backend_on_miss_puts_and_hits() {
+        let path = unique_persist();
+        let _ = std::fs::remove_file(&path);
+        let s = store_with_path(path.clone());
+        // Extended routine not in distro seed → builtin backend → put → HIT.
+        let hit = s.lookup(
+            "os.fs.delete",
+            &json!({ "path": "~/Downloads/old.zip" }),
+            None,
+        );
+        assert_eq!(hit["status"], "HIT");
+        assert_eq!(hit["source"], "backend");
+        assert_eq!(hit["backend"], "builtin");
+        assert_eq!(hit["cached"], true);
+        assert_eq!(hit["plan"]["steps"][0]["tool"], "os_fs_delete");
+        assert_eq!(hit["plan"]["steps"][0]["args"]["path"], "~/Downloads/old.zip");
+        // Second lookup is durable local HIT (slot rebind).
+        let hit2 = s.lookup(
+            "os.fs.delete",
+            &json!({ "path": "/tmp/x" }),
+            None,
+        );
+        assert_eq!(hit2["status"], "HIT");
+        assert_eq!(hit2["source"], "local");
+        assert_eq!(hit2["plan"]["steps"][0]["args"]["path"], "/tmp/x");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn classify_extended_fs_and_port() {
+        let d = store().classify("Delete ~/Downloads/old.zip");
+        assert_eq!(d["template_id"], "os.fs.delete");
+        assert_eq!(d["slots"]["path"], "~/Downloads/old.zip");
+
+        let p = store().classify("What's using port 8080?");
+        assert_eq!(p["template_id"], "os.net.port_owner");
+        assert_eq!(p["slots"]["port"], "8080");
     }
 
     #[test]

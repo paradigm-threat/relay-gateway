@@ -110,3 +110,18 @@ pub async fn get_si_cache_mesh_history(Query(q): Query<MeshHistoryQuery>) -> imp
         q.q.as_deref(),
     ))
 }
+
+/// `GET /api/si-cache/channel-history` — Phase 10 channel-mirrors stub.
+/// Same-host Ergo CHATHISTORY / in-process mesh events; no second laptop required.
+/// Alias shape of mesh-history plus `kind: "channel_history"` for SI consumers.
+pub async fn get_si_cache_channel_history(Query(q): Query<MeshHistoryQuery>) -> impl IntoResponse {
+    let mut body = crate::irc_mesh::mesh_history_for_si(q.limit.unwrap_or(50), q.q.as_deref());
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("kind".into(), json!("channel_history"));
+        obj.insert(
+            "note".into(),
+            json!("Same-host / local Ergo history stub; multi-VM still needs host-only/bridged NIC"),
+        );
+    }
+    Json(body)
+}

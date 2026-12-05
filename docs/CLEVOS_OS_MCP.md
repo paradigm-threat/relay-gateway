@@ -1,6 +1,6 @@
 # clevos OS MCP (`/api/mcp/clevos-os`)
 
-**Milestone:** **M5** — durable SI routine store + LAN peer HTTP + curated distro seed; MCP remains the sole agent/user contract.  
+**Milestone:** **M6** — durable SI store + LAN + distro seed + **built-in backends on miss**; MCP sole agent/user contract.  
 **Canonical catalog:** sibling `relay-os/docs/SI_OS_MCP.md` · cache plan `relay-os/docs/SI_ROUTINE_CACHE.md` · seed `relay-os/si-cache/`
 
 ## Endpoint
@@ -38,8 +38,10 @@ Env:
 - `RELAY_SI_CACHE_PEERS` — comma/semicolon HTTP bases (`http://127.0.0.1:8089`)
 - `RELAY_SI_CACHE_PATH` — override persist file (else `$RELAY_INSTALL_ROOT/state/si-routine-cache.json` or `~/.local/state/clevos/si-routine-cache.json`)
 - `RELAY_SI_SEED_PATH` — override curated distro seed JSON (M5)
+- `RELAY_SI_BACKEND=0` — disable backends on miss (default on)
+- `RELAY_SI_BACKEND_URL` / `RELAY_SI_BACKEND_TOKEN` — optional hosted planner (ops)
 
-Lookup order for `si_cache_lookup`: tip-local → LAN peers → miss (`backend: deferred`). HIT chip `source`: `local` \| `lan` \| `distro`.
+Lookup order for `si_cache_lookup`: tip-local → LAN peers → **built-in backends** (put + HIT). HIT chip `source`: `local` \| `lan` \| `distro` \| `backend`. Opt out: `RELAY_SI_BACKEND=0`. Optional `RELAY_SI_BACKEND_URL` / `RELAY_SI_BACKEND_TOKEN` (ops only — no end-user API keys).
 
 **Mesh-history prefer:** `si_mesh_history` / `GET /api/si-cache/mesh-history` returns recent fleet IRC events so Chat/console can answer from local mesh before remote backends. Clevertree `!question` probes local OS MCP first when reachable.
 
@@ -59,7 +61,8 @@ Default mode is **simulated** (safe for demos/tests — never powers off or runs
 **SI spine:** `si_classify`, `si_cache_lookup`, `si_cache_put`, `si_cache_stats`  
 **OS (read / stub):** `os_sys_status`, `os_apps_list`, `os_net_status`, `os_wifi_list`, `os_settings_open`, `os_receiver_leave`  
 **OS (mesh):** `os_mesh_status` — live IRC connected/peers when hub is up  
-**OS (confirm-gated execute — M2):** `os_sys_shutdown`, `os_sys_restart`, `os_pkg_install`, `os_pkg_update`, `os_pkg_remove`, `os_wifi_connect`  
+**OS (confirm-gated execute — M2):** `os_sys_shutdown`, `os_sys_restart`, `os_pkg_install`, `os_pkg_update`, `os_pkg_remove`, `os_wifi_connect`, `os_fs_delete`, `os_fs_move`  
+**OS (read stub — M6):** `os_net_port_owner`  
 **OS (mild confirm):** `os_receiver_enter`
 
 ## Chat / console (M3)
