@@ -5,10 +5,11 @@
 
 ## Gateway role
 
-| Piece | Today (M4) | Later |
+| Piece | Today (M5) | Later |
 |-------|------------|-------|
 | `RELAY_INFERENCE_CACHE=1` / `RELAY_SI_CACHE=1` | Fleet arm; enables LAN lookup + IRC warm on fleet put | — |
-| Durable store | Disk JSON (`RELAY_SI_CACHE_PATH` or install-root / XDG state) | Distro promotion (M5) |
+| Durable store | Disk JSON (`RELAY_SI_CACHE_PATH` or install-root / XDG state) | — |
+| Distro seed | `RELAY_SI_SEED_PATH` / tip / `/opt/clevos/si-cache/` / embed | Auto user-traffic promotion (still curated-only) |
 | Peer HTTP | `GET/PUT /api/si-cache/*` (LAN plumbing) | Auth / mDNS peer list |
 | OS MCP | **`POST /api/mcp/clevos-os`** — sole agent/user contract | Backends on miss |
 | IRC mesh | `SI_CACHE WARM` / `INVALIDATE` | Richer invalidation |
@@ -20,4 +21,4 @@
 
 **Console:** dual input (CLI-style + natural language; **SI** classifies → cache/backends) and **non-blocking** concurrent jobs — not a REPL. Product language **SI**, never “AI.” See `relay-os/docs/CHAT.md`.
 
-Enablement: `relay.env.example` · `RELAY_INFERENCE_CACHE=1` (alias `RELAY_SI_CACHE`) · `RELAY_SI_CACHE_PEERS=http://peer:8080`. Fleet bus: [`MESH_IRC.md`](MESH_IRC.md). Smoke: `node scripts/validate-clevos-os-mcp.mjs`. Build milestones M0–M5: `relay-os/docs/SI_ROUTINE_CACHE.md`.
+Enablement: `relay.env.example` · `RELAY_INFERENCE_CACHE=1` (alias `RELAY_SI_CACHE`) · `RELAY_SI_CACHE_PEERS=http://peer:8080` · `RELAY_SI_SEED_PATH` (M5). Fleet bus: [`MESH_IRC.md`](MESH_IRC.md). Smoke: `node scripts/validate-clevos-os-mcp.mjs`. Build milestones M0–M5: `relay-os/docs/SI_ROUTINE_CACHE.md`.

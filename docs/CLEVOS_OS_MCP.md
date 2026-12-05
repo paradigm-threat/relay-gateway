@@ -1,7 +1,7 @@
 # clevos OS MCP (`/api/mcp/clevos-os`)
 
-**Milestone:** **M4** — durable SI routine store + LAN peer HTTP; MCP remains the sole agent/user contract.  
-**Canonical catalog:** sibling `relay-os/docs/SI_OS_MCP.md` · cache plan `relay-os/docs/SI_ROUTINE_CACHE.md`
+**Milestone:** **M5** — durable SI routine store + LAN peer HTTP + curated distro seed; MCP remains the sole agent/user contract.  
+**Canonical catalog:** sibling `relay-os/docs/SI_OS_MCP.md` · cache plan `relay-os/docs/SI_ROUTINE_CACHE.md` · seed `relay-os/si-cache/`
 
 ## Endpoint
 
@@ -24,17 +24,24 @@ Same Streamable HTTP shape as per-repo `POST /api/mcp/:repo`. Agent and user/con
 
 ## Seed + durable cache
 
-Fourteen demo OS routines ship embedded (`src/si_routine_seed.json`), loaded at startup (`source: distro`). Local / LAN puts persist to disk and survive restart.
+Fourteen demo OS routines load at startup (`source: distro`, `privacy: distro`):
+
+1. **`RELAY_SI_SEED_PATH`** if set  
+2. Else `$RELAY_INSTALL_ROOT/si-cache/si_routine_seed.json` (appliance: `/opt/clevos/si-cache/…` from payload)  
+3. Else embedded `src/si_routine_seed.json`  
+
+Canonical OS-repo copy: **`relay-os/si-cache/si_routine_seed.json`** (also tip/`web/si-cache/`). Empty durable store still HITs the seed offline.
 
 Env:
 
 - `RELAY_INFERENCE_CACHE=1` / alias `RELAY_SI_CACHE=1` — fleet arm (LAN lookup + IRC warm on fleet put)
 - `RELAY_SI_CACHE_PEERS` — comma/semicolon HTTP bases (`http://127.0.0.1:8089`)
 - `RELAY_SI_CACHE_PATH` — override persist file (else `$RELAY_INSTALL_ROOT/state/si-routine-cache.json` or `~/.local/state/clevos/si-routine-cache.json`)
+- `RELAY_SI_SEED_PATH` — override curated distro seed JSON (M5)
 
 Lookup order for `si_cache_lookup`: tip-local → LAN peers → miss (`backend: deferred`). HIT chip `source`: `local` \| `lan` \| `distro`.
 
-`si_cache_put` with `privacy: fleet|distro` requires `confirm: true`, persists, pushes to peers, and posts `SI_CACHE WARM` on IRC when connected.
+`si_cache_put` with `privacy: fleet|distro` requires `confirm: true`, persists, pushes to peers, and posts `SI_CACHE WARM` on IRC when connected. **`privacy: distro`** redacts home paths / emails before store/propagate; LAN (`fleet`) may stay richer.
 
 ## Confirm + execute (M2)
 
@@ -76,10 +83,16 @@ Do **not** flip Profile D `HOME=yes` for this work.
 # with gateway listening on :8080
 node scripts/validate-clevos-os-mcp.mjs http://127.0.0.1:8080
 
-# peer LAN put → HIT (two gateways; B has RELAY_SI_CACHE_PEERS=http://A:port)
+# seed + store health (M5: seedOrigin / seedPath)
 curl -sS 'http://127.0.0.1:8080/api/si-cache'
+curl -sS 'http://127.0.0.1:8080/api/mcp/clevos-os?health=1'
 
+# peer LAN put → HIT (two gateways; B has RELAY_SI_CACHE_PEERS=http://A:port)
 curl -sS -X POST 'http://127.0.0.1:8080/api/mcp/clevos-os' \
   -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"si_classify","arguments":{"ask":"Shut down"}}}'
+
+curl -sS -X POST 'http://127.0.0.1:8080/api/mcp/clevos-os' \
+  -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"si_cache_lookup","arguments":{"template_id":"os.sys.shutdown","slots":{}}}}'
 ```

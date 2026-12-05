@@ -672,6 +672,7 @@ pub async fn get_mcp_os(
             "cacheArmed": inference_cache::cache_armed(),
             "fleetArmed": inference_cache::enabled(),
             "seedCount": store().seed_count(),
+            "seedOrigin": store().seed_origin(),
             "schemaVersion": store().schema_version(),
         }),
     )

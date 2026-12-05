@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * M1–M4 smoke: SI classify → cache lookup HIT; destructive confirm gate;
- * durable/peer HTTP health on /api/si-cache.
+ * M1–M5 smoke: SI classify → cache lookup HIT (distro seed); destructive confirm;
+ * durable/peer HTTP; seed HIT after empty store (source=distro).
  * Usage: node scripts/validate-clevos-os-mcp.mjs [baseUrl]
  *
  * Endpoint: POST /api/mcp/clevos-os  (sibling of per-repo /api/mcp/:repo)
@@ -73,8 +73,13 @@ async function main () {
     arguments: { template_id: class1.template_id, slots: class1.slots || {} },
   }, 4)
   const hit1 = toolPayload(l1.body)
-  console.log('lookup shutdown', hit1?.status, hit1?.plan?.steps?.[0]?.tool)
+  console.log('lookup shutdown', hit1?.status, hit1?.source, hit1?.plan?.steps?.[0]?.tool)
   if (hit1?.status !== 'HIT' || hit1?.plan?.steps?.[0]?.tool !== 'os_sys_shutdown') failed = true
+  // M5: curated distro seed → HIT with source=distro (empty durable store still HITs)
+  if (hit1?.source !== 'distro') {
+    console.error('expected seed HIT source=distro, got', hit1?.source)
+    failed = true
+  }
 
   // Demo 2: install app (slot rebind)
   const c2 = await rpc('tools/call', { name: 'si_classify', arguments: { ask: 'Install Firefox' } }, 5)
@@ -139,10 +144,15 @@ async function main () {
   console.log('si-cache health', siHealth.status, {
     ok: siHj.ok,
     seedCount: siHj.seedCount,
+    seedOrigin: siHj.seedOrigin,
     persistPath: siHj.persistPath,
   })
   if (!siHealth.ok || siHj.ok !== true || siHj.seedCount !== 14) {
     console.error('si-cache health failed')
+    failed = true
+  }
+  if (!siHj.seedOrigin) {
+    console.error('si-cache missing seedOrigin (M5)')
     failed = true
   }
 
@@ -204,7 +214,7 @@ async function main () {
     console.error('FAIL')
     process.exitCode = 1
   } else {
-    console.log('OK — classify → lookup HIT + M2 confirm + M4 persist/HTTP demos passed')
+    console.log('OK — classify → distro seed HIT + M2 confirm + M4 persist/HTTP + M5 seedOrigin')
   }
 }
 

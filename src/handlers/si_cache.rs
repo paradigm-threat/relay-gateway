@@ -1,4 +1,4 @@
-//! Peer HTTP for SI routine cache (M4). Agent/user contract stays MCP-only
+//! Peer HTTP for SI routine cache (M4–M5). Agent/user contract stays MCP-only
 //! (`POST /api/mcp/clevos-os`). These routes are LAN mesh plumbing.
 
 use axum::{
@@ -35,8 +35,11 @@ pub async fn get_si_cache_health() -> impl IntoResponse {
         "cacheArmed": inference_cache::cache_armed(),
         "fleetArmed": inference_cache::enabled(),
         "seedCount": s.seed_count(),
+        "seedOrigin": s.seed_origin(),
         "schemaVersion": s.schema_version(),
         "persistPath": s.persist_path_display(),
+        "seedPath": inference_cache::seed_file_path()
+            .map(|p| p.display().to_string()),
         "peers": inference_cache::peer_bases(),
         "stats": s.stats(),
     }))

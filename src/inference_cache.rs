@@ -1,6 +1,6 @@
-//! SI routine / inference cache (Phase 10 / M4).
+//! SI routine / inference cache (Phase 10 / M5).
 //!
-//! Seed catalog + durable local store + LAN peer HTTP. MCP tools
+//! Distro seed catalog + durable local store + LAN peer HTTP. MCP tools
 //! (`si_classify`, `si_cache_lookup`, …) remain the sole agent/user contract on
 //! `POST /api/mcp/clevos-os`. Peer plumbing is `GET|PUT /api/si-cache/*`.
 //! Product language: SI (not "AI").
@@ -9,6 +9,8 @@
 //! Peer bases: `RELAY_SI_CACHE_PEERS` (comma/semicolon HTTP bases).
 //! Persist path: `RELAY_SI_CACHE_PATH` or `$RELAY_INSTALL_ROOT/state/si-routine-cache.json`
 //! or `~/.local/state/clevos/si-routine-cache.json`.
+//! Distro seed (M5): `RELAY_SI_SEED_PATH` or `$RELAY_INSTALL_ROOT/si-cache/si_routine_seed.json`
+//! (appliance `/opt/clevos/si-cache/…`); else embedded `si_routine_seed.json`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -46,6 +48,7 @@ pub fn spawn() -> bool {
     if armed {
         info!(
             seed = store().seed_count(),
+            seed_origin = store().seed_origin(),
             peers,
             persist = %persist.display(),
             "inference_cache: SI routine store ready (fleet arm; LAN peers + persist)"
@@ -53,6 +56,7 @@ pub fn spawn() -> bool {
     } else {
         info!(
             seed = store().seed_count(),
+            seed_origin = store().seed_origin(),
             persist = %persist.display(),
             "inference_cache: SI routine store ready (local; set RELAY_INFERENCE_CACHE=1 for fleet arm)"
         );
@@ -104,6 +108,37 @@ pub fn persist_path() -> PathBuf {
     state.join("clevos/si-routine-cache.json")
 }
 
+/// Resolve the curated distro seed JSON (M5). Prefer explicit env, then install-root /
+/// appliance tip paths; `None` means use the compile-time embed.
+pub fn seed_file_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("RELAY_SI_SEED_PATH") {
+        let t = p.trim();
+        if !t.is_empty() {
+            let pb = PathBuf::from(t);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(root) = std::env::var("RELAY_INSTALL_ROOT") {
+        let t = root.trim();
+        if !t.is_empty() {
+            let root = PathBuf::from(t);
+            candidates.push(root.join("si-cache/si_routine_seed.json"));
+            candidates.push(root.join("web/si-cache/si_routine_seed.json"));
+        }
+    }
+    candidates.push(PathBuf::from("/opt/clevos/si-cache/si_routine_seed.json"));
+    candidates.push(PathBuf::from("/opt/clevos/web/si-cache/si_routine_seed.json"));
+    for c in candidates {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ToolPlanStep {
     pub tool: String,
@@ -128,6 +163,11 @@ pub struct SeedRoutine {
 struct SeedFile {
     #[serde(default)]
     schema_version: String,
+    /// Expected `distro` for public catalog; ignored if empty.
+    #[serde(default)]
+    privacy: String,
+    #[serde(default)]
+    curated: bool,
     routines: Vec<SeedRoutine>,
 }
 
@@ -170,6 +210,8 @@ pub struct SiRoutineStore {
     schema_version: String,
     seed_count: usize,
     persist_path: PathBuf,
+    /// Where the distro seed was loaded from (`embedded` or a filesystem path).
+    seed_origin: String,
 }
 
 impl SiRoutineStore {
@@ -178,17 +220,19 @@ impl SiRoutineStore {
     }
 
     fn load_at(persist_path: PathBuf) -> Self {
-        let seed: SeedFile = serde_json::from_str(SEED_JSON).expect("si_routine_seed.json");
+        let (seed, seed_origin) = load_seed_file();
         let mut entries = HashMap::new();
         for r in &seed.routines {
+            let summary = redact_for_distro(&r.summary);
+            let plan = redact_plan_for_distro(&r.plan);
             entries.insert(
                 r.template_id.clone(),
                 CacheEntry {
                     slots_schema: r.slots_schema.clone(),
-                    plan: r.plan.clone(),
-                    summary: r.summary.clone(),
+                    plan,
+                    summary,
                     confirm_required: r.confirm_required,
-                    privacy: "local".into(),
+                    privacy: "distro".into(),
                     source: "distro".into(),
                 },
             );
@@ -199,6 +243,8 @@ impl SiRoutineStore {
         } else {
             seed.schema_version
         };
+        let _ = seed.privacy;
+        let _ = seed.curated;
         if let Some(disk) = read_persist(&persist_path) {
             for (k, v) in disk.entries {
                 // Never let disk overwrite distro seed with a weaker source unless
@@ -216,11 +262,16 @@ impl SiRoutineStore {
             schema_version,
             seed_count,
             persist_path,
+            seed_origin,
         }
     }
 
     pub fn seed_count(&self) -> usize {
         self.seed_count
+    }
+
+    pub fn seed_origin(&self) -> &str {
+        &self.seed_origin
     }
 
     pub fn schema_version(&self) -> &str {
@@ -344,10 +395,24 @@ impl SiRoutineStore {
             ));
         }
         let steps = parse_plan_steps(&plan)?;
+        // Public distro promotion: redact home paths / PII. LAN (fleet) may stay richer.
+        let (summary, plan_steps) = if privacy == "distro" {
+            (
+                redact_for_distro(
+                    &summary.unwrap_or_else(|| format!("Cached plan for {template_id}")),
+                ),
+                redact_plan_for_distro(&steps),
+            )
+        } else {
+            (
+                summary.unwrap_or_else(|| format!("Cached plan for {template_id}")),
+                steps,
+            )
+        };
         let entry = CacheEntry {
             slots_schema: slots_schema.to_vec(),
-            plan: steps,
-            summary: summary.unwrap_or_else(|| format!("Cached plan for {template_id}")),
+            plan: plan_steps,
+            summary,
             confirm_required,
             privacy: privacy.into(),
             source: "local".into(),
@@ -373,6 +438,7 @@ impl SiRoutineStore {
             "stored": true,
             "key": key,
             "privacy": privacy,
+            "redacted": privacy == "distro",
             "persisted": true,
             "persist_path": self.persist_path_display(),
             "propagated_peers": propagated,
@@ -483,6 +549,7 @@ impl SiRoutineStore {
             "schema_version": self.schema_version,
             "entries": n,
             "seed_count": self.seed_count,
+            "seed_origin": self.seed_origin,
             "hits": s.hits,
             "misses": s.misses,
             "puts": s.puts,
@@ -527,6 +594,251 @@ impl SiRoutineStore {
         s.misses += 1;
         s.last_status = Some("MISS".into());
     }
+}
+
+fn load_seed_file() -> (SeedFile, String) {
+    if let Some(path) = seed_file_path() {
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<SeedFile>(&raw) {
+                Ok(seed) if !seed.routines.is_empty() => {
+                    info!(
+                        path = %path.display(),
+                        count = seed.routines.len(),
+                        "inference_cache: loaded distro SI seed from file"
+                    );
+                    return (seed, path.display().to_string());
+                }
+                Ok(_) => warn!(
+                    path = %path.display(),
+                    "inference_cache: seed file empty; using embed"
+                ),
+                Err(e) => warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "inference_cache: seed file parse failed; using embed"
+                ),
+            },
+            Err(e) => warn!(
+                path = %path.display(),
+                error = %e,
+                "inference_cache: seed file read failed; using embed"
+            ),
+        }
+    }
+    let seed: SeedFile = serde_json::from_str(SEED_JSON).expect("si_routine_seed.json");
+    (seed, "embedded".into())
+}
+
+/// Redact home paths / emails / obvious PII before public distro promotion.
+/// LAN (`fleet`) may keep richer content.
+pub fn redact_for_distro(text: &str) -> String {
+    let mut s = text.to_string();
+    // Unix home: /home/alice/... → /home/<redacted>/...
+    s = regex_replace_home_unix(&s);
+    // macOS: /Users/alice/... → /Users/<redacted>/...
+    s = regex_replace_users_macos(&s);
+    // Windows: C:\Users\alice\... → C:\Users\<redacted>\...
+    s = regex_replace_users_windows(&s);
+    // ~/personal/... — keep ~/ but redact first private segment when it looks personal
+    s = regex_replace_tilde_home(&s);
+    // emails
+    s = regex_replace_email(&s);
+    s
+}
+
+fn redact_plan_for_distro(steps: &[ToolPlanStep]) -> Vec<ToolPlanStep> {
+    steps
+        .iter()
+        .map(|step| {
+            let mut args = Map::new();
+            for (k, v) in &step.args {
+                args.insert(k.clone(), redact_value_for_distro(v));
+            }
+            ToolPlanStep {
+                tool: step.tool.clone(),
+                args,
+                confirm_required: step.confirm_required,
+            }
+        })
+        .collect()
+}
+
+fn redact_value_for_distro(v: &Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(redact_for_distro(s)),
+        Value::Array(a) => Value::Array(a.iter().map(redact_value_for_distro).collect()),
+        Value::Object(o) => {
+            let mut m = Map::new();
+            for (k, vv) in o {
+                m.insert(k.clone(), redact_value_for_distro(vv));
+            }
+            Value::Object(m)
+        }
+        other => other.clone(),
+    }
+}
+
+fn regex_replace_home_unix(s: &str) -> String {
+    // /home/<user>/... or /home/<user>
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"/home/") {
+            out.push_str("/home/<redacted>");
+            i += "/home/".len();
+            while i < bytes.len() && bytes[i] != b'/' && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn regex_replace_users_macos(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"/Users/") {
+            out.push_str("/Users/<redacted>");
+            i += "/Users/".len();
+            while i < bytes.len() && bytes[i] != b'/' && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn regex_replace_users_windows(s: &str) -> String {
+    // Case-insensitive C:\Users\name or C:/Users/name
+    let lower = s.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let lower_b = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &lower_b[i..];
+        if rest.starts_with(b"c:\\users\\") || rest.starts_with(b"c:/users/") {
+            let sep = if rest.starts_with(b"c:\\users\\") {
+                '\\'
+            } else {
+                '/'
+            };
+            out.push_str(&format!("C:{sep}Users{sep}<redacted>"));
+            i += "c:\\users\\".len();
+            while i < bytes.len() {
+                let c = bytes[i] as char;
+                if c == '/' || c == '\\' || c.is_whitespace() {
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn regex_replace_tilde_home(s: &str) -> String {
+    // ~/Documents/... stays; ~/alice-secret → ~/<redacted> only when after ~/ looks like
+    // an absolute personal path with a username-like first segment AND a second segment —
+    // actually docs say redact home paths. Pattern: ~/ then non-placeholder name.
+    // Conservative: ~/ followed by path that isn't a template {{…}} → replace first segment
+    // only if it matches common personal dirs we keep (Documents, Downloads, Desktop, .config)
+    // OR redact any /home-style. For ~/foo/bar where foo isn't a well-known public name,
+    // redact foo.
+    let known = [
+        "documents",
+        "downloads",
+        "desktop",
+        "pictures",
+        "music",
+        "videos",
+        "public",
+        ".config",
+        ".local",
+        ".cache",
+    ];
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '~' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            out.push('~');
+            out.push('/');
+            i += 2;
+            let start = i;
+            while i < chars.len() && chars[i] != '/' && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            let seg: String = chars[start..i].iter().collect();
+            if seg.starts_with("{{") || seg.is_empty() {
+                out.push_str(&seg);
+            } else if known.iter().any(|k| seg.eq_ignore_ascii_case(k)) {
+                out.push_str(&seg);
+            } else {
+                // Personal first segment under ~/ → redact
+                out.push_str("<redacted>");
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn regex_replace_email(s: &str) -> String {
+    // Simple ASCII email: local@domain.tld
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' && i > 0 {
+            let mut left = i;
+            while left > 0 {
+                let c = bytes[left - 1];
+                if c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-' | b'+') {
+                    left -= 1;
+                } else {
+                    break;
+                }
+            }
+            let mut right = i + 1;
+            while right < bytes.len() {
+                let c = bytes[right];
+                if c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-') {
+                    right += 1;
+                } else {
+                    break;
+                }
+            }
+            let domain = &s[i + 1..right];
+            if left < i && domain.contains('.') && domain.len() > 3 {
+                // Drop already-pushed local-part chars (ASCII → 1 byte = 1 out char).
+                let push_back = i - left;
+                for _ in 0..push_back {
+                    out.pop();
+                }
+                out.push_str("<redacted@email>");
+                i = right;
+                continue;
+            }
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
 }
 
 fn read_persist(path: &Path) -> Option<PersistFile> {
@@ -1096,6 +1408,81 @@ mod tests {
     #[test]
     fn seed_has_fourteen_routines() {
         assert_eq!(store().seed_count(), 14);
+    }
+
+    #[test]
+    fn seed_hit_after_empty_persist() {
+        // Fresh install: no durable store file → still HIT from distro seed.
+        let path = unique_persist();
+        let _ = std::fs::remove_file(&path);
+        assert!(!path.exists());
+        let s = store_with_path(path.clone());
+        assert_eq!(s.seed_count(), 14);
+        let hit = s.lookup("os.sys.shutdown", &json!({}), Some("1"));
+        assert_eq!(hit["status"], "HIT");
+        assert_eq!(hit["source"], "distro");
+        assert_eq!(hit["plan"]["steps"][0]["tool"], "os_sys_shutdown");
+        let hit2 = s.lookup("os.pkg.install", &json!({ "package": "vlc" }), None);
+        assert_eq!(hit2["status"], "HIT");
+        assert_eq!(hit2["source"], "distro");
+        assert_eq!(hit2["plan"]["steps"][0]["args"]["package"], "vlc");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn redact_home_paths_and_email_for_distro() {
+        assert_eq!(
+            redact_for_distro("see /home/ari/secret/notes.txt"),
+            "see /home/<redacted>/secret/notes.txt"
+        );
+        assert_eq!(
+            redact_for_distro("open /Users/jane/Desktop/x"),
+            "open /Users/<redacted>/Desktop/x"
+        );
+        assert!(redact_for_distro("mail me at ari@example.com please").contains("<redacted@email>"));
+        assert!(!redact_for_distro("mail me at ari@example.com please").contains("ari@example.com"));
+        // Well-known ~/ dirs kept; personal first segment redacted
+        assert_eq!(
+            redact_for_distro("~/Downloads/old.zip"),
+            "~/Downloads/old.zip"
+        );
+        assert_eq!(
+            redact_for_distro("~/my-private-stuff/a"),
+            "~/<redacted>/a"
+        );
+        // Demo seed summaries stay clean
+        assert_eq!(
+            redact_for_distro("Install package {{package}}"),
+            "Install package {{package}}"
+        );
+    }
+
+    #[test]
+    fn distro_put_redacts_summary() {
+        let path = unique_persist();
+        let _ = std::fs::remove_file(&path);
+        let s = store_with_path(path.clone());
+        let put = s
+            .put_with_confirm(
+                "os.demo.pii",
+                &["path".into()],
+                json!({ "steps": [{ "tool": "os_sys_status", "args": { "note": "/home/bob/x" }, "confirm_required": false }] }),
+                Some("Touch /home/bob/x for bob@evil.test".into()),
+                "distro",
+                false,
+                true,
+            )
+            .unwrap();
+        assert_eq!(put["stored"], true);
+        assert_eq!(put["redacted"], true);
+        let hit = s.lookup_local("os.demo.pii", &json!({ "path": "x" })).unwrap();
+        let summary = hit["plan"]["summary"].as_str().unwrap_or("");
+        assert!(!summary.contains("/home/bob"));
+        assert!(summary.contains("/home/<redacted>"));
+        assert!(!summary.contains("bob@evil.test"));
+        let note = hit["plan"]["steps"][0]["args"]["note"].as_str().unwrap_or("");
+        assert_eq!(note, "/home/<redacted>/x");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
