@@ -87,3 +87,7 @@ See [`MAIL_INBOUND.md`](./MAIL_INBOUND.md) § IRC DM and § Fleet UI Chat embed.
 - Replacing Ergo with an in-binary IRCd
 - Dumping access logs / visitor IPs into public channels
 - Using IRC as the git mesh transport (IRC only *triggers*; objects move over `git://`)
+
+## clevos / LAN defaults (Phase 10)
+
+For home/LAN server profiles, `relay-os/scripts/enable-fleet-mesh.sh` writes `RELAY_IRC_MESH=1`, channel `#relay`, local `RELAY_IRC_MESH_ADDR=127.0.0.1:6667`, and `RELAY_INFERENCE_CACHE=1` (stub). Gateway also accepts aliases `RELAY_IRC_ENABLED` and `RELAY_FLEET_CHANNEL`. Credentials still come from `RELAY_IRC_ACCOUNT` / `RELAY_IRC_PASSWORD` (or `/opt/relay/irc-mesh.env`).

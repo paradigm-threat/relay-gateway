@@ -74,8 +74,9 @@ fn env_truthy(key: &str) -> bool {
 }
 
 /// True when IRC mesh mode is enabled (`RELAY_IRC_MESH=1`): `#relay` replaces HTTPS peer fan-out.
+/// Also accepts clevos alias `RELAY_IRC_ENABLED=1` (Phase 10 / enable-fleet-mesh.sh).
 pub fn mesh_mode_active() -> bool {
-    env_truthy("RELAY_IRC_MESH")
+    env_truthy("RELAY_IRC_MESH") || env_truthy("RELAY_IRC_ENABLED")
 }
 
 /// `pub1.relaygateway.net` → `pub1` (lowercase first DNS label).
@@ -642,7 +643,9 @@ impl MeshConfig {
             addr: env_trim("RELAY_IRC_MESH_ADDR").unwrap_or(default_addr),
             account,
             password,
-            channel: env_trim("RELAY_IRC_MESH_CHANNEL").unwrap_or_else(|| "#relay".into()),
+            channel: env_trim("RELAY_IRC_MESH_CHANNEL")
+                .or_else(|| env_trim("RELAY_FLEET_CHANNEL"))
+                .unwrap_or_else(|| "#relay".into()),
             manifest_secs: env_trim("RELAY_IRC_MANIFEST_SECS")
                 .and_then(|s| s.parse().ok())
                 .filter(|&n: &u64| n >= 10)
