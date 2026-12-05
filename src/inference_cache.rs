@@ -852,6 +852,150 @@ fn local_os_planner(template_id: &str, _slots: &Value) -> Option<SynthPlan> {
             backend_id: "builtin",
             plan: vec![step("os_mesh_status", Map::new(), false)],
         }),
+        // Phase 16 / C1 — git seed recovery (normally HIT from distro seed).
+        "os.git.status" => Some(SynthPlan {
+            slots_schema: vec!["path".into()],
+            summary: "Git status".into(),
+            confirm_required: false,
+            backend_id: "builtin",
+            plan: vec![step(
+                "os_git_status",
+                {
+                    let mut m = Map::new();
+                    m.insert("path".into(), ph("path"));
+                    m
+                },
+                false,
+            )],
+        }),
+        "os.git.add" => Some(SynthPlan {
+            slots_schema: vec!["paths".into()],
+            summary: "Stage {{paths}}".into(),
+            confirm_required: true,
+            backend_id: "builtin",
+            plan: vec![step(
+                "os_git_add",
+                {
+                    let mut m = confirm_true_arg();
+                    m.insert(
+                        "paths".into(),
+                        Value::Array(vec![ph("paths")]),
+                    );
+                    m
+                },
+                true,
+            )],
+        }),
+        "os.git.commit" => Some(SynthPlan {
+            slots_schema: vec!["message".into(), "path".into()],
+            summary: "Commit changes".into(),
+            confirm_required: true,
+            backend_id: "builtin",
+            plan: vec![
+                step(
+                    "os_git_status",
+                    {
+                        let mut m = Map::new();
+                        m.insert("path".into(), ph("path"));
+                        m
+                    },
+                    false,
+                ),
+                step(
+                    "os_git_add",
+                    {
+                        let mut m = confirm_true_arg();
+                        m.insert("paths".into(), Value::Array(vec![ph("path")]));
+                        m
+                    },
+                    true,
+                ),
+                step(
+                    "os_git_commit",
+                    {
+                        let mut m = confirm_true_arg();
+                        m.insert("message".into(), ph("message"));
+                        m.insert("path".into(), ph("path"));
+                        m
+                    },
+                    true,
+                ),
+            ],
+        }),
+        "os.git.log" => Some(SynthPlan {
+            slots_schema: vec!["limit".into(), "path".into()],
+            summary: "Show recent commits".into(),
+            confirm_required: false,
+            backend_id: "builtin",
+            plan: vec![step(
+                "os_git_log",
+                {
+                    let mut m = Map::new();
+                    m.insert("limit".into(), ph("limit"));
+                    m.insert("path".into(), ph("path"));
+                    m
+                },
+                false,
+            )],
+        }),
+        "os.git.diff" => Some(SynthPlan {
+            slots_schema: vec!["path".into(), "staged".into()],
+            summary: "Diff changes".into(),
+            confirm_required: false,
+            backend_id: "builtin",
+            plan: vec![step(
+                "os_git_diff",
+                {
+                    let mut m = Map::new();
+                    m.insert("path".into(), ph("path"));
+                    m.insert("staged".into(), ph("staged"));
+                    m
+                },
+                false,
+            )],
+        }),
+        "os.git.stash" => Some(SynthPlan {
+            slots_schema: vec!["action".into()],
+            summary: "Git stash {{action}}".into(),
+            confirm_required: true,
+            backend_id: "builtin",
+            plan: vec![step(
+                "os_git_stash",
+                {
+                    let mut m = confirm_true_arg();
+                    m.insert("action".into(), ph("action"));
+                    m
+                },
+                true,
+            )],
+        }),
+        "os.git.branch" => Some(SynthPlan {
+            slots_schema: vec!["action".into(), "name".into()],
+            summary: "Git branch {{action}}{{name}}".into(),
+            confirm_required: true,
+            backend_id: "builtin",
+            plan: vec![
+                step("os_git_branch_list", Map::new(), false),
+                step(
+                    "os_git_branch_create",
+                    {
+                        let mut m = confirm_true_arg();
+                        m.insert("name".into(), ph("name"));
+                        m
+                    },
+                    true,
+                ),
+                step(
+                    "os_git_branch_checkout",
+                    {
+                        let mut m = confirm_true_arg();
+                        m.insert("name".into(), ph("name"));
+                        m
+                    },
+                    true,
+                ),
+            ],
+        }),
         // Extended OS routines (not in distro seed) — synthesizable via MCP stubs.
         "os.fs.delete" => Some(SynthPlan {
             slots_schema: vec!["path".into()],
@@ -1655,6 +1799,149 @@ pub fn classify_ask(ask: &str) -> Option<(String, Map<String, Value>, f64)> {
         return Some(("os.apps.list".into(), Map::new(), 0.88));
     }
 
+    // Phase 16 / C1 — git routines (distro seed). Prefer before bare "status".
+    if lower.contains("git status")
+        || lower.contains("what's dirty")
+        || lower.contains("whats dirty")
+        || lower.contains("what is dirty")
+        || lower.contains("working tree")
+        || (lower.contains("dirty") && (lower.contains("git") || lower.contains("repo")))
+    {
+        let mut slots = Map::new();
+        if let Some(path) = extract_path_like(&raw) {
+            slots.insert("path".into(), Value::String(path));
+        }
+        return Some(("os.git.status".into(), slots, 0.93));
+    }
+
+    if lower.contains("git add")
+        || lower.contains("stage these")
+        || lower.contains("stage file")
+        || lower.contains("stage files")
+        || lower.starts_with("stage ")
+        || lower == "git add"
+    {
+        let paths = extract_path_like(&raw)
+            .or_else(|| {
+                extract_after_verbs(
+                    &lower,
+                    &["git add ", "stage ", "stage file ", "stage files ", "stage these "],
+                )
+            })
+            .unwrap_or_else(|| ".".into());
+        return Some((
+            "os.git.add".into(),
+            slot_map(&[("paths", paths)]),
+            0.9,
+        ));
+    }
+
+    if lower.contains("git commit")
+        || lower.contains("save a checkpoint")
+        || lower.contains("save checkpoint")
+        || lower.contains("commit these")
+        || lower.contains("commit changes")
+        || lower.contains("make a commit")
+        || lower == "commit"
+        || lower.starts_with("commit ")
+    {
+        let mut slots = Map::new();
+        if let Some(msg) = extract_quoted(&raw) {
+            slots.insert("message".into(), Value::String(msg));
+        } else if let Some(rest) = extract_after_verbs(
+            &lower,
+            &["git commit -m ", "git commit ", "commit -m ", "commit message "],
+        ) {
+            if !rest.is_empty() && rest != "these" && rest != "changes" {
+                slots.insert("message".into(), Value::String(rest));
+            }
+        }
+        if let Some(path) = extract_path_like(&raw) {
+            slots.insert("path".into(), Value::String(path));
+        }
+        return Some(("os.git.commit".into(), slots, 0.92));
+    }
+
+    if lower.contains("git log")
+        || lower.contains("show log")
+        || lower.contains("recent commits")
+        || lower.contains("commit history")
+        || lower.contains("show commits")
+    {
+        let mut slots = Map::new();
+        if let Some(path) = extract_path_like(&raw) {
+            slots.insert("path".into(), Value::String(path));
+        }
+        if let Some(n) = extract_limit(&lower) {
+            slots.insert("limit".into(), Value::String(n));
+        }
+        return Some(("os.git.log".into(), slots, 0.92));
+    }
+
+    if lower.contains("git diff")
+        || lower.contains("what changed")
+        || lower.contains("what's changed")
+        || lower.contains("whats changed")
+        || lower == "diff"
+        || lower.starts_with("diff ")
+    {
+        let mut slots = Map::new();
+        if let Some(path) = extract_path_like(&raw) {
+            slots.insert("path".into(), Value::String(path));
+        }
+        if lower.contains("staged") || lower.contains("--cached") {
+            slots.insert("staged".into(), Value::String("true".into()));
+        }
+        return Some(("os.git.diff".into(), slots, 0.9));
+    }
+
+    if lower.contains("git stash")
+        || lower.contains("stash my")
+        || lower.contains("stash changes")
+        || lower.contains("pop stash")
+        || lower.contains("list stash")
+        || lower == "stash"
+        || lower.starts_with("stash ")
+    {
+        let action = if lower.contains("pop") {
+            "pop"
+        } else if lower.contains("list") {
+            "list"
+        } else {
+            "push"
+        };
+        return Some((
+            "os.git.stash".into(),
+            slot_map(&[("action", action)]),
+            0.9,
+        ));
+    }
+
+    if lower.contains("list branches")
+        || lower.contains("git branch")
+        || lower.contains("switch to ")
+        || lower.contains("checkout ")
+        || lower.contains("new branch")
+        || lower.contains("create branch")
+        || (lower.contains("branch") && (lower.contains("list") || lower.contains("switch") || lower.contains("create")))
+    {
+        let action = if lower.contains("switch") || lower.contains("checkout") {
+            "checkout"
+        } else if lower.contains("new branch")
+            || lower.contains("create branch")
+            || lower.contains("create ")
+        {
+            "create"
+        } else {
+            "list"
+        };
+        let mut slots = slot_map(&[("action", action)]);
+        if let Some(name) = extract_branch_name(&raw, &lower) {
+            slots.insert("name".into(), Value::String(name));
+        }
+        return Some(("os.git.branch".into(), slots, 0.9));
+    }
+
     if lower.contains("disk space")
         || lower.contains("system status")
         || lower.contains("sys status")
@@ -1810,6 +2097,72 @@ fn extract_move_paths(raw: &str, lower: &str) -> Option<(String, String)> {
     Some((src, dst))
 }
 
+fn extract_quoted(raw: &str) -> Option<String> {
+    for quote in ['"', '\'', '`'] {
+        if let Some(start) = raw.find(quote) {
+            if let Some(end) = raw[start + 1..].find(quote) {
+                let s = raw[start + 1..start + 1 + end].trim();
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_limit(lower: &str) -> Option<String> {
+    for marker in ["last ", "limit ", "-n ", "n=", "top "] {
+        if let Some(idx) = lower.find(marker) {
+            let rest = &lower[idx + marker.len()..];
+            let digits: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if !digits.is_empty() {
+                return Some(digits);
+            }
+        }
+    }
+    None
+}
+
+fn extract_branch_name(raw: &str, lower: &str) -> Option<String> {
+    if let Some(q) = extract_quoted(raw) {
+        return Some(q);
+    }
+    for marker in [
+        "switch to ",
+        "checkout ",
+        "new branch ",
+        "create branch ",
+        "branch ",
+        "git checkout ",
+        "git switch ",
+    ] {
+        if let Some(idx) = lower.find(marker) {
+            let rest = raw[idx + marker.len()..].trim();
+            let token = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| {
+                    !c.is_alphanumeric() && c != '-' && c != '_' && c != '/' && c != '.'
+                })
+                .to_string();
+            if !token.is_empty()
+                && !matches!(
+                    token.to_ascii_lowercase().as_str(),
+                    "list" | "the" | "a" | "my" | "to" | "named"
+                )
+            {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
 fn extract_ssid(raw: &str, lower: &str) -> Option<String> {
     if let Some(start) = raw.find('"') {
         if let Some(end) = raw[start + 1..].find('"') {
@@ -1876,8 +2229,9 @@ mod tests {
     }
 
     #[test]
-    fn seed_has_fourteen_routines() {
-        assert_eq!(store().seed_count(), 14);
+    fn seed_has_twenty_one_routines() {
+        // 14 demo OS + 7 Phase 16 C1 git routines
+        assert_eq!(store().seed_count(), 21);
     }
 
     #[test]
@@ -1887,7 +2241,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(!path.exists());
         let s = store_with_path(path.clone());
-        assert_eq!(s.seed_count(), 14);
+        assert_eq!(s.seed_count(), 21);
         let hit = s.lookup("os.sys.shutdown", &json!({}), Some("1"));
         assert_eq!(hit["status"], "HIT");
         assert_eq!(hit["source"], "distro");
@@ -1963,6 +2317,24 @@ mod tests {
         let i = store().classify("Install Firefox");
         assert_eq!(i["template_id"], "os.pkg.install");
         assert_eq!(i["slots"]["package"], "firefox");
+    }
+
+    #[test]
+    fn classify_and_lookup_git_routines() {
+        let status = store().classify("Git status");
+        assert_eq!(status["template_id"], "os.git.status");
+        let hit = store().lookup("os.git.status", &json!({}), None);
+        assert_eq!(hit["status"], "HIT");
+        assert_eq!(hit["source"], "distro");
+        assert_eq!(hit["plan"]["steps"][0]["tool"], "os_git_status");
+
+        let commit = store().classify("Commit these changes");
+        assert_eq!(commit["template_id"], "os.git.commit");
+        let hit2 = store().lookup("os.git.commit", &json!({ "message": "wip" }), None);
+        assert_eq!(hit2["status"], "HIT");
+        assert_eq!(hit2["source"], "distro");
+        assert_eq!(hit2["plan"]["steps"][2]["tool"], "os_git_commit");
+        assert_eq!(hit2["plan"]["steps"][2]["confirm_required"], true);
     }
 
     #[test]

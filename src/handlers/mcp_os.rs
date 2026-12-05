@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::types::{AppState, ServeContext};
 
 const SERVER_NAME: &str = "clevos-os";
-const SERVER_VERSION: &str = "0.3.0";
+const SERVER_VERSION: &str = "0.4.0";
 
 /// Mild session flag for receiver mode (in-process stub).
 static RECEIVER_MODE: Mutex<bool> = Mutex::new(false);
@@ -166,6 +166,60 @@ fn tools_list() -> Value {
             "limit": { "type": "number", "description": "Max events (1–200, default 50)" }
         }
     });
+    let git_path = json!({
+        "type": "object",
+        "properties": { "path": { "type": "string" } }
+    });
+    let git_add = json!({
+        "type": "object",
+        "required": ["paths"],
+        "properties": {
+            "paths": {
+                "oneOf": [
+                    { "type": "array", "items": { "type": "string" } },
+                    { "type": "string" }
+                ]
+            },
+            "confirm": { "type": "boolean" }
+        }
+    });
+    let git_commit = json!({
+        "type": "object",
+        "properties": {
+            "message": { "type": "string" },
+            "path": { "type": "string" },
+            "confirm": { "type": "boolean" }
+        }
+    });
+    let git_log = json!({
+        "type": "object",
+        "properties": {
+            "limit": { "type": ["number", "string"] },
+            "path": { "type": "string" }
+        }
+    });
+    let git_diff = json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "staged": { "type": ["boolean", "string"] }
+        }
+    });
+    let git_stash = json!({
+        "type": "object",
+        "properties": {
+            "action": { "type": "string", "enum": ["push", "pop", "list"] },
+            "confirm": { "type": "boolean" }
+        }
+    });
+    let git_branch_name = json!({
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+            "name": { "type": "string" },
+            "confirm": { "type": "boolean" }
+        }
+    });
 
     let mut tools = vec![
         tool_def("si_classify", "Classify an ask into OS routine template_id + slots (or non_os)", ask, true),
@@ -194,7 +248,18 @@ fn tools_list() -> Value {
         tool_def("os_net_port_owner", "Report process owning a TCP/UDP port (stub OK)", port_owner, true),
         tool_def("os_mesh_status", "Fleet / IRC mesh status + cache armed", empty.clone(), true),
         tool_def("os_receiver_enter", "Enter receiver mode (mild confirm; in-process stub)", receiver, false),
-        tool_def("os_receiver_leave", "Leave receiver mode", empty, true),
+        tool_def("os_receiver_leave", "Leave receiver mode", empty.clone(), true),
+        // Phase 16 / C1 — git stubs (mutating tools confirm-gated)
+        tool_def("os_git_status", "Git status summary (stub; porcelain-ish)", git_path, true),
+        tool_def("os_git_add", "Stage paths — mild confirm (stub)", git_add, false),
+        tool_def("os_git_commit", "Create commit — mild confirm (stub; text/pointers only)", git_commit, false),
+        tool_def("os_git_log", "Recent commits (stub)", git_log, true),
+        tool_def("os_git_diff", "Diff summary (stub)", git_diff, true),
+        tool_def("os_git_stash", "Stash push/pop/list — mild confirm for push/pop (stub)", git_stash, false),
+        tool_def("os_git_branch_list", "List branches + current (stub)", empty, true),
+        tool_def("os_git_branch_create", "Create branch — mild confirm (stub)", git_branch_name.clone(), false),
+        tool_def("os_git_branch_checkout", "Switch branch — mild confirm (stub)", git_branch_name, false),
+        // C2 deferred: si_curation_get_rules / si_curation_put_rules / si_curation_run_once
     ];
     tools.sort_by(|a, b| {
         a.get("name")
@@ -433,6 +498,38 @@ fn execute_fs_move(tool: &str, args: &Value, src: &str, dst: &str) -> Value {
             "tool": tool,
             "message": format!("move {src} → {dst} (simulated; set RELAY_OS_MCP_REAL_EXEC=1 for host mv)"),
         })
+    }
+}
+
+/// Mild-confirm git mutators (add/commit/stash push-pop/branch create-checkout).
+/// Simulated only in C1 — real git exec deferred with curation worker (C3).
+fn execute_git_mild(tool: &str, args: &Value, ok_body: Value) -> Value {
+    if !confirm_true(args) {
+        return confirm_required(tool, ok_body);
+    }
+    let mut body = ok_body;
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("executed".into(), json!(true));
+        obj.entry("mode".to_string())
+            .or_insert_with(|| json!("simulated"));
+        obj.insert("tool".into(), json!(tool));
+    }
+    body
+}
+
+fn normalize_git_paths(args: &Value) -> Vec<String> {
+    match args.get("paths") {
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(Value::String(s)) if !s.is_empty() => s
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -738,6 +835,146 @@ fn call_tool(name: &str, args: &Value) -> Value {
                 *RECEIVER_MODE.lock().expect("receiver lock") = false;
                 Ok(json!({ "mode": "normal", "stub": true }))
             }
+            "os_git_status" => {
+                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                Ok(json!({
+                    "stub": true,
+                    "path": if path.is_empty() { Value::Null } else { json!(path) },
+                    "branch": "main",
+                    "dirty": ["README.md", "docs/note.txt"],
+                    "staged": [],
+                    "clean": false,
+                    "message": "git status (stub)",
+                }))
+            }
+            "os_git_add" => Ok(execute_git_mild(
+                name,
+                args,
+                json!({
+                    "staged": normalize_git_paths(args),
+                    "stub": true,
+                    "message": "git add (stub)",
+                }),
+            )),
+            "os_git_commit" => {
+                let message = args
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("checkpoint");
+                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                Ok(execute_git_mild(
+                    name,
+                    args,
+                    json!({
+                        "committed": true,
+                        "sha": "stub0001",
+                        "message": message,
+                        "path": if path.is_empty() { Value::Null } else { json!(path) },
+                        "stub": true,
+                        "mode": "simulated",
+                    }),
+                ))
+            }
+            "os_git_log" => {
+                let limit = args
+                    .get("limit")
+                    .map(|v| match v {
+                        Value::Number(n) => n.as_u64().unwrap_or(5),
+                        Value::String(s) => s.parse().unwrap_or(5),
+                        _ => 5,
+                    })
+                    .unwrap_or(5)
+                    .clamp(1, 50);
+                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                Ok(json!({
+                    "stub": true,
+                    "path": if path.is_empty() { Value::Null } else { json!(path) },
+                    "limit": limit,
+                    "commits": [
+                        { "sha": "abc1234", "subject": "docs: seed catalog", "relative": "2 hours ago" },
+                        { "sha": "def5678", "subject": "feat: SI cache HIT", "relative": "1 day ago" }
+                    ],
+                }))
+            }
+            "os_git_diff" => {
+                let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let staged = match args.get("staged") {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::String(s)) => s == "true" || s == "1",
+                    _ => false,
+                };
+                Ok(json!({
+                    "stub": true,
+                    "path": if path.is_empty() { Value::Null } else { json!(path) },
+                    "staged": staged,
+                    "summary": if staged { "No staged changes (stub)" } else { "2 files changed, 12 insertions(+) (stub)" },
+                    "files": ["README.md", "docs/note.txt"],
+                }))
+            }
+            "os_git_stash" => {
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("push");
+                if action == "list" {
+                    return Ok(json!({
+                        "stub": true,
+                        "action": "list",
+                        "entries": [{ "index": 0, "message": "WIP on main (stub)" }],
+                    }));
+                }
+                if action != "push" && action != "pop" {
+                    return Err(format!("os_git_stash action must be push|pop|list, got {action}"));
+                }
+                Ok(execute_git_mild(
+                    name,
+                    args,
+                    json!({
+                        "stub": true,
+                        "action": action,
+                        "ok": true,
+                        "mode": "simulated",
+                        "message": format!("git stash {action} (stub)"),
+                    }),
+                ))
+            }
+            "os_git_branch_list" => Ok(json!({
+                "stub": true,
+                "current": "main",
+                "branches": ["main", "develop", "topic/demo"],
+            })),
+            "os_git_branch_create" => {
+                let bname = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "name is required".to_string())?;
+                Ok(execute_git_mild(
+                    name,
+                    args,
+                    json!({
+                        "created": true,
+                        "name": bname,
+                        "stub": true,
+                        "mode": "simulated",
+                    }),
+                ))
+            }
+            "os_git_branch_checkout" => {
+                let bname = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "name is required".to_string())?;
+                Ok(execute_git_mild(
+                    name,
+                    args,
+                    json!({
+                        "checked_out": true,
+                        "name": bname,
+                        "stub": true,
+                        "mode": "simulated",
+                    }),
+                ))
+            }
             other => Err(format!("Unknown tool: {other}")),
         }
     })();
@@ -908,9 +1145,61 @@ mod tests {
         assert_eq!(p.status, StatusCode::OK);
         let j: Value = serde_json::from_slice(&to_bytes(b, usize::MAX).await.unwrap()).unwrap();
         assert_eq!(j["mcpEnabled"], true);
-        assert_eq!(j["seedCount"], 14);
-        assert!(j["toolCount"].as_u64().unwrap() >= 21);
+        assert_eq!(j["seedCount"], 21);
+        assert!(j["toolCount"].as_u64().unwrap() >= 30);
         assert_eq!(j["cacheArmed"], true);
+    }
+
+    #[tokio::test]
+    async fn classify_lookup_git_status_hit() {
+        let state = test_state();
+        let classify = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "si_classify", "arguments": { "ask": "Git status" } }
+        });
+        let resp = post_mcp_os(State(state.clone()), Some(Json(classify))).await;
+        let (_, b) = resp.into_response().into_parts();
+        let j: Value = serde_json::from_slice(&to_bytes(b, usize::MAX).await.unwrap()).unwrap();
+        let inner: Value =
+            serde_json::from_str(j["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["template_id"], "os.git.status");
+
+        let lookup = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "si_cache_lookup",
+                "arguments": { "template_id": "os.git.status", "slots": {} }
+            }
+        });
+        let resp2 = post_mcp_os(State(state), Some(Json(lookup))).await;
+        let (_, b2) = resp2.into_response().into_parts();
+        let j2: Value = serde_json::from_slice(&to_bytes(b2, usize::MAX).await.unwrap()).unwrap();
+        let hit: Value =
+            serde_json::from_str(j2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(hit["status"], "HIT");
+        assert_eq!(hit["source"], "distro");
+        assert_eq!(hit["plan"]["steps"][0]["tool"], "os_git_status");
+    }
+
+    #[tokio::test]
+    async fn git_commit_without_confirm_is_gated() {
+        let call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "os_git_commit", "arguments": { "message": "wip" } }
+        });
+        let resp = post_mcp_os(State(test_state()), Some(Json(call))).await;
+        let (_, b) = resp.into_response().into_parts();
+        let j: Value = serde_json::from_slice(&to_bytes(b, usize::MAX).await.unwrap()).unwrap();
+        let inner: Value =
+            serde_json::from_str(j["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["status"], "confirm_required");
+        assert_eq!(inner["executed"], false);
     }
 
     #[tokio::test]

@@ -2,56 +2,75 @@
   "schema_version": "1",
   "privacy": "distro",
   "curated": true,
-  "description": "clevos demo OS SI routine seed — privacy-redacted (no home paths / PII); safe for public distro / tip / payload.",
+  "description": "clevos demo OS SI routine seed \u2014 privacy-redacted (no home paths / PII); safe for public distro / tip / payload. Includes Phase 16 C1 git routines (os.git.*).",
   "routines": [
     {
       "template_id": "os.pkg.install",
-      "slots_schema": ["package"],
+      "slots_schema": [
+        "package"
+      ],
       "summary": "Install package {{package}}",
       "confirm_required": true,
       "plan": [
         {
           "tool": "os_pkg_install",
-          "args": { "package": "{{package}}", "confirm": true },
+          "args": {
+            "package": "{{package}}",
+            "confirm": true
+          },
           "confirm_required": true
         }
       ]
     },
     {
       "template_id": "os.pkg.update",
-      "slots_schema": ["package"],
+      "slots_schema": [
+        "package"
+      ],
       "summary": "Update {{package}}",
       "confirm_required": true,
       "plan": [
         {
           "tool": "os_pkg_update",
-          "args": { "package": "{{package}}", "confirm": true },
+          "args": {
+            "package": "{{package}}",
+            "confirm": true
+          },
           "confirm_required": true
         }
       ]
     },
     {
       "template_id": "os.pkg.remove",
-      "slots_schema": ["package"],
+      "slots_schema": [
+        "package"
+      ],
       "summary": "Remove package {{package}}",
       "confirm_required": true,
       "plan": [
         {
           "tool": "os_pkg_remove",
-          "args": { "package": "{{package}}", "confirm": true },
+          "args": {
+            "package": "{{package}}",
+            "confirm": true
+          },
           "confirm_required": true
         }
       ]
     },
     {
       "template_id": "os.apps.list",
-      "slots_schema": ["query"],
+      "slots_schema": [
+        "query"
+      ],
       "summary": "List installed / catalog apps",
       "confirm_required": false,
       "plan": [
         {
           "tool": "os_apps_list",
-          "args": { "query": "{{query}}" },
+          "args": {
+            "query": "{{query}}"
+          },
           "confirm_required": false
         }
       ]
@@ -64,7 +83,9 @@
       "plan": [
         {
           "tool": "os_sys_shutdown",
-          "args": { "confirm": true },
+          "args": {
+            "confirm": true
+          },
           "confirm_required": true
         }
       ]
@@ -77,20 +98,26 @@
       "plan": [
         {
           "tool": "os_sys_restart",
-          "args": { "confirm": true },
+          "args": {
+            "confirm": true
+          },
           "confirm_required": true
         }
       ]
     },
     {
       "template_id": "os.settings.open",
-      "slots_schema": ["panel"],
+      "slots_schema": [
+        "panel"
+      ],
       "summary": "Open Settings{{panel}}",
       "confirm_required": false,
       "plan": [
         {
           "tool": "os_settings_open",
-          "args": { "panel": "{{panel}}" },
+          "args": {
+            "panel": "{{panel}}"
+          },
           "confirm_required": false
         }
       ]
@@ -123,7 +150,9 @@
     },
     {
       "template_id": "os.net.wifi_connect",
-      "slots_schema": ["ssid"],
+      "slots_schema": [
+        "ssid"
+      ],
       "summary": "Connect to Wi-Fi {{ssid}}",
       "confirm_required": true,
       "plan": [
@@ -134,7 +163,10 @@
         },
         {
           "tool": "os_wifi_connect",
-          "args": { "ssid": "{{ssid}}", "confirm": true },
+          "args": {
+            "ssid": "{{ssid}}",
+            "confirm": true
+          },
           "confirm_required": true
         }
       ]
@@ -160,7 +192,9 @@
       "plan": [
         {
           "tool": "os_receiver_enter",
-          "args": { "confirm": true },
+          "args": {
+            "confirm": true
+          },
           "confirm_required": true
         }
       ]
@@ -188,6 +222,168 @@
           "tool": "os_mesh_status",
           "args": {},
           "confirm_required": false
+        }
+      ]
+    },
+    {
+      "template_id": "os.git.status",
+      "slots_schema": [
+        "path"
+      ],
+      "summary": "Git status{{path}}",
+      "confirm_required": false,
+      "plan": [
+        {
+          "tool": "os_git_status",
+          "args": {
+            "path": "{{path}}"
+          },
+          "confirm_required": false
+        }
+      ]
+    },
+    {
+      "template_id": "os.git.add",
+      "slots_schema": [
+        "paths"
+      ],
+      "summary": "Stage {{paths}}",
+      "confirm_required": true,
+      "plan": [
+        {
+          "tool": "os_git_add",
+          "args": {
+            "paths": [
+              "{{paths}}"
+            ],
+            "confirm": true
+          },
+          "confirm_required": true
+        }
+      ]
+    },
+    {
+      "template_id": "os.git.commit",
+      "slots_schema": [
+        "message",
+        "path"
+      ],
+      "summary": "Commit changes{{message}}",
+      "confirm_required": true,
+      "plan": [
+        {
+          "tool": "os_git_status",
+          "args": {
+            "path": "{{path}}"
+          },
+          "confirm_required": false
+        },
+        {
+          "tool": "os_git_add",
+          "args": {
+            "paths": [
+              "{{path}}"
+            ],
+            "confirm": true
+          },
+          "confirm_required": true
+        },
+        {
+          "tool": "os_git_commit",
+          "args": {
+            "message": "{{message}}",
+            "path": "{{path}}",
+            "confirm": true
+          },
+          "confirm_required": true
+        }
+      ]
+    },
+    {
+      "template_id": "os.git.log",
+      "slots_schema": [
+        "limit",
+        "path"
+      ],
+      "summary": "Show recent commits",
+      "confirm_required": false,
+      "plan": [
+        {
+          "tool": "os_git_log",
+          "args": {
+            "limit": "{{limit}}",
+            "path": "{{path}}"
+          },
+          "confirm_required": false
+        }
+      ]
+    },
+    {
+      "template_id": "os.git.diff",
+      "slots_schema": [
+        "path",
+        "staged"
+      ],
+      "summary": "Diff changes{{path}}",
+      "confirm_required": false,
+      "plan": [
+        {
+          "tool": "os_git_diff",
+          "args": {
+            "path": "{{path}}",
+            "staged": "{{staged}}"
+          },
+          "confirm_required": false
+        }
+      ]
+    },
+    {
+      "template_id": "os.git.stash",
+      "slots_schema": [
+        "action"
+      ],
+      "summary": "Git stash {{action}}",
+      "confirm_required": true,
+      "plan": [
+        {
+          "tool": "os_git_stash",
+          "args": {
+            "action": "{{action}}",
+            "confirm": true
+          },
+          "confirm_required": true
+        }
+      ]
+    },
+    {
+      "template_id": "os.git.branch",
+      "slots_schema": [
+        "action",
+        "name"
+      ],
+      "summary": "Git branch {{action}}{{name}}",
+      "confirm_required": true,
+      "plan": [
+        {
+          "tool": "os_git_branch_list",
+          "args": {},
+          "confirm_required": false
+        },
+        {
+          "tool": "os_git_branch_create",
+          "args": {
+            "name": "{{name}}",
+            "confirm": true
+          },
+          "confirm_required": true
+        },
+        {
+          "tool": "os_git_branch_checkout",
+          "args": {
+            "name": "{{name}}",
+            "confirm": true
+          },
+          "confirm_required": true
         }
       ]
     }

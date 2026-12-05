@@ -36,8 +36,8 @@ async function main () {
   const health = await fetch(`${path}?health=1`)
   const hj = await health.json()
   console.log('health', health.status, hj)
-  if (!health.ok || hj.mcpEnabled !== true || hj.seedCount !== 14) {
-    console.error('health check failed (need mcpEnabled + seedCount=14)')
+  if (!health.ok || hj.mcpEnabled !== true || hj.seedCount !== 21) {
+    console.error('health check failed (need mcpEnabled + seedCount=21)')
     failed = true
   }
 
@@ -56,7 +56,14 @@ async function main () {
   const list = await rpc('tools/list', {}, 2)
   const tools = (list.body?.result?.tools || []).map((t) => t.name)
   console.log('tools/list', list.status, tools.join(', '))
-  for (const need of ['si_classify', 'si_cache_lookup', 'os_sys_shutdown', 'os_pkg_install']) {
+  for (const need of [
+    'si_classify',
+    'si_cache_lookup',
+    'os_sys_shutdown',
+    'os_pkg_install',
+    'os_git_status',
+    'os_git_commit',
+  ]) {
     if (!tools.includes(need)) {
       console.error('missing tool', need)
       failed = true
@@ -148,7 +155,7 @@ async function main () {
     seedOrigin: siHj.seedOrigin,
     persistPath: siHj.persistPath,
   })
-  if (!siHealth.ok || siHj.ok !== true || siHj.seedCount !== 14) {
+  if (!siHealth.ok || siHj.ok !== true || siHj.seedCount !== 21) {
     console.error('si-cache health failed')
     failed = true
   }
@@ -269,11 +276,74 @@ async function main () {
     failed = true
   }
 
+  // Phase 16 / C1 — git seed offline HIT (distro)
+  const cGit = await rpc('tools/call', {
+    name: 'si_classify',
+    arguments: { ask: 'Git status' },
+  }, 18)
+  const classGit = toolPayload(cGit.body)
+  console.log('classify git status', classGit)
+  if (classGit?.template_id !== 'os.git.status') failed = true
+
+  const lGit = await rpc('tools/call', {
+    name: 'si_cache_lookup',
+    arguments: { template_id: classGit.template_id, slots: classGit.slots || {} },
+  }, 19)
+  const hitGit = toolPayload(lGit.body)
+  console.log('lookup git status', hitGit?.status, hitGit?.source, hitGit?.plan?.steps?.[0]?.tool)
+  if (
+    hitGit?.status !== 'HIT' ||
+    hitGit?.source !== 'distro' ||
+    hitGit?.plan?.steps?.[0]?.tool !== 'os_git_status'
+  ) {
+    console.error('C1 git status distro HIT failed')
+    failed = true
+  }
+
+  const cCommit = await rpc('tools/call', {
+    name: 'si_classify',
+    arguments: { ask: 'Commit these changes' },
+  }, 20)
+  const classCommit = toolPayload(cCommit.body)
+  console.log('classify commit', classCommit)
+  if (classCommit?.template_id !== 'os.git.commit') failed = true
+
+  const lCommit = await rpc('tools/call', {
+    name: 'si_cache_lookup',
+    arguments: { template_id: 'os.git.commit', slots: classCommit.slots || {} },
+  }, 21)
+  const hitCommit = toolPayload(lCommit.body)
+  console.log(
+    'lookup commit',
+    hitCommit?.status,
+    hitCommit?.source,
+    hitCommit?.plan?.steps?.map((s) => s.tool)
+  )
+  if (
+    hitCommit?.status !== 'HIT' ||
+    hitCommit?.source !== 'distro' ||
+    hitCommit?.plan?.steps?.[2]?.tool !== 'os_git_commit' ||
+    hitCommit?.plan?.steps?.[2]?.confirm_required !== true
+  ) {
+    console.error('C1 git commit distro HIT failed')
+    failed = true
+  }
+
+  const gitNoConfirm = await rpc('tools/call', {
+    name: 'os_git_commit',
+    arguments: { message: 'smoke' },
+  }, 22)
+  const gitNoConfirmBody = toolPayload(gitNoConfirm.body)
+  console.log('git commit no confirm', gitNoConfirmBody?.status, gitNoConfirmBody?.executed)
+  if (gitNoConfirmBody?.status !== 'confirm_required' || gitNoConfirmBody?.executed !== false) {
+    failed = true
+  }
+
   if (failed) {
     console.error('FAIL')
     process.exitCode = 1
   } else {
-    console.log('OK — classify → distro seed HIT + M2 confirm + M4 persist/HTTP + M5 seedOrigin + mesh-history + M6 backends-on-miss')
+    console.log('OK — classify → distro seed HIT + M2 confirm + M4 persist/HTTP + M5 seedOrigin + mesh-history + M6 backends-on-miss + C1 git seed')
   }
 }
 

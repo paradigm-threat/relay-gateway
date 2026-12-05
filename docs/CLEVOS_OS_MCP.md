@@ -1,7 +1,7 @@
 # clevos OS MCP (`/api/mcp/clevos-os`)
 
-**Milestone:** **M6** — durable SI store + LAN + distro seed + **built-in backends on miss**; MCP sole agent/user contract.  
-**Canonical catalog:** sibling `relay-os/docs/SI_OS_MCP.md` · cache plan `relay-os/docs/SI_ROUTINE_CACHE.md` · seed `relay-os/si-cache/`
+**Milestone:** **M6** + Phase **16 C1** — durable SI store + LAN + distro seed (14 demo + **7 git** = 21) + **built-in backends on miss**; MCP sole agent/user contract; `os_git_*` stubs.  
+**Canonical catalog:** sibling `relay-os/docs/SI_OS_MCP.md` · cache plan `relay-os/docs/SI_ROUTINE_CACHE.md` · SI OS curation `relay-os/docs/SI_OS_CURATION.md` · seed `relay-os/si-cache/`
 
 ## Endpoint
 
@@ -24,7 +24,7 @@ Same Streamable HTTP shape as per-repo `POST /api/mcp/:repo`. Agent and user/con
 
 ## Seed + durable cache
 
-Fourteen demo OS routines load at startup (`source: distro`, `privacy: distro`):
+Twenty-one curated OS routines load at startup (`source: distro`, `privacy: distro`) — 14 manage-my-OS demo + **7** Phase 16 C1 `os.git.*`:
 
 1. **`RELAY_SI_SEED_PATH`** if set  
 2. Else `$RELAY_INSTALL_ROOT/si-cache/si_routine_seed.json` (appliance: `/opt/clevos/si-cache/…` from payload)  
@@ -63,7 +63,9 @@ Default mode is **simulated** (safe for demos/tests — never powers off or runs
 **OS (mesh):** `os_mesh_status` — live IRC connected/peers when hub is up  
 **OS (confirm-gated execute — M2):** `os_sys_shutdown`, `os_sys_restart`, `os_pkg_install`, `os_pkg_update`, `os_pkg_remove`, `os_wifi_connect`, `os_fs_delete`, `os_fs_move`  
 **OS (read stub — M6):** `os_net_port_owner`  
-**OS (mild confirm):** `os_receiver_enter`
+**OS (mild confirm):** `os_receiver_enter`  
+**OS git (C1 stubs):** `os_git_status`, `os_git_log`, `os_git_diff`, `os_git_branch_list` (read); `os_git_add`, `os_git_commit`, `os_git_stash`, `os_git_branch_create`, `os_git_branch_checkout` (mild confirm)  
+**C2 (deferred):** `si_curation_get_rules`, `si_curation_put_rules`, `si_curation_run_once`
 
 ## Chat / console (M3)
 
