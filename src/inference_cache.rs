@@ -1,8 +1,11 @@
-//! AI inference cache mesh service (Phase 10 stub).
+//! SI routine / inference cache mesh service (Phase 10 stub).
 //!
 //! When `RELAY_INFERENCE_CACHE=1`, the gateway records that the fleet should
-//! share SI completions / embeddings / tool results. Storage and HTTP routes
+//! share SI completions / tool plans / routine-template hits. Target shape:
+//! Fastly-like edge HIT/MISS with **routine template keys + variable slots**
+//! (see sibling `relay-os/docs/SI_ROUTINE_CACHE.md`). Storage and HTTP routes
 //! land later; this module only exposes enablement + a no-op spawn hook.
+//! Product language: SI (not "AI").
 
 use tracing::info;
 
@@ -16,7 +19,7 @@ fn env_truthy(key: &str) -> bool {
     )
 }
 
-/// True when LAN AI inference cache is requested.
+/// True when LAN SI routine / inference cache is requested.
 pub fn enabled() -> bool {
     env_truthy("RELAY_INFERENCE_CACHE")
 }
@@ -26,6 +29,6 @@ pub fn spawn() -> bool {
     if !enabled() {
         return false;
     }
-    info!("inference_cache: enabled (stub — no store/routes yet; SI fleet Phase 10)");
+    info!("inference_cache: enabled (stub — no store/routes yet; SI routine cache Phase 10)");
     true
 }

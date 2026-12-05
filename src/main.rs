@@ -83,7 +83,7 @@ async fn main() -> Result<()> {
         info!("IRC mesh sync plane started (#relay)");
     }
     if relay_server::inference_cache::spawn() {
-        info!("AI inference cache stub armed (RELAY_INFERENCE_CACHE)");
+        info!("SI inference cache stub armed (RELAY_INFERENCE_CACHE)");
     }
 
     let http_addr = config.http_addr;
