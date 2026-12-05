@@ -15,4 +15,6 @@
 
 **Mainstream Relay rule:** when backends answer a **common** ask, cache it (node DB/store and/or git-distributed catalog) so the next HIT is immediate. Same edge HIT/MISS shape as Fastly’s **AI** Accelerator (external citation only). For OS asks, key as **routine template + variable slots** (paths/filenames may differ; scenario still HITs). Cached OS answers are **MCP tool plans**, not a private agent channel.
 
+**Console:** dual input (CLI-style + natural language; **SI** classifies → cache/backends) and **non-blocking** concurrent jobs — not a REPL. Product language **SI**, never “AI.” See `relay-os/docs/CHAT.md`.
+
 Enablement: `relay.env.example` · `RELAY_INFERENCE_CACHE=1` (alias `RELAY_SI_CACHE`). Fleet bus: [`MESH_IRC.md`](MESH_IRC.md). Smoke: `node scripts/validate-clevos-os-mcp.mjs`. Build milestones M0–M5: `relay-os/docs/SI_ROUTINE_CACHE.md`.

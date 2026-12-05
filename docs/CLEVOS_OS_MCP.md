@@ -30,12 +30,18 @@ Env (fleet arm, optional for local HIT demos):
 
 ## Chat / console (M3)
 
+Canonical console model: sibling **`relay-os/docs/CHAT.md`** (dual input + non-blocking).
+
 Later Profile C Chat or console should:
 
-1. `tools/call` → `si_classify` with the user ask  
-2. On OS template → `si_cache_lookup`  
-3. On HIT → show plan; call named `os_*` tools (with `confirm: true` when required)  
-4. Same URL as ops clients: `http://127.0.0.1:<port>/api/mcp/clevos-os`
+1. Accept **both** command-line style and plain spoken natural language on one surface (product: **SI**, not “AI”)
+2. `tools/call` → `si_classify` with the user ask (SI decides CLI vs NL / how to route)
+3. On OS template → `si_cache_lookup`
+4. On HIT → show plan; call named `os_*` tools (with `confirm: true` when required)
+5. Same URL as ops clients: `http://127.0.0.1:<port>/api/mcp/clevos-os`
+6. Stay **non-blocking**: do not treat the console as a wait-for-reply REPL — users may send more while prior classify/lookup/tool jobs run (queue / schedule / concurrent jobs)
+
+Agent and user share this MCP endpoint only — no private host APIs.
 
 Do **not** flip Profile D `HOME=yes` for this work.
 
