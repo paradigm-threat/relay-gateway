@@ -3875,7 +3875,6 @@ dependencies = [
  "anyhow",
  "indexmap",
  "jni",
- "libc",
  "log",
  "once_cell",
  "serde",

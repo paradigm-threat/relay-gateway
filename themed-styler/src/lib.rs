@@ -6,7 +6,10 @@ use serde_json::json;
 use wasm_bindgen::prelude::*;
 mod color;
 mod default_state;
+mod length;
 use default_state::bundled_state;
+
+pub use length::{format_px, parse_length_px, REM_BASE};
 
 // Default display density (1.0 = mdpi baseline)
 fn default_display_density() -> f32 {
@@ -4094,9 +4097,11 @@ mod tests {
 mod android_jni;
 
 mod bridge_common;
+#[cfg(feature = "ffi")]
 mod ffi;
 mod utils;
 
+#[cfg(feature = "ffi")]
 pub use ffi::*;
 
 /// Build State from theme JSON for programmatic style resolution.
@@ -4105,5 +4110,5 @@ pub fn build_state_from_theme_json(json: &str) -> State {
     bridge_common::build_state_from_theme_json(json)
 }
 
-#[cfg(target_vendor = "apple")]
+#[cfg(all(target_vendor = "apple", feature = "ios"))]
 mod ios_ffi;

@@ -47,15 +47,20 @@ exclude = [
 ]
 
 [lib]
-crate-type = ["cdylib", "rlib", "staticlib"]
+# rlib for relay-runtime embeds; cdylib for standalone wasm-pack / JNI packaging.
+# staticlib dropped (Phase 3) — avoid always linking a second archive into embeds.
+crate-type = ["rlib", "cdylib"]
 
 [package.metadata.wasm-pack.profile.release]
-wasm-opt = false
+wasm-opt = true
 
 [features]
 default = []
-wasm = ["wasm-bindgen"]
-android = ["jni"]
+# core resolve always on; these only pull platform glue
+wasm = ["dep:wasm-bindgen"]
+android = ["dep:jni", "dep:android_logger"]
+ios = []
+ffi = [] # C ABI exports in ffi.rs (not needed for relay-runtime rlib embeds)
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -64,9 +69,8 @@ indexmap = { version = "2", features = ["serde"] }
 once_cell = "1"
 thiserror = "1"
 anyhow = "1"
-libc = "0.2"
-log = "0.4"
-android_logger = "0.13"
+log = "0.4" # tiny; used by resolve debug paths (not Android-only)
+android_logger = { version = "0.13", optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
 jni = { version = "0.21", optional = true }
 
