@@ -527,13 +527,33 @@ fn call_tool(name: &str, args: &Value) -> Value {
             }
             "os_mesh_status" => {
                 let receiver = *RECEIVER_MODE.lock().expect("receiver lock");
+                let (irc_connected, peers) = match crate::irc_mesh::hub() {
+                    Some(hub) => {
+                        let nodes = hub.known_nodes();
+                        let list: Vec<Value> = nodes
+                            .into_iter()
+                            .map(|(name, info)| {
+                                json!({
+                                    "account": name,
+                                    "role": info.role,
+                                    "ver": info.ver,
+                                    "last_seen": info.last_seen,
+                                })
+                            })
+                            .collect();
+                        (hub.is_connected(), list)
+                    }
+                    None => (false, Vec::new()),
+                };
                 Ok(json!({
-                    "stub": true,
-                    "irc_connected": false,
-                    "peers": [],
+                    "irc_connected": irc_connected,
+                    "irc_enabled": crate::irc_mesh::mesh_mode_active(),
+                    "peers": peers,
+                    "si_cache_peers": inference_cache::peer_bases(),
                     "cache_armed": inference_cache::cache_armed(),
                     "fleet_armed": inference_cache::enabled(),
                     "seed_count": store().seed_count(),
+                    "persist_path": store().persist_path_display(),
                     "receiver_mode": receiver,
                 }))
             }

@@ -90,4 +90,4 @@ See [`MAIL_INBOUND.md`](./MAIL_INBOUND.md) § IRC DM and § Fleet UI Chat embed.
 
 ## clevos / LAN defaults (Phase 10)
 
-For home/LAN server profiles, `relay-os/scripts/enable-fleet-mesh.sh` writes `RELAY_IRC_MESH=1`, channel `#relay`, local `RELAY_IRC_MESH_ADDR=127.0.0.1:6667`, and `RELAY_INFERENCE_CACHE=1` (stub). Gateway also accepts aliases `RELAY_IRC_ENABLED` and `RELAY_FLEET_CHANNEL`. Credentials still come from `RELAY_IRC_ACCOUNT` / `RELAY_IRC_PASSWORD` (or `/opt/relay/irc-mesh.env`).
+For home/LAN server profiles, `relay-os/scripts/enable-fleet-mesh.sh` writes `RELAY_IRC_MESH=1`, channel `#relay`, local `RELAY_IRC_MESH_ADDR=127.0.0.1:6667`, and `RELAY_INFERENCE_CACHE=1` / `RELAY_SI_CACHE=1` (SI fleet arm + durable store). Optional `RELAY_SI_CACHE_PEERS` lists peer HTTP bases. Gateway also accepts aliases `RELAY_IRC_ENABLED` and `RELAY_FLEET_CHANNEL`. Credentials still come from `RELAY_IRC_ACCOUNT` / `RELAY_IRC_PASSWORD` (or `/opt/relay/irc-mesh.env`).

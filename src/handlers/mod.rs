@@ -12,6 +12,7 @@ pub mod node_api;
 pub mod query;
 pub mod query_response;
 pub mod rum;
+pub mod si_cache;
 pub mod status;
 pub mod write;
 

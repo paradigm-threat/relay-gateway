@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
- * M1+M2 smoke: SI classify → cache lookup HIT; destructive tools gate without
- * confirm and execute (simulated) with confirm: true.
+ * M1–M4 smoke: SI classify → cache lookup HIT; destructive confirm gate;
+ * durable/peer HTTP health on /api/si-cache.
  * Usage: node scripts/validate-clevos-os-mcp.mjs [baseUrl]
  *
  * Endpoint: POST /api/mcp/clevos-os  (sibling of per-repo /api/mcp/:repo)
@@ -126,13 +126,85 @@ async function main () {
   if (hitExecBody?.status !== 'confirm_required' || hitExecBody?.executed !== false) failed = true
 
   const stats = await rpc('tools/call', { name: 'si_cache_stats', arguments: {} }, 11)
-  console.log('stats', toolPayload(stats.body))
+  const statsBody = toolPayload(stats.body)
+  console.log('stats', statsBody)
+  if (!statsBody?.persist_path) {
+    console.error('stats missing persist_path (M4)')
+    failed = true
+  }
+
+  // M4 peer HTTP health
+  const siHealth = await fetch(`${base}/api/si-cache`)
+  const siHj = await siHealth.json()
+  console.log('si-cache health', siHealth.status, {
+    ok: siHj.ok,
+    seedCount: siHj.seedCount,
+    persistPath: siHj.persistPath,
+  })
+  if (!siHealth.ok || siHj.ok !== true || siHj.seedCount !== 14) {
+    console.error('si-cache health failed')
+    failed = true
+  }
+
+  // M4 put → local lookup HIT (custom template)
+  const put = await rpc('tools/call', {
+    name: 'si_cache_put',
+    arguments: {
+      template_id: 'os.demo.smoke',
+      slots_schema: ['x'],
+      summary: 'Smoke {{x}}',
+      privacy: 'local',
+      plan: { steps: [{ tool: 'os_sys_status', args: {}, confirm_required: false }] },
+    },
+  }, 12)
+  const putBody = toolPayload(put.body)
+  console.log('put smoke', putBody?.stored, putBody?.persisted)
+  if (putBody?.stored !== true) failed = true
+
+  const lPut = await rpc('tools/call', {
+    name: 'si_cache_lookup',
+    arguments: { template_id: 'os.demo.smoke', slots: { x: '1' } },
+  }, 13)
+  const hitPut = toolPayload(lPut.body)
+  console.log('lookup put', hitPut?.status, hitPut?.source)
+  if (hitPut?.status !== 'HIT' || hitPut?.source !== 'local') failed = true
+
+  // M4 peer PUT → entry GET (LAN plumbing; agents stay on MCP)
+  const peerPut = await fetch(`${base}/api/si-cache/entry`, {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      template_id: 'os.demo.peer',
+      slots_schema: ['y'],
+      summary: 'Peer {{y}}',
+      privacy: 'fleet',
+      confirm_required: false,
+      plan: { steps: [{ tool: 'os_sys_status', args: {}, confirm_required: false }] },
+    }),
+  })
+  const peerPutJ = await peerPut.json()
+  console.log('peer put', peerPut.status, peerPutJ?.stored, peerPutJ?.source)
+  if (!peerPut.ok || peerPutJ?.stored !== true || peerPutJ?.source !== 'lan') failed = true
+
+  const peerGet = await fetch(`${base}/api/si-cache/entry?template_id=os.demo.peer`)
+  const peerGetJ = await peerGet.json()
+  console.log('peer get', peerGet.status, peerGetJ?.template_id, peerGetJ?.source)
+  if (!peerGet.ok || peerGetJ?.template_id !== 'os.demo.peer' || peerGetJ?.source !== 'lan') {
+    failed = true
+  }
+
+  const peerLookup = await fetch(
+    `${base}/api/si-cache/lookup?template_id=os.demo.peer&slots=${encodeURIComponent(JSON.stringify({ y: '2' }))}`
+  )
+  const peerLookupJ = await peerLookup.json()
+  console.log('peer lookup', peerLookup.status, peerLookupJ?.status, peerLookupJ?.source)
+  if (peerLookupJ?.status !== 'HIT' || peerLookupJ?.source !== 'lan') failed = true
 
   if (failed) {
     console.error('FAIL')
     process.exitCode = 1
   } else {
-    console.log('OK — classify → lookup HIT + M2 confirm execute demos passed')
+    console.log('OK — classify → lookup HIT + M2 confirm + M4 persist/HTTP demos passed')
   }
 }
 

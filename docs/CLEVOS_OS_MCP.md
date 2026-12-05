@@ -1,6 +1,6 @@
 # clevos OS MCP (`/api/mcp/clevos-os`)
 
-**Milestone:** **M2** — destructive tools execute only with `confirm: true` (simulated by default; host via `RELAY_OS_MCP_REAL_EXEC=1`)  
+**Milestone:** **M4** — durable SI routine store + LAN peer HTTP; MCP remains the sole agent/user contract.  
 **Canonical catalog:** sibling `relay-os/docs/SI_OS_MCP.md` · cache plan `relay-os/docs/SI_ROUTINE_CACHE.md`
 
 ## Endpoint
@@ -13,14 +13,28 @@
 
 Same Streamable HTTP shape as per-repo `POST /api/mcp/:repo`. Agent and user/console share this endpoint — no private host APIs.
 
-## Seed cache
+### Peer HTTP (LAN plumbing — not for agents)
 
-Fourteen demo OS routines ship embedded (`src/si_routine_seed.json`), loaded in-process at startup. `si_cache_lookup` HITs by **template_id** (not exact prompt text) and rebinds slots into the MCP tool plan.
+| Method | Path | Purpose |
+|--------|------|---------|
+| `GET` | `/api/si-cache` | Health + persist path + peer list |
+| `GET` | `/api/si-cache/lookup?template_id=` | **Local-only** HIT/MISS (no recursive LAN) |
+| `GET` | `/api/si-cache/entry?template_id=` | Raw entry (placeholders) for warm |
+| `PUT` | `/api/si-cache/entry` | Accept fleet/distro put from a peer |
 
-Env (fleet arm, optional for local HIT demos):
+## Seed + durable cache
 
-- `RELAY_INFERENCE_CACHE=1`
-- alias `RELAY_SI_CACHE=1`
+Fourteen demo OS routines ship embedded (`src/si_routine_seed.json`), loaded at startup (`source: distro`). Local / LAN puts persist to disk and survive restart.
+
+Env:
+
+- `RELAY_INFERENCE_CACHE=1` / alias `RELAY_SI_CACHE=1` — fleet arm (LAN lookup + IRC warm on fleet put)
+- `RELAY_SI_CACHE_PEERS` — comma/semicolon HTTP bases (`http://127.0.0.1:8089`)
+- `RELAY_SI_CACHE_PATH` — override persist file (else `$RELAY_INSTALL_ROOT/state/si-routine-cache.json` or `~/.local/state/clevos/si-routine-cache.json`)
+
+Lookup order for `si_cache_lookup`: tip-local → LAN peers → miss (`backend: deferred`). HIT chip `source`: `local` \| `lan` \| `distro`.
+
+`si_cache_put` with `privacy: fleet|distro` requires `confirm: true`, persists, pushes to peers, and posts `SI_CACHE WARM` on IRC when connected.
 
 ## Confirm + execute (M2)
 
@@ -34,7 +48,8 @@ Default mode is **simulated** (safe for demos/tests — never powers off or runs
 ## Tools
 
 **SI spine:** `si_classify`, `si_cache_lookup`, `si_cache_put`, `si_cache_stats`  
-**OS (read / stub):** `os_sys_status`, `os_apps_list`, `os_net_status`, `os_wifi_list`, `os_mesh_status`, `os_settings_open`, `os_receiver_leave`  
+**OS (read / stub):** `os_sys_status`, `os_apps_list`, `os_net_status`, `os_wifi_list`, `os_settings_open`, `os_receiver_leave`  
+**OS (mesh):** `os_mesh_status` — live IRC connected/peers when hub is up  
 **OS (confirm-gated execute — M2):** `os_sys_shutdown`, `os_sys_restart`, `os_pkg_install`, `os_pkg_update`, `os_pkg_remove`, `os_wifi_connect`  
 **OS (mild confirm):** `os_receiver_enter`
 
@@ -47,7 +62,7 @@ Profile C `/chat/` / `/si-chat/` ships a local **SI console** strip (`relay-os` 
 1. Accepts **both** command-line style and plain spoken natural language (product: **SI**, not “AI”)
 2. `tools/call` → `si_classify` with the user ask
 3. On OS template → `si_cache_lookup`
-4. On HIT → shows plan + truthful `SI cache: local` chip; destructive steps need an explicit Confirm click (`confirm: true`)
+4. On HIT → shows plan + truthful `SI cache: local|lan|distro` chip; destructive steps need an explicit Confirm click (`confirm: true`)
 5. Same URL as ops clients: `http://127.0.0.1:<port>/api/mcp/clevos-os` (override `?mcp=` / `localStorage.clevosMcpBase`)
 6. Stays **non-blocking**: jobs run concurrently; input never waits for a reply
 
@@ -61,14 +76,10 @@ Do **not** flip Profile D `HOME=yes` for this work.
 # with gateway listening on :8080
 node scripts/validate-clevos-os-mcp.mjs http://127.0.0.1:8080
 
-# or curls — classify → lookup HIT
-curl -sS 'http://127.0.0.1:8080/api/mcp/clevos-os?health=1'
+# peer LAN put → HIT (two gateways; B has RELAY_SI_CACHE_PEERS=http://A:port)
+curl -sS 'http://127.0.0.1:8080/api/si-cache'
 
 curl -sS -X POST 'http://127.0.0.1:8080/api/mcp/clevos-os' \
   -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"si_classify","arguments":{"ask":"Shut down"}}}'
-
-curl -sS -X POST 'http://127.0.0.1:8080/api/mcp/clevos-os' \
-  -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"os_sys_shutdown","arguments":{"confirm":true,"delay_sec":60}}}'
 ```

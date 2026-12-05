@@ -258,6 +258,15 @@ pub enum MeshMsg {
     Resync {
         node: String,
     },
+    /// SI routine cache warm — peers should pull `template_id` from configured HTTP peers.
+    SiCacheWarm {
+        template_id: String,
+        schema: String,
+    },
+    /// SI routine cache invalidate — drop non-distro tip-local entry.
+    SiCacheInvalidate {
+        template_id: String,
+    },
 }
 
 impl MeshMsg {
@@ -270,6 +279,8 @@ impl MeshMsg {
             MeshMsg::Index { .. } => "INDEX",
             MeshMsg::Hello { .. } => "HELLO",
             MeshMsg::Resync { .. } => "RESYNC",
+            MeshMsg::SiCacheWarm { .. } => "SI_CACHE",
+            MeshMsg::SiCacheInvalidate { .. } => "SI_CACHE",
         }
     }
 
@@ -304,6 +315,15 @@ impl MeshMsg {
                 format!("HELLO role={} ver={}", token(role, 20), token(ver, 20))
             }
             MeshMsg::Resync { node } => format!("RESYNC node={}", token(node, 40)),
+            MeshMsg::SiCacheWarm { template_id, schema } => format!(
+                "SI_CACHE WARM template_id={} schema={}",
+                token(template_id, 80),
+                token(schema, 16)
+            ),
+            MeshMsg::SiCacheInvalidate { template_id } => format!(
+                "SI_CACHE INVALIDATE template_id={}",
+                token(template_id, 80)
+            ),
         };
         t.chars().take(MAX_LINE).collect()
     }
@@ -418,6 +438,22 @@ pub fn parse_mesh_text(text: &str) -> Option<MeshMsg> {
             Some(MeshMsg::Resync {
                 node: token(m.get("node").copied().unwrap_or("*"), 40),
             })
+        }
+        "SI_CACHE" => {
+            let (op, kv) = rest.split_once(' ').unwrap_or((rest, ""));
+            let m = kv_map(kv);
+            let tid = token(m.get("template_id").copied().unwrap_or(""), 80);
+            if tid.is_empty() {
+                return None;
+            }
+            match op {
+                "WARM" => Some(MeshMsg::SiCacheWarm {
+                    template_id: tid,
+                    schema: token(m.get("schema").copied().unwrap_or("1"), 16),
+                }),
+                "INVALIDATE" => Some(MeshMsg::SiCacheInvalidate { template_id: tid }),
+                _ => None,
+            }
         }
         _ => None,
     }
@@ -1116,7 +1152,34 @@ pub fn handle_inbound(hub: &MeshHub, inb: &Inbound) {
                 hub.request_manifest();
             }
         }
+        MeshMsg::SiCacheWarm { template_id, .. } => {
+            if inb.replay || account == own {
+                return;
+            }
+            let _ = crate::inference_cache::store().warm_from_peers(template_id);
+        }
+        MeshMsg::SiCacheInvalidate { template_id } => {
+            if inb.replay || account == own {
+                return;
+            }
+            let _ = crate::inference_cache::store().invalidate(template_id);
+        }
     }
+}
+
+/// Best-effort IRC warm for a fleet SI cache put. Returns true when queued.
+pub fn announce_si_cache_warm(template_id: &str) -> bool {
+    let Some(hub) = hub() else {
+        return false;
+    };
+    if !hub.is_connected() {
+        return false;
+    }
+    hub.send_mesh(&MeshMsg::SiCacheWarm {
+        template_id: template_id.to_string(),
+        schema: crate::inference_cache::store().schema_version().to_string(),
+    });
+    true
 }
 
 /// Keep only the newest `SYNC` per (repo, branch) from a chathistory replay batch.
@@ -1869,6 +1932,13 @@ mod tests {
             },
             MeshMsg::Hello { role: "replica".into(), ver: "0.3.15".into() },
             MeshMsg::Resync { node: "*".into() },
+            MeshMsg::SiCacheWarm {
+                template_id: "os.demo.custom".into(),
+                schema: "1".into(),
+            },
+            MeshMsg::SiCacheInvalidate {
+                template_id: "os.demo.custom".into(),
+            },
         ];
         for m in msgs {
             let t = m.to_text();

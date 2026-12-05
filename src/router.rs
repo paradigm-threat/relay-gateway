@@ -7,7 +7,7 @@ use axum::{
     extract::{Path as AxPath, State},
     http::{header, Method, Request, StatusCode},
     response::IntoResponse,
-    routing::{get, post},
+    routing::{get, post, put},
     Json, Router,
 };
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
@@ -76,6 +76,20 @@ pub fn build_router(state: AppState) -> Router {
             get(handlers::mcp_os::get_mcp_os)
                 .post(handlers::mcp_os::post_mcp_os)
                 .delete(handlers::mcp_os::delete_mcp_os),
+        )
+        // SI routine cache peer HTTP (M4) — agent/user contract remains MCP-only.
+        .route(
+            "/api/si-cache",
+            get(handlers::si_cache::get_si_cache_health),
+        )
+        .route(
+            "/api/si-cache/lookup",
+            get(handlers::si_cache::get_si_cache_lookup),
+        )
+        .route(
+            "/api/si-cache/entry",
+            get(handlers::si_cache::get_si_cache_entry)
+                .put(handlers::si_cache::put_si_cache_entry),
         )
         .route(
             "/api/mcp/:repo",
