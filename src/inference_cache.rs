@@ -206,6 +206,8 @@ struct Stats {
     puts: u64,
     lan_hits: u64,
     backend_hits: u64,
+    distro_hits: u64,
+    local_hits: u64,
     last_status: Option<String>,
 }
 
@@ -337,7 +339,11 @@ impl SiRoutineStore {
         }
 
         if let Some(hit) = self.lookup_local(template_id, slots) {
-            self.record_hit(false);
+            let src = hit
+                .get("source")
+                .and_then(|v| v.as_str())
+                .unwrap_or("local");
+            self.record_hit_source(src);
             return sanitize_hit(hit);
         }
 
@@ -352,7 +358,7 @@ impl SiRoutineStore {
                 if let Some(obj) = hit.as_object_mut() {
                     obj.insert("source".into(), json!("lan"));
                 }
-                self.record_hit(true);
+                self.record_hit_source("lan");
                 return sanitize_hit(hit);
             }
         }
@@ -377,7 +383,7 @@ impl SiRoutineStore {
                                 obj.insert("backend".into(), json!(synth.backend_id));
                                 obj.insert("cached".into(), json!(true));
                             }
-                            self.record_backend_hit();
+                            self.record_hit_source("backend");
                             return sanitize_hit(hit);
                         }
                     }
@@ -606,6 +612,17 @@ impl SiRoutineStore {
     pub fn stats(&self) -> Value {
         let s = self.stats.lock().expect("si stats lock");
         let n = self.entries.lock().expect("si cache lock").len();
+        let looked_up = s.hits + s.misses;
+        let hit_rate = if looked_up == 0 {
+            1.0
+        } else {
+            s.hits as f64 / looked_up as f64
+        };
+        // Offline-ready: seed present and recent traffic mostly local/distro/lan (not backends).
+        let offline_hits = s.distro_hits + s.local_hits + s.lan_hits;
+        let offline_ready = self.seed_count > 0
+            && (looked_up == 0
+                || (hit_rate >= 0.95 && s.backend_hits * 20 <= s.hits.max(1)));
         json!({
             "armed": cache_armed(),
             "fleet_armed": enabled(),
@@ -620,9 +637,16 @@ impl SiRoutineStore {
             "puts": s.puts,
             "lan_hits": s.lan_hits,
             "backend_hits": s.backend_hits,
+            "distro_hits": s.distro_hits,
+            "local_hits": s.local_hits,
+            "hit_rate": hit_rate,
+            "offline_hits": offline_hits,
+            "offline_ready": offline_ready,
+            "hit_rate_target": 0.95,
             "last_status": s.last_status,
             "persist_path": self.persist_path_display(),
             "peers": peer_bases(),
+            "curation": crate::si_console_state::store().curation_stats(),
         })
     }
 
@@ -646,26 +670,33 @@ impl SiRoutineStore {
         write_persist(&self.persist_path, &self.schema_version, durable)
     }
 
-    fn record_hit(&self, lan: bool) {
+    fn record_hit_source(&self, source: &str) {
         let mut s = self.stats.lock().expect("si stats lock");
         s.hits += 1;
-        if lan {
-            s.lan_hits += 1;
+        match source {
+            "lan" => {
+                s.lan_hits += 1;
+                s.last_status = Some("HIT_lan".into());
+            }
+            "backend" => {
+                s.backend_hits += 1;
+                s.last_status = Some("HIT_backend".into());
+            }
+            "distro" => {
+                s.distro_hits += 1;
+                s.last_status = Some("HIT_distro".into());
+            }
+            _ => {
+                s.local_hits += 1;
+                s.last_status = Some("HIT".into());
+            }
         }
-        s.last_status = Some(if lan { "HIT_lan".into() } else { "HIT".into() });
     }
 
     fn record_miss(&self) {
         let mut s = self.stats.lock().expect("si stats lock");
         s.misses += 1;
         s.last_status = Some("MISS".into());
-    }
-
-    fn record_backend_hit(&self) {
-        let mut s = self.stats.lock().expect("si stats lock");
-        s.hits += 1;
-        s.backend_hits += 1;
-        s.last_status = Some("HIT_backend".into());
     }
 }
 
@@ -1713,16 +1744,33 @@ pub fn classify_ask(ask: &str) -> Option<(String, Map<String, Value>, f64)> {
             ));
         }
     }
+    // Hebrew / locale phrase tables → same template_id (language-agnostic routines)
+    if let Some(pkg) = extract_after_hebrew_install(raw) {
+        if looks_like_package(&pkg.to_ascii_lowercase()) || !pkg.is_empty() {
+            return Some((
+                "os.pkg.install".into(),
+                slot_map(&[("package", pkg.to_ascii_lowercase())]),
+                0.9,
+            ));
+        }
+    }
 
     if lower.contains("shut down")
         || lower.contains("shutdown")
         || lower.contains("power off")
         || lower == "halt"
+        || raw.contains("כבה")
+        || raw.contains("לכבות")
+        || raw.contains("כיבוי")
     {
         return Some(("os.sys.shutdown".into(), Map::new(), 0.95));
     }
 
-    if lower.contains("restart") || lower.contains("reboot") {
+    if lower.contains("restart")
+        || lower.contains("reboot")
+        || raw.contains("הפעל מחדש")
+        || raw.contains("אתחול")
+    {
         return Some(("os.sys.restart".into(), Map::new(), 0.95));
     }
 
@@ -1953,6 +2001,54 @@ pub fn classify_ask(ask: &str) -> Option<(String, Map<String, Value>, f64)> {
         return Some(("os.sys.status".into(), Map::new(), 0.9));
     }
 
+    // Finder / search (topic: finder)
+    if lower.contains("find file")
+        || lower.contains("find files")
+        || lower.contains("search for ")
+        || lower.contains("search files")
+        || lower.starts_with("find ")
+        || lower.starts_with("locate ")
+        || lower.contains("where is ")
+        || lower.contains("look for ")
+    {
+        let query = extract_find_query(&raw, &lower).unwrap_or_else(|| {
+            raw.split_whitespace()
+                .last()
+                .unwrap_or("*")
+                .trim_matches('"')
+                .to_string()
+        });
+        return Some((
+            "os.fs.find".into(),
+            slot_map(&[("query", query)]),
+            0.9,
+        ));
+    }
+
+    // File-history curation (topic: file-history)
+    if lower.contains("curation rules")
+        || lower.contains("history schedule")
+        || lower.contains("file history rules")
+        || lower.contains("commit schedule")
+        || (lower.contains("daily") && lower.contains("commit") && lower.contains("rule"))
+    {
+        return Some(("os.curation.status".into(), Map::new(), 0.92));
+    }
+    if lower.contains("run curation")
+        || lower.contains("curate history")
+        || lower.contains("save file history")
+        || lower.contains("daily commit now")
+        || lower.contains("commit my changes for history")
+        || (lower.contains("file history")
+            && (lower.contains("commit") || lower.contains("save") || lower.contains("run")))
+    {
+        let mut slots = Map::new();
+        if let Some(msg) = extract_after_verbs(&lower, &["message ", "saying "]) {
+            slots.insert("message".into(), Value::String(msg));
+        }
+        return Some(("os.curation.run".into(), slots, 0.9));
+    }
+
     // Extended OS routines (M6 backends synthesize + cache; not in distro seed).
     if let Some(port) = extract_port(&lower) {
         return Some((
@@ -2004,6 +2100,52 @@ fn extract_after_verbs(lower: &str, verbs: &[&str]) -> Option<String> {
                 .next()
                 .unwrap_or("")
                 .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '*')
+                .to_string();
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+    }
+    None
+}
+
+fn extract_find_query(raw: &str, lower: &str) -> Option<String> {
+    for marker in [
+        "find file ",
+        "find files ",
+        "search for ",
+        "search files ",
+        "look for ",
+        "where is ",
+        "locate ",
+        "find ",
+    ] {
+        if let Some(idx) = lower.find(marker) {
+            let rest = raw[idx + marker.len()..].trim();
+            let q = rest
+                .trim_matches(|c: char| c == '"' || c == '\'')
+                .split_whitespace()
+                .take(6)
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !q.is_empty() {
+                return Some(q);
+            }
+        }
+    }
+    None
+}
+
+/// Locale synonym: Hebrew install verbs → package token (same `os.pkg.install`).
+fn extract_after_hebrew_install(raw: &str) -> Option<String> {
+    for v in ["התקן ", "להתקין ", "תתקין "] {
+        if let Some(idx) = raw.find(v) {
+            let rest = raw[idx + v.len()..].trim();
+            let token = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
                 .to_string();
             if !token.is_empty() {
                 return Some(token);
@@ -2229,9 +2371,9 @@ mod tests {
     }
 
     #[test]
-    fn seed_has_twenty_one_routines() {
+    fn seed_has_twenty_four_routines() {
         // 14 demo OS + 7 Phase 16 C1 git routines
-        assert_eq!(store().seed_count(), 21);
+        assert_eq!(store().seed_count(), 24);
     }
 
     #[test]
@@ -2241,7 +2383,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(!path.exists());
         let s = store_with_path(path.clone());
-        assert_eq!(s.seed_count(), 21);
+        assert_eq!(s.seed_count(), 24);
         let hit = s.lookup("os.sys.shutdown", &json!({}), Some("1"));
         assert_eq!(hit["status"], "HIT");
         assert_eq!(hit["source"], "distro");
@@ -2317,6 +2459,13 @@ mod tests {
         let i = store().classify("Install Firefox");
         assert_eq!(i["template_id"], "os.pkg.install");
         assert_eq!(i["slots"]["package"], "firefox");
+
+        let he = store().classify("התקן firefox");
+        assert_eq!(he["template_id"], "os.pkg.install");
+        assert_eq!(he["slots"]["package"], "firefox");
+
+        let he_off = store().classify("כיבוי");
+        assert_eq!(he_off["template_id"], "os.sys.shutdown");
     }
 
     #[test]

@@ -85,6 +85,9 @@ async fn main() -> Result<()> {
     if relay_server::inference_cache::spawn() {
         info!("SI routine cache seed ready (/api/mcp/clevos-os)");
     }
+    if relay_server::si_curation_worker::spawn_scheduler() {
+        info!("SI file-history curation scheduler started (shell overlay)");
+    }
 
     let http_addr = config.http_addr;
     let app_http = app.clone();

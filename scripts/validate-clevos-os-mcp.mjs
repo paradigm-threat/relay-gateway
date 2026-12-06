@@ -36,8 +36,8 @@ async function main () {
   const health = await fetch(`${path}?health=1`)
   const hj = await health.json()
   console.log('health', health.status, hj)
-  if (!health.ok || hj.mcpEnabled !== true || hj.seedCount !== 21) {
-    console.error('health check failed (need mcpEnabled + seedCount=21)')
+  if (!health.ok || hj.mcpEnabled !== true || hj.seedCount !== 24) {
+    console.error('health check failed (need mcpEnabled + seedCount=24)')
     failed = true
   }
 
@@ -59,6 +59,15 @@ async function main () {
   for (const need of [
     'si_classify',
     'si_cache_lookup',
+    'si_curate_topics',
+    'si_outbox_delta',
+    'si_jobs_list',
+    'si_panel_snapshot',
+    'si_job_approve',
+    'si_topic_reassign',
+    'si_curation_get_rules',
+    'si_curation_run_once',
+    'os_fs_find',
     'os_sys_shutdown',
     'os_pkg_install',
     'os_git_status',
@@ -155,7 +164,7 @@ async function main () {
     seedOrigin: siHj.seedOrigin,
     persistPath: siHj.persistPath,
   })
-  if (!siHealth.ok || siHj.ok !== true || siHj.seedCount !== 21) {
+  if (!siHealth.ok || siHj.ok !== true || siHj.seedCount !== 24) {
     console.error('si-cache health failed')
     failed = true
   }
@@ -339,11 +348,84 @@ async function main () {
     failed = true
   }
 
+  // Twofold Cache A: batch curation assigns M1+M2 same topic
+  const curate = await rpc('tools/call', {
+    name: 'si_curate_topics',
+    arguments: {
+      use_cache: true,
+      lines: [
+        { msg_ref: 'smoke-m1', text: 'Install Firefox' },
+        { msg_ref: 'smoke-m2', text: 'install chromium too' },
+      ],
+    },
+  }, 30)
+  const curBody = toolPayload(curate.body)
+  console.log('curate topics', curBody?.status, curBody?.plan?.assignments?.map((a) => a.topic_id))
+  const a0 = curBody?.plan?.assignments?.[0]?.topic_id
+  const a1 = curBody?.plan?.assignments?.[1]?.topic_id
+  if (a0 == null || a0 !== a1) {
+    console.error('Cache A batch assignment failed (M1/M2 must share topic)')
+    failed = true
+  }
+
+  const panel = await rpc('tools/call', { name: 'si_panel_snapshot', arguments: {} }, 31)
+  const panelBody = toolPayload(panel.body)
+  console.log('panel snapshot topics', panelBody?.topics?.length, 'jobs', panelBody?.jobs?.length)
+  if (!Array.isArray(panelBody?.topics)) {
+    console.error('si_panel_snapshot missing topics')
+    failed = true
+  }
+
+  const cFind = await rpc('tools/call', {
+    name: 'si_classify',
+    arguments: { ask: 'Find files named budget' },
+  }, 32)
+  const classFind = toolPayload(cFind.body)
+  console.log('classify find', classFind)
+  if (classFind?.template_id !== 'os.fs.find') failed = true
+
+  const rules = await rpc('tools/call', { name: 'si_curation_get_rules', arguments: {} }, 33)
+  const rulesBody = toolPayload(rules.body)
+  console.log('curation rules cadence', rulesBody?.rules?.cadence)
+  if (rulesBody?.rules?.cadence !== 'daily') {
+    console.error('expected default curation cadence daily')
+    failed = true
+  }
+
+  const statsC5 = await rpc('tools/call', { name: 'si_cache_stats', arguments: {} }, 35)
+  const statsC5Body = toolPayload(statsC5.body)
+  console.log(
+    'cache stats hit_rate',
+    statsC5Body?.hit_rate,
+    'offline_ready',
+    statsC5Body?.offline_ready,
+    'distro_hits',
+    statsC5Body?.distro_hits
+  )
+  if (typeof statsC5Body?.hit_rate !== 'number' || statsC5Body?.hit_rate_target !== 0.95) {
+    console.error('expected si_cache_stats hit_rate + hit_rate_target')
+    failed = true
+  }
+
+  const curRun = await rpc('tools/call', {
+    name: 'si_curation_run_once',
+    arguments: { message: 'smoke daily batch', confirm: true },
+  }, 34)
+  const curRunBody = toolPayload(curRun.body)
+  console.log('curation run_once', curRunBody?.executed, curRunBody?.mode, curRunBody?.committed, curRunBody?.skipped, curRunBody?.error)
+  // Host mode when overlay exists; may skip clean or error if overlay missing (caller smoke sets it up).
+  if (curRunBody?.confirm_required === true) failed = true
+  if (curRunBody?.ok === false && curRunBody?.error === 'curation_repo_missing') {
+    console.warn('curation overlay missing — run scripts/ensure-shell-overlay.sh for C3 host commit')
+  } else if (curRunBody?.executed !== true && curRunBody?.ok !== true) {
+    failed = true
+  }
+
   if (failed) {
     console.error('FAIL')
     process.exitCode = 1
   } else {
-    console.log('OK — classify → distro seed HIT + M2 confirm + M4 persist/HTTP + M5 seedOrigin + mesh-history + M6 backends-on-miss + C1 git seed')
+    console.log('OK — classify → distro seed HIT + M2 confirm + M4 persist/HTTP + M5 seedOrigin + mesh-history + M6 backends-on-miss + C1 git seed + twofold Cache A + C3 curation')
   }
 }
 

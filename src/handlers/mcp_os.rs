@@ -232,6 +232,146 @@ fn tools_list() -> Value {
             mesh_hist,
             true,
         ),
+        // Twofold console: Cache A curation, outbox, overlay, jobs, topic switch
+        tool_def(
+            "si_outbox_append",
+            "Queue local IRC log lines for sanitized delta ship (remote MCP is IRC-blind)",
+            json!({
+                "type": "object",
+                "required": ["lines"],
+                "properties": {
+                    "lines": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["msg_ref", "text"],
+                            "properties": {
+                                "msg_ref": { "type": "string" },
+                                "text": { "type": "string" },
+                                "nick": { "type": "string" },
+                                "ts": { "type": "number" }
+                            }
+                        }
+                    }
+                }
+            }),
+            false,
+        ),
+        tool_def(
+            "si_outbox_delta",
+            "Sanitized log delta since last ack (at-least-once until si_outbox_ack)",
+            empty.clone(),
+            true,
+        ),
+        tool_def(
+            "si_outbox_ack",
+            "Advance outbox cursor after successful curation",
+            json!({
+                "type": "object",
+                "required": ["through_msg_ref"],
+                "properties": { "through_msg_ref": { "type": "string" } }
+            }),
+            false,
+        ),
+        tool_def(
+            "si_curate_topics",
+            "Cache A: batch-assign every msg_ref in a sanitized delta to topics (creates/overlay); never drops lines",
+            json!({
+                "type": "object",
+                "properties": {
+                    "lines": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "msg_ref": { "type": "string" },
+                                "text": { "type": "string" }
+                            }
+                        }
+                    },
+                    "use_cache": { "type": "boolean" }
+                }
+            }),
+            false,
+        ),
+        tool_def(
+            "si_overlay_get",
+            "Local annotation overlay msg_ref → topic_id (no IRC PRIVMSG rewrite)",
+            json!({
+                "type": "object",
+                "properties": { "msg_ref": { "type": "string" } }
+            }),
+            true,
+        ),
+        tool_def(
+            "si_jobs_list",
+            "List SI jobs and topic statuses for the live panel",
+            json!({
+                "type": "object",
+                "properties": { "topic_id": { "type": "number" } }
+            }),
+            true,
+        ),
+        tool_def(
+            "si_job_plan",
+            "Cache B: attach OS routine plan to a job, or decline non-OS (local unresolved)",
+            json!({
+                "type": "object",
+                "required": ["job_id", "ask"],
+                "properties": {
+                    "job_id": { "type": "string" },
+                    "ask": { "type": "string" }
+                }
+            }),
+            false,
+        ),
+        tool_def(
+            "si_job_approve",
+            "UI Approve for a job plan — requires confirm: true (not chat yes)",
+            json!({
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {
+                    "job_id": { "type": "string" },
+                    "confirm": { "type": "boolean" }
+                }
+            }),
+            false,
+        ),
+        tool_def(
+            "si_job_cancel",
+            "Cancel a SI job",
+            json!({
+                "type": "object",
+                "required": ["job_id"],
+                "properties": { "job_id": { "type": "string" } }
+            }),
+            false,
+        ),
+        tool_def(
+            "si_topic_reassign",
+            "Propose or authorize topic switch (confirm: true applies overlay)",
+            json!({
+                "type": "object",
+                "properties": {
+                    "confirm": { "type": "boolean" },
+                    "from_topic_id": { "type": "number" },
+                    "to_topic_id": { "type": "number" },
+                    "msg_refs": { "type": "array", "items": { "type": "string" } },
+                    "reason": { "type": "string" },
+                    "create_topic": { "type": "boolean" },
+                    "to_topic_slug": { "type": "string" },
+                    "to_topic_title": { "type": "string" }
+                }
+            }),
+            false,
+        ),
+        tool_def(
+            "si_panel_snapshot",
+            "Realtime SI panel payload: topics, pending jobs, outbox, overlay stats",
+            empty.clone(),
+            true,
+        ),
         tool_def("os_sys_status", "Uptime, load, mem, disk summary (stub OK)", empty.clone(), true),
         tool_def("os_sys_shutdown", "Shut down — requires confirm: true (simulated unless RELAY_OS_MCP_REAL_EXEC=1)", confirm_obj.clone(), false),
         tool_def("os_sys_restart", "Restart — requires confirm: true (simulated unless RELAY_OS_MCP_REAL_EXEC=1)", confirm_obj, false),
@@ -256,10 +396,50 @@ fn tools_list() -> Value {
         tool_def("os_git_log", "Recent commits (stub)", git_log, true),
         tool_def("os_git_diff", "Diff summary (stub)", git_diff, true),
         tool_def("os_git_stash", "Stash push/pop/list — mild confirm for push/pop (stub)", git_stash, false),
-        tool_def("os_git_branch_list", "List branches + current (stub)", empty, true),
+        tool_def("os_git_branch_list", "List branches + current (stub)", empty.clone(), true),
         tool_def("os_git_branch_create", "Create branch — mild confirm (stub)", git_branch_name.clone(), false),
         tool_def("os_git_branch_checkout", "Switch branch — mild confirm (stub)", git_branch_name, false),
-        // C2 deferred: si_curation_get_rules / si_curation_put_rules / si_curation_run_once
+        tool_def(
+            "os_fs_find",
+            "Find / search files by query (Finder topic; stub results OK)",
+            json!({
+                "type": "object",
+                "required": ["query"],
+                "properties": { "query": { "type": "string" } }
+            }),
+            true,
+        ),
+        tool_def(
+            "si_curation_get_rules",
+            "File-history curation rules (default cadence: daily)",
+            empty.clone(),
+            true,
+        ),
+        tool_def(
+            "si_curation_put_rules",
+            "Update file-history curation rules — requires confirm: true",
+            json!({
+                "type": "object",
+                "required": ["rules"],
+                "properties": {
+                    "rules": { "type": "object" },
+                    "confirm": { "type": "boolean" }
+                }
+            }),
+            false,
+        ),
+        tool_def(
+            "si_curation_run_once",
+            "Run one file-history curation commit on the shell overlay (~/.clevos/shell) — requires confirm: true",
+            json!({
+                "type": "object",
+                "properties": {
+                    "message": { "type": "string" },
+                    "confirm": { "type": "boolean" }
+                }
+            }),
+            false,
+        ),
     ];
     tools.sort_by(|a, b| {
         a.get("name")
@@ -502,10 +682,14 @@ fn execute_fs_move(tool: &str, args: &Value, src: &str, dst: &str) -> Value {
 }
 
 /// Mild-confirm git mutators (add/commit/stash push-pop/branch create-checkout).
-/// Simulated only in C1 — real git exec deferred with curation worker (C3).
+/// C3: when targeting the shell-overlay curation repo, run real git (scoped;
+/// does not require RELAY_OS_MCP_REAL_EXEC). Other paths stay simulated.
 fn execute_git_mild(tool: &str, args: &Value, ok_body: Value) -> Value {
     if !confirm_true(args) {
         return confirm_required(tool, ok_body);
+    }
+    if crate::si_curation_worker::curation_real_git_enabled() && uses_curation_repo(args) {
+        return execute_git_mild_host(tool, args);
     }
     let mut body = ok_body;
     if let Some(obj) = body.as_object_mut() {
@@ -515,6 +699,192 @@ fn execute_git_mild(tool: &str, args: &Value, ok_body: Value) -> Value {
         obj.insert("tool".into(), json!(tool));
     }
     body
+}
+
+fn uses_curation_repo(args: &Value) -> bool {
+    let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    if path.is_empty() {
+        return true; // default = shell overlay
+    }
+    let want = crate::si_curation_worker::resolve_curation_repo();
+    let got = expand_path_arg(path);
+    got.starts_with(&want) || got == want
+}
+
+fn expand_path_arg(p: &str) -> std::path::PathBuf {
+    if let Some(rest) = p.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return std::path::PathBuf::from(home).join(rest);
+        }
+    }
+    std::path::PathBuf::from(p)
+}
+
+fn execute_git_mild_host(tool: &str, args: &Value) -> Value {
+    let repo = crate::si_curation_worker::resolve_curation_repo();
+    let cwd = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(expand_path_arg)
+        .unwrap_or_else(|| repo.clone());
+    match tool {
+        "os_git_add" => {
+            let paths = normalize_git_paths(args);
+            let add_res = if paths.is_empty() {
+                spawn_git(&cwd, &["add", "-A"])
+            } else {
+                let mut cmd = vec!["add".to_string(), "--".into()];
+                cmd.extend(paths.iter().cloned());
+                let argv: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
+                spawn_git(&cwd, &argv)
+            };
+            match add_res {
+                Ok(msg) => json!({
+                    "executed": true,
+                    "mode": "host",
+                    "tool": tool,
+                    "staged": if paths.is_empty() { json!(["-A"]) } else { json!(paths) },
+                    "path": cwd.display().to_string(),
+                    "message": if msg.is_empty() { "git add (host)".into() } else { msg },
+                }),
+                Err(e) => json!({
+                    "executed": false,
+                    "mode": "host",
+                    "tool": tool,
+                    "status": "error",
+                    "message": e,
+                }),
+            }
+        }
+        "os_git_commit" => {
+            let message = args
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("checkpoint");
+            match spawn_git(&cwd, &["commit", "-m", message, "--no-gpg-sign"]) {
+                Ok(msg) => {
+                    let sha = spawn_git(&cwd, &["rev-parse", "--short", "HEAD"]).ok();
+                    json!({
+                        "executed": true,
+                        "mode": "host",
+                        "tool": tool,
+                        "committed": true,
+                        "sha": sha,
+                        "message": message,
+                        "path": cwd.display().to_string(),
+                        "git_output": msg,
+                        "stub": false,
+                    })
+                }
+                Err(e) => json!({
+                    "executed": false,
+                    "mode": "host",
+                    "tool": tool,
+                    "committed": false,
+                    "status": "error",
+                    "message": e,
+                    "path": cwd.display().to_string(),
+                }),
+            }
+        }
+        "os_git_stash" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("push");
+            let git_args: &[&str] = match action {
+                "pop" => &["stash", "pop"],
+                _ => &["stash", "push", "-m", "si curation stash"],
+            };
+            match spawn_git(&cwd, git_args) {
+                Ok(msg) => json!({
+                    "executed": true,
+                    "mode": "host",
+                    "tool": tool,
+                    "action": action,
+                    "ok": true,
+                    "message": msg,
+                }),
+                Err(e) => json!({
+                    "executed": false,
+                    "mode": "host",
+                    "tool": tool,
+                    "action": action,
+                    "status": "error",
+                    "message": e,
+                }),
+            }
+        }
+        "os_git_branch_create" => {
+            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            match spawn_git(&cwd, &["branch", name]) {
+                Ok(_) => json!({
+                    "executed": true,
+                    "mode": "host",
+                    "tool": tool,
+                    "created": true,
+                    "name": name,
+                    "stub": false,
+                }),
+                Err(e) => json!({
+                    "executed": false,
+                    "mode": "host",
+                    "tool": tool,
+                    "status": "error",
+                    "message": e,
+                }),
+            }
+        }
+        "os_git_branch_checkout" => {
+            let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            match spawn_git(&cwd, &["checkout", name]) {
+                Ok(_) => json!({
+                    "executed": true,
+                    "mode": "host",
+                    "tool": tool,
+                    "checked_out": true,
+                    "name": name,
+                    "stub": false,
+                }),
+                Err(e) => json!({
+                    "executed": false,
+                    "mode": "host",
+                    "tool": tool,
+                    "status": "error",
+                    "message": e,
+                }),
+            }
+        }
+        other => json!({
+            "executed": false,
+            "mode": "host",
+            "tool": other,
+            "status": "error",
+            "message": format!("{other} host path not implemented"),
+        }),
+    }
+}
+
+fn spawn_git(cwd: &std::path::Path, args: &[&str]) -> Result<String, String> {
+    use std::process::Command;
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .map_err(|e| format!("failed to spawn git: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.success() {
+        Ok(if stdout.is_empty() { stderr } else { stdout })
+    } else {
+        Err(format!(
+            "git {} failed ({}): {}",
+            args.first().unwrap_or(&""),
+            out.status.code().unwrap_or(-1),
+            if stderr.is_empty() { stdout } else { stderr }
+        ))
+    }
 }
 
 fn normalize_git_paths(args: &Value) -> Vec<String> {
@@ -652,6 +1022,164 @@ fn call_tool(name: &str, args: &Value) -> Value {
                     .and_then(|v| v.as_str())
                     .or_else(|| args.get("q").and_then(|v| v.as_str()));
                 Ok(crate::irc_mesh::mesh_history_for_si(limit, ask))
+            }
+            "si_outbox_append" => {
+                let lines = args
+                    .get("lines")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| "lines array required".to_string())?;
+                let parsed: Vec<crate::si_console_state::LogLine> = lines
+                    .iter()
+                    .filter_map(|l| {
+                        let msg_ref = l.get("msg_ref")?.as_str()?.to_string();
+                        let text = l.get("text")?.as_str()?.to_string();
+                        Some(crate::si_console_state::LogLine {
+                            msg_ref,
+                            text,
+                            nick: l
+                                .get("nick")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            ts: l.get("ts").and_then(|v| v.as_u64()).unwrap_or(0),
+                        })
+                    })
+                    .collect();
+                Ok(crate::si_console_state::store().outbox_append(&parsed))
+            }
+            "si_outbox_delta" => Ok(crate::si_console_state::store().outbox_delta()),
+            "si_outbox_ack" => {
+                let through = args
+                    .get("through_msg_ref")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "through_msg_ref required".to_string())?;
+                Ok(crate::si_console_state::store().outbox_ack(through))
+            }
+            "si_curate_topics" => {
+                let use_cache = args
+                    .get("use_cache")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let lines = args
+                    .get("lines")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(crate::si_console_state::store().curate_topics(&lines, use_cache))
+            }
+            "si_overlay_get" => {
+                let msg_ref = args.get("msg_ref").and_then(|v| v.as_str());
+                Ok(crate::si_console_state::store().overlay_get(msg_ref))
+            }
+            "si_jobs_list" => {
+                let topic_id = args
+                    .get("topic_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as u32);
+                Ok(crate::si_console_state::store().jobs_list(topic_id))
+            }
+            "si_job_plan" => {
+                let job_id = args
+                    .get("job_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "job_id required".to_string())?;
+                let ask = args
+                    .get("ask")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "ask required".to_string())?;
+                Ok(crate::si_console_state::store().job_plan_os(job_id, ask))
+            }
+            "si_job_approve" => {
+                let job_id = args
+                    .get("job_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "job_id required".to_string())?;
+                Ok(crate::si_console_state::store().job_approve(job_id, confirm_true(args)))
+            }
+            "si_job_cancel" => {
+                let job_id = args
+                    .get("job_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "job_id required".to_string())?;
+                Ok(crate::si_console_state::store().job_cancel(job_id))
+            }
+            "si_topic_reassign" => {
+                if confirm_true(args) {
+                    Ok(crate::si_console_state::store().topic_reassign_authorize(true))
+                } else {
+                    let from_topic_id = args
+                        .get("from_topic_id")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| "from_topic_id required to propose".to_string())?
+                        as u32;
+                    let to_topic_id = args
+                        .get("to_topic_id")
+                        .and_then(|v| v.as_u64())
+                        .ok_or_else(|| "to_topic_id required to propose".to_string())?
+                        as u32;
+                    let msg_refs: Vec<String> = args
+                        .get("msg_refs")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Ok(crate::si_console_state::store().topic_reassign_propose(
+                        crate::si_console_state::TopicReassignPlan {
+                            from_topic_id,
+                            to_topic_id,
+                            msg_refs,
+                            reason: args
+                                .get("reason")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            create_topic: args
+                                .get("create_topic")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                            to_topic_slug: args
+                                .get("to_topic_slug")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                            to_topic_title: args
+                                .get("to_topic_title")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                        },
+                    ))
+                }
+            }
+            "si_panel_snapshot" => Ok(crate::si_console_state::store().panel_snapshot()),
+            "os_fs_find" => {
+                let query = args
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "query required".to_string())?;
+                Ok(json!({
+                    "stub": true,
+                    "query": query,
+                    "matches": [
+                        { "path": "~/Documents/example.txt", "score": 0.91 },
+                        { "path": "~/Desktop/notes.md", "score": 0.84 }
+                    ],
+                    "message": "finder search (stub; wire Pass B index later)",
+                    "topic_hint": "finder",
+                }))
+            }
+            "si_curation_get_rules" => Ok(crate::si_console_state::store().curation_get_rules()),
+            "si_curation_put_rules" => {
+                let rules = args
+                    .get("rules")
+                    .cloned()
+                    .ok_or_else(|| "rules object required".to_string())?;
+                Ok(crate::si_console_state::store().curation_put_rules(rules, confirm_true(args)))
+            }
+            "si_curation_run_once" => {
+                let message = args.get("message").and_then(|v| v.as_str());
+                Ok(crate::si_console_state::store().curation_run_once(message, confirm_true(args)))
             }
             "os_sys_status" => Ok(json!({
                 "stub": true,
@@ -837,15 +1365,25 @@ fn call_tool(name: &str, args: &Value) -> Value {
             }
             "os_git_status" => {
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                Ok(json!({
-                    "stub": true,
-                    "path": if path.is_empty() { Value::Null } else { json!(path) },
-                    "branch": "main",
-                    "dirty": ["README.md", "docs/note.txt"],
-                    "staged": [],
-                    "clean": false,
-                    "message": "git status (stub)",
-                }))
+                if crate::si_curation_worker::curation_real_git_enabled()
+                    && (path.is_empty() || uses_curation_repo(args))
+                {
+                    Ok(crate::si_curation_worker::git_status_host(if path.is_empty() {
+                        None
+                    } else {
+                        Some(path)
+                    }))
+                } else {
+                    Ok(json!({
+                        "stub": true,
+                        "path": if path.is_empty() { Value::Null } else { json!(path) },
+                        "branch": "main",
+                        "dirty": ["README.md", "docs/note.txt"],
+                        "staged": [],
+                        "clean": false,
+                        "message": "git status (stub)",
+                    }))
+                }
             }
             "os_git_add" => Ok(execute_git_mild(
                 name,
@@ -886,15 +1424,24 @@ fn call_tool(name: &str, args: &Value) -> Value {
                     .unwrap_or(5)
                     .clamp(1, 50);
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                Ok(json!({
-                    "stub": true,
-                    "path": if path.is_empty() { Value::Null } else { json!(path) },
-                    "limit": limit,
-                    "commits": [
-                        { "sha": "abc1234", "subject": "docs: seed catalog", "relative": "2 hours ago" },
-                        { "sha": "def5678", "subject": "feat: SI cache HIT", "relative": "1 day ago" }
-                    ],
-                }))
+                if crate::si_curation_worker::curation_real_git_enabled()
+                    && (path.is_empty() || uses_curation_repo(args))
+                {
+                    Ok(crate::si_curation_worker::git_log_host(
+                        if path.is_empty() { None } else { Some(path) },
+                        limit,
+                    ))
+                } else {
+                    Ok(json!({
+                        "stub": true,
+                        "path": if path.is_empty() { Value::Null } else { json!(path) },
+                        "limit": limit,
+                        "commits": [
+                            { "sha": "abc1234", "subject": "docs: seed catalog", "relative": "2 hours ago" },
+                            { "sha": "def5678", "subject": "feat: SI cache HIT", "relative": "1 day ago" }
+                        ],
+                    }))
+                }
             }
             "os_git_diff" => {
                 let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
@@ -1145,7 +1692,7 @@ mod tests {
         assert_eq!(p.status, StatusCode::OK);
         let j: Value = serde_json::from_slice(&to_bytes(b, usize::MAX).await.unwrap()).unwrap();
         assert_eq!(j["mcpEnabled"], true);
-        assert_eq!(j["seedCount"], 21);
+        assert_eq!(j["seedCount"], 24);
         assert!(j["toolCount"].as_u64().unwrap() >= 30);
         assert_eq!(j["cacheArmed"], true);
     }

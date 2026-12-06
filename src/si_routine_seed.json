@@ -2,7 +2,7 @@
   "schema_version": "1",
   "privacy": "distro",
   "curated": true,
-  "description": "clevos demo OS SI routine seed \u2014 privacy-redacted (no home paths / PII); safe for public distro / tip / payload. Includes Phase 16 C1 git routines (os.git.*).",
+  "description": "clevos demo OS SI routine seed \u2014 privacy-redacted (no home paths / PII); safe for public distro / tip / payload. Includes Phase 16 C1 git routines (os.git.*) + Finder search + file-history curation.",
   "routines": [
     {
       "template_id": "os.pkg.install",
@@ -381,6 +381,59 @@
           "tool": "os_git_branch_checkout",
           "args": {
             "name": "{{name}}",
+            "confirm": true
+          },
+          "confirm_required": true
+        }
+      ]
+    },
+    {
+      "template_id": "os.fs.find",
+      "slots_schema": [
+        "query"
+      ],
+      "summary": "Find files matching {{query}}",
+      "confirm_required": false,
+      "plan": [
+        {
+          "tool": "os_fs_find",
+          "args": {
+            "query": "{{query}}"
+          },
+          "confirm_required": false
+        }
+      ]
+    },
+    {
+      "template_id": "os.curation.status",
+      "slots_schema": [],
+      "summary": "Show file-history curation schedule and rules",
+      "confirm_required": false,
+      "plan": [
+        {
+          "tool": "si_curation_get_rules",
+          "args": {},
+          "confirm_required": false
+        }
+      ]
+    },
+    {
+      "template_id": "os.curation.run",
+      "slots_schema": [
+        "message"
+      ],
+      "summary": "Run file-history curation commit cycle",
+      "confirm_required": true,
+      "plan": [
+        {
+          "tool": "os_git_status",
+          "args": {},
+          "confirm_required": false
+        },
+        {
+          "tool": "si_curation_run_once",
+          "args": {
+            "message": "{{message}}",
             "confirm": true
           },
           "confirm_required": true
