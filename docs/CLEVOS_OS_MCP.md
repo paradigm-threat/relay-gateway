@@ -85,7 +85,7 @@ Do **not** flip Profile D `HOME=yes` for this work.
 
 ```bash
 cd relay-gateway
-# Match GitLab test:verify SI slice (on-demand pipeline — not every push)
+# Match GitHub Actions si-verify (CI is GitHub-only — GitLab runners disabled for minute limits)
 cargo test --locked --lib si_console_state
 cargo test --locked --lib si_curation_worker
 cargo test --locked --lib inference_cache
@@ -99,4 +99,5 @@ bash scripts/si-curation-ci-smoke.sh http://127.0.0.1:18081
 ../relay-os/scripts/si-curation-local-smoke.sh
 ```
 
-**Seed sync:** after editing `relay-os/si-cache/si_routine_seed.json`, copy → `src/si_routine_seed.json` before release. GitLab stays on-demand (`glab ci run` / UI); SI regressions run only when that pipeline is triggered.
+**Seed sync:** after editing `relay-os/si-cache/si_routine_seed.json`, copy → `src/si_routine_seed.json` before release.  
+**CI:** [`.github/workflows/si-verify.yml`](../.github/workflows/si-verify.yml) on `paradigm-threat/relay-gateway` (push/PR/`workflow_dispatch`). GitLab CI is off.

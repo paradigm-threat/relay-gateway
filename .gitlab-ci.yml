@@ -1,161 +1,17 @@
-# relay-gateway — GitLab CI (replaces GitHub Actions for this repo)
-# Lint this file via API: scripts/gitlab-ci-lint.sh (needs GITLAB_TOKEN + GITLAB_PROJECT_ID)
-# Or: GitLab UI → Build → Pipeline editor → Validate
-
-# Minimize shared-runner minutes: pipelines are ON-DEMAND only.
-# Trigger a run manually with:
-#   glab ci run -b main            # or any branch (uses API source)
-#   GitLab UI → Build → Pipelines → Run pipeline (web source)
-# Release tags (vX.Y.Z) still build + package automatically.
+# GitLab CI DISABLED — shared-runner minute limits.
+# SI / MCP / packaging CI lives on GitHub Actions:
+#   https://github.com/paradigm-threat/relay-gateway/actions
+#   workflow: .github/workflows/si-verify.yml
+#
+# Do not re-enable on-demand or tag pipelines without revisiting the minute budget.
 workflow:
   rules:
-    - if: $CI_PIPELINE_SOURCE == "web"        # "Run pipeline" button
-    - if: $CI_PIPELINE_SOURCE == "api"        # glab ci run / REST API
-    - if: $CI_PIPELINE_SOURCE == "trigger"    # trigger token
-    - if: $CI_PIPELINE_SOURCE == "pipeline"   # multi-project / parent-child
-    - if: $CI_COMMIT_TAG =~ /^v/              # release tags auto-run
-    - when: never                             # branch pushes + MRs: no auto-run
+    - when: never
 
-variables:
-  # Match monorepo toolchain (path-dep Cargo.lock expects a recent rustc).
-  RUST_VERSION: "1.92"
-  CARGO_HOME: "$CI_PROJECT_DIR/.cargo-cache"
-  RELAY_PATH_DEPS_REF: "main"
-
-cache:
-  key: "${CI_COMMIT_REF_SLUG}-cargo"
-  paths:
-    - .cargo-cache/registry/
-    - .cargo-cache/git/
-    - target/
-
-stages:
-  - test
-  - package
-
-# Unit tests + HTTP smoke for POST /api/config (no external services)
-test:verify:
-  stage: test
-  image: rust:${RUST_VERSION}-bookworm
-  before_script:
-    - export PATH="/usr/local/cargo/bin:$PATH"
-    - apt-get update -qq && apt-get install -y -qq curl jq nodejs git
-    - node -v
-    - rustc -Vv
-    # Cargo.toml path deps: ../relay-runtime and ../../md2ast from $CI_PROJECT_DIR
-    - |
-      set -euo pipefail
-      REF="${RELAY_PATH_DEPS_REF:-main}"
-      RUNTIME_URL="${RELAY_RUNTIME_GIT_URL:-https://gitlab.com/clevertree/relay-runtime.git}"
-      MD2AST_URL="${MD2AST_GIT_URL:-https://gitlab.com/clevertree/md2jsx.git}"
-      mkdir -p "$CI_PROJECT_DIR/.." "$CI_PROJECT_DIR/../.."
-      # relay-runtime path-deps themed-styler at ../relay-gateway/themed-styler
-      # (GitLab project path is clevertree/relay-gateway; CI dir name may vary).
-      ln -sfn "$CI_PROJECT_DIR" "$CI_PROJECT_DIR/../relay-gateway"
-      if [[ ! -f "$CI_PROJECT_DIR/../relay-runtime/Cargo.toml" ]]; then
-        git clone --depth 1 --branch "$REF" "$RUNTIME_URL" "$CI_PROJECT_DIR/../relay-runtime"
-      fi
-      if [[ ! -f "$CI_PROJECT_DIR/../../md2ast/Cargo.toml" ]]; then
-        git clone --depth 1 --branch "$REF" "$MD2AST_URL" "$CI_PROJECT_DIR/../../md2ast"
-      fi
+# Keep a no-op job so the Pipeline editor still validates this file if opened.
+noop:
+  stage: .pre
   script:
-    # SI unit slice (cache/curation/MCP) — primary gate for this on-demand job.
-    # Full `cargo test --locked` still has unrelated catalog/clever_hooks env failures;
-    # compile-check bins via release build below (also covers relay-brain after Spot purge).
-    - cargo test --locked --lib si_console_state
-    - cargo test --locked --lib si_curation_worker
-    - cargo test --locked --lib inference_cache
-    - cargo test --locked --lib mcp_os
-    - bash scripts/check-si-seed-parity.sh
-    - cargo build --release --locked --bin relay-gateway --bin relay-brain
-    - mkdir -p ci-data
-    - chmod +x scripts/check-si-seed-parity.sh scripts/si-curation-ci-smoke.sh
-    - |
-      set -euo pipefail
-      # HTTP config ping (baseline)
-      RELAY_REPO_PATH="$CI_PROJECT_DIR/ci-data" RELAY_BIND=127.0.0.1:18080 ./target/release/relay-gateway &
-      RELAY_PID=$!
-      for i in $(seq 1 30); do
-        curl -sfS -X POST "http://127.0.0.1:18080/api/config" >/dev/null && break
-        sleep 0.2
-      done
-      curl -sfS -X POST "http://127.0.0.1:18080/api/config" | jq -e 'type == "object"'
-      kill $RELAY_PID
-      wait $RELAY_PID 2>/dev/null || true
-    - |
-      set -euo pipefail
-      # Live MCP validate with SI cache + temp console state (scheduler off)
-      SI_WORK="$CI_PROJECT_DIR/ci-data/si-mcp"
-      mkdir -p "$SI_WORK/repo" "$SI_WORK/overlay"
-      git -C "$SI_WORK/overlay" init -q -b main
-      git -C "$SI_WORK/overlay" config user.email "ci@clevos.local"
-      git -C "$SI_WORK/overlay" config user.name "clevos-ci"
-      printf 'ci-overlay\n' >"$SI_WORK/overlay/README.md"
-      git -C "$SI_WORK/overlay" add README.md
-      git -C "$SI_WORK/overlay" commit -q -m "ci: seed overlay"
-      RELAY_SI_CACHE=1 \
-      RELAY_INFERENCE_CACHE=1 \
-      RELAY_SI_CACHE_PATH="$SI_WORK/si-cache.json" \
-      RELAY_SI_CONSOLE_STATE_PATH="$SI_WORK/si-console.json" \
-      RELAY_SI_CURATION_SCHEDULER=0 \
-      RELAY_SI_CURATION_REPO="$SI_WORK/overlay" \
-      CLEVOS_SHELL_OVERLAY="$SI_WORK/overlay" \
-      RELAY_SI_CURATION_REAL_GIT=1 \
-      RELAY_REPO_PATH="$SI_WORK/repo" \
-      RELAY_BIND=127.0.0.1:18080 \
-        ./target/release/relay-gateway serve --repo "$SI_WORK/repo" --bind 127.0.0.1:18080 &
-      RELAY_PID=$!
-      for i in $(seq 1 60); do
-        curl -sfS "http://127.0.0.1:18080/api/mcp/clevos-os?health=1" >/dev/null && break
-        sleep 0.2
-      done
-      curl -sfS "http://127.0.0.1:18080/api/mcp/clevos-os?health=1" | jq -e '.seedCount == 24'
-      node scripts/validate-clevos-os-mcp.mjs http://127.0.0.1:18080
-      kill $RELAY_PID
-      wait $RELAY_PID 2>/dev/null || true
-    - |
-      # Isolated curation host-commit smoke (own temp overlay + gateway)
-      RELAY_GW="$CI_PROJECT_DIR/target/release/relay-gateway" \
-      RELAY_SI_CI_WORKDIR="$CI_PROJECT_DIR/ci-data/si-curation-smoke" \
-        bash scripts/si-curation-ci-smoke.sh http://127.0.0.1:18081
-
-# Linode deploy tarball (same as scripts/pack-linode-deploy.sh); download from job artifacts
-package:linode-tgz:
-  stage: package
-  needs: ["test:verify"]
-  image: rust:${RUST_VERSION}-bookworm
-  before_script:
-    - export PATH="/usr/local/cargo/bin:$PATH"
-    - apt-get update -qq && apt-get install -y -qq curl jq nodejs npm git pkg-config libssl-dev build-essential
-    - rustc -Vv
-    - |
-      set -euo pipefail
-      REF="${RELAY_PATH_DEPS_REF:-main}"
-      RUNTIME_URL="${RELAY_RUNTIME_GIT_URL:-https://gitlab.com/clevertree/relay-runtime.git}"
-      MD2AST_URL="${MD2AST_GIT_URL:-https://gitlab.com/clevertree/md2jsx.git}"
-      WEB_URL="${RELAY_CLIENT_WEB_GIT_URL:-https://gitlab.com/clevertree/relay-client-web.git}"
-      mkdir -p "$CI_PROJECT_DIR/.." "$CI_PROJECT_DIR/../.."
-      ln -sfn "$CI_PROJECT_DIR" "$CI_PROJECT_DIR/../relay-gateway"
-      if [[ ! -f "$CI_PROJECT_DIR/../relay-runtime/Cargo.toml" ]]; then
-        git clone --depth 1 --branch "$REF" "$RUNTIME_URL" "$CI_PROJECT_DIR/../relay-runtime"
-      fi
-      if [[ ! -f "$CI_PROJECT_DIR/../../md2ast/Cargo.toml" ]]; then
-        git clone --depth 1 --branch "$REF" "$MD2AST_URL" "$CI_PROJECT_DIR/../../md2ast"
-      fi
-      if [[ ! -f "$CI_PROJECT_DIR/../relay-client-web/package.json" ]]; then
-        git clone --depth 1 --branch "$REF" "$WEB_URL" "$CI_PROJECT_DIR/../relay-client-web"
-      fi
+    - echo "GitLab CI disabled; use GitHub Actions si-verify"
   rules:
-    - if: $CI_COMMIT_TAG =~ /^v/
-    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-  script:
-    # Shallow clones have no upstream; allow pack without require_clean_pushed.
-    - npm --prefix "$CI_PROJECT_DIR/../relay-client-web" install --no-fund --no-audit
-    # esbuild resolves @babel/code-frame from md2ast-react's package root.
-    - npm --prefix "$CI_PROJECT_DIR/packages/md2ast-react" install --no-fund --no-audit
-    - RELAY_PACK_ALLOW_DIRTY=1 ./scripts/pack-linode-deploy.sh
-  artifacts:
-    name: "relay-linode-deploy-$CI_COMMIT_SHORT_SHA"
-    paths:
-      - target/relay-linode-deploy.tgz
-    expire_in: 30 days
+    - when: never

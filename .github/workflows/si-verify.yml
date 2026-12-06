@@ -1,0 +1,135 @@
+# SI / MCP verify — GitHub Actions only (GitLab CI disabled: shared-runner limits).
+name: si-verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: si-verify-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RELAY_PATH_DEPS_REF: main
+
+jobs:
+  si-verify:
+    name: SI unit + MCP + curation smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout relay-gateway
+        uses: actions/checkout@v4
+        with:
+          path: relay-gateway
+
+      - name: Checkout path deps
+        run: |
+          set -euo pipefail
+          REF="${RELAY_PATH_DEPS_REF:-main}"
+          # Cargo.toml expects:
+          #   ../relay-runtime          → $GITHUB_WORKSPACE/relay-runtime
+          #   ../../md2ast              → $GITHUB_WORKSPACE/../md2ast
+          #   themed-styler via runtime → ../relay-gateway/themed-styler
+          git clone --depth 1 --branch "$REF" \
+            https://github.com/paradigm-threat/relay-runtime.git \
+            "$GITHUB_WORKSPACE/relay-runtime"
+          git clone --depth 1 --branch "$REF" \
+            https://github.com/paradigm-threat/md2ast.git \
+            "$GITHUB_WORKSPACE/../md2ast"
+          test -f "$GITHUB_WORKSPACE/relay-gateway/Cargo.toml"
+          test -f "$GITHUB_WORKSPACE/relay-runtime/Cargo.toml"
+          test -f "$GITHUB_WORKSPACE/../md2ast/Cargo.toml"
+          test -d "$GITHUB_WORKSPACE/relay-gateway/themed-styler"
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: relay-gateway -> target
+
+      - name: System deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            curl jq pkg-config libssl-dev build-essential
+
+      - name: SI unit filters
+        working-directory: relay-gateway
+        run: |
+          cargo test --locked --lib si_console_state
+          cargo test --locked --lib si_curation_worker
+          cargo test --locked --lib inference_cache
+          cargo test --locked --lib mcp_os
+
+      - name: Seed parity (skip if no sibling relay-os)
+        working-directory: relay-gateway
+        run: bash scripts/check-si-seed-parity.sh
+
+      - name: Build release bins
+        working-directory: relay-gateway
+        run: cargo build --release --locked --bin relay-gateway --bin relay-brain
+
+      - name: HTTP /api/config ping
+        working-directory: relay-gateway
+        run: |
+          set -euo pipefail
+          mkdir -p ci-data
+          RELAY_REPO_PATH="$PWD/ci-data" RELAY_BIND=127.0.0.1:18080 \
+            ./target/release/relay-gateway &
+          RELAY_PID=$!
+          for i in $(seq 1 30); do
+            curl -sfS -X POST "http://127.0.0.1:18080/api/config" >/dev/null && break
+            sleep 0.2
+          done
+          curl -sfS -X POST "http://127.0.0.1:18080/api/config" | jq -e 'type == "object"'
+          kill $RELAY_PID
+          wait $RELAY_PID 2>/dev/null || true
+
+      - name: Live MCP validate (temp overlay, scheduler off)
+        working-directory: relay-gateway
+        run: |
+          set -euo pipefail
+          SI_WORK="$PWD/ci-data/si-mcp"
+          mkdir -p "$SI_WORK/repo" "$SI_WORK/overlay"
+          git -C "$SI_WORK/overlay" init -q -b main
+          git -C "$SI_WORK/overlay" config user.email "ci@clevos.local"
+          git -C "$SI_WORK/overlay" config user.name "clevos-ci"
+          printf 'ci-overlay\n' >"$SI_WORK/overlay/README.md"
+          git -C "$SI_WORK/overlay" add README.md
+          git -C "$SI_WORK/overlay" commit -q -m "ci: seed overlay"
+          RELAY_SI_CACHE=1 \
+          RELAY_INFERENCE_CACHE=1 \
+          RELAY_SI_CACHE_PATH="$SI_WORK/si-cache.json" \
+          RELAY_SI_CONSOLE_STATE_PATH="$SI_WORK/si-console.json" \
+          RELAY_SI_CURATION_SCHEDULER=0 \
+          RELAY_SI_CURATION_REPO="$SI_WORK/overlay" \
+          CLEVOS_SHELL_OVERLAY="$SI_WORK/overlay" \
+          RELAY_SI_CURATION_REAL_GIT=1 \
+          RELAY_REPO_PATH="$SI_WORK/repo" \
+          RELAY_BIND=127.0.0.1:18080 \
+            ./target/release/relay-gateway serve --repo "$SI_WORK/repo" --bind 127.0.0.1:18080 &
+          RELAY_PID=$!
+          for i in $(seq 1 60); do
+            curl -sfS "http://127.0.0.1:18080/api/mcp/clevos-os?health=1" >/dev/null && break
+            sleep 0.2
+          done
+          curl -sfS "http://127.0.0.1:18080/api/mcp/clevos-os?health=1" | jq -e '.seedCount == 24'
+          node scripts/validate-clevos-os-mcp.mjs http://127.0.0.1:18080
+          kill $RELAY_PID
+          wait $RELAY_PID 2>/dev/null || true
+
+      - name: Curation CI smoke (isolated overlay)
+        working-directory: relay-gateway
+        run: |
+          chmod +x scripts/si-curation-ci-smoke.sh
+          RELAY_GW="$PWD/target/release/relay-gateway" \
+          RELAY_SI_CI_WORKDIR="$PWD/ci-data/si-curation-smoke" \
+            bash scripts/si-curation-ci-smoke.sh http://127.0.0.1:18081
