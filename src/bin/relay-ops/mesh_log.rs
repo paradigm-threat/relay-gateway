@@ -132,6 +132,8 @@ pub fn classify(text: &str) -> &'static str {
             MeshMsg::Err { .. } => "err",
             MeshMsg::Hello { .. } => "hello",
             MeshMsg::Resync { .. } => "resync",
+            MeshMsg::SiCacheWarm { .. } => "si-cache-warm",
+            MeshMsg::SiCacheInvalidate { .. } => "si-cache-invalidate",
         };
     }
     if text.starts_with("ops-ui ") {
