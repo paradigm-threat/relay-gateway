@@ -85,9 +85,18 @@ Do **not** flip Profile D `HOME=yes` for this work.
 
 ```bash
 cd relay-gateway
-cargo test --lib si_console_state
-cargo test --lib si_curation_worker
+# Match GitLab test:verify SI slice (on-demand pipeline — not every push)
+cargo test --locked --lib si_console_state
+cargo test --locked --lib si_curation_worker
+cargo test --locked --lib inference_cache
+cargo test --locked --lib mcp_os
+bash scripts/check-si-seed-parity.sh   # skip if sibling relay-os missing; fail on hash drift
+# Live MCP (gateway already running with RELAY_SI_CACHE=1, SCHEDULER=0, temp overlay):
 node scripts/validate-clevos-os-mcp.mjs http://127.0.0.1:8088
-# Full shell-overlay curation smoke (ensure overlay + real commit):
+# CI-safe temp-overlay curation smoke (never ~/.clevos/shell):
+bash scripts/si-curation-ci-smoke.sh http://127.0.0.1:18081
+# Full local smoke against real shell overlay:
 ../relay-os/scripts/si-curation-local-smoke.sh
 ```
+
+**Seed sync:** after editing `relay-os/si-cache/si_routine_seed.json`, copy → `src/si_routine_seed.json` before release. GitLab stays on-demand (`glab ci run` / UI); SI regressions run only when that pipeline is triggered.
