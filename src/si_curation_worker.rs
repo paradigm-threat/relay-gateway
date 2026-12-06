@@ -1,9 +1,11 @@
-//! Phase 16 C3/C3b/C4 — real file-history curation against the user shell overlay git repo.
+//! Phase 16 C3/C3b/C4 — file-history curation against allowlisted git roots.
 //!
-//! Default root: `CLEVOS_SHELL_OVERLAY` → `RELAY_SI_CURATION_REPO` → `~/.clevos/shell`.
-//! Scoped to that tree only (no Desktop / home-wide commits). Does **not** require
-//! `RELAY_OS_MCP_REAL_EXEC` (that flag gates shutdown/apt/etc.).
+//! Default roots from `path_allow`: `~/.clevos/shell` + `~/Desktop` (`$CLEVOS_DESKTOP`).
+//! Shell root honors `RELAY_SI_CURATION_REPO` / `CLEVOS_SHELL_OVERLAY`. Missing or
+//! non-git roots are skipped (no surprise commits on a messy Desktop). Does **not**
+//! require `RELAY_OS_MCP_REAL_EXEC` (that flag gates shutdown/apt/etc.).
 //! C4: refuse raw binaries (match tip pre-commit / IPFS pointer policy).
+//! Home-wide / Documents curation remains out of scope.
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -23,7 +25,7 @@ const BINARY_EXT: &[&str] = &[
 
 static SCHEDULER_STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Resolve the curation git root (shell overlay only for this slice).
+/// Resolve the primary curation git root (shell overlay — used by `os_git_*`).
 pub fn resolve_curation_repo() -> PathBuf {
     if let Ok(p) = std::env::var("RELAY_SI_CURATION_REPO") {
         let t = p.trim();
@@ -38,6 +40,76 @@ pub fn resolve_curation_repo() -> PathBuf {
         }
     }
     expand_home("~/.clevos/shell")
+}
+
+/// Strip trailing glob suffixes (`/**`, `/*`, `*`).
+fn strip_glob_suffix(glob: &str) -> &str {
+    let mut s = glob.trim();
+    loop {
+        if let Some(n) = s.strip_suffix("/**") {
+            s = n;
+            continue;
+        }
+        if let Some(n) = s.strip_suffix("/*") {
+            s = n;
+            continue;
+        }
+        if s.ends_with('*') && !s.ends_with("**") {
+            if let Some(n) = s.strip_suffix('*') {
+                s = n.trim_end_matches('/');
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
+fn is_shell_overlay_path(stripped: &str) -> bool {
+    matches!(
+        stripped,
+        "~/.clevos/shell" | "$CLEVOS_SHELL_OVERLAY" | "$RELAY_SI_CURATION_REPO"
+    ) || stripped.ends_with("/.clevos/shell")
+}
+
+fn is_desktop_path(stripped: &str) -> bool {
+    matches!(stripped, "~/Desktop" | "$CLEVOS_DESKTOP" | "$HOME/Desktop")
+        || stripped.ends_with("/Desktop")
+}
+
+/// Map one `path_allow` glob to a concrete directory (env overrides applied).
+pub fn glob_to_curation_root(glob: &str) -> PathBuf {
+    let stripped = strip_glob_suffix(glob);
+    if is_shell_overlay_path(stripped) {
+        return resolve_curation_repo();
+    }
+    if is_desktop_path(stripped) {
+        if let Ok(d) = std::env::var("CLEVOS_DESKTOP") {
+            let t = d.trim();
+            if !t.is_empty() {
+                return expand_home(t);
+            }
+        }
+        return expand_home("~/Desktop");
+    }
+    expand_home(stripped)
+}
+
+/// All curation roots from rules `path_allow` (deduped). Missing/non-git skipped at cycle time.
+pub fn resolve_curation_repos(rules: &CurationRules) -> Vec<PathBuf> {
+    let allows = if rules.path_allow.is_empty() {
+        CurationRules::default().path_allow
+    } else {
+        rules.path_allow.clone()
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for glob in &allows {
+        let root = glob_to_curation_root(glob);
+        if !out.iter().any(|p| p == &root) {
+            out.push(root);
+        }
+    }
+    out
 }
 
 fn expand_home(p: &str) -> PathBuf {
@@ -250,15 +322,25 @@ pub fn scheduler_tick() -> Value {
         && hour == daily_hour
         && day_bucket(last) < day_bucket(now);
     let want_idle = matches!(cadence.as_str(), "idle" | "daily_plus_idle") && {
-        let repo = resolve_curation_repo();
-        if !repo.is_dir() || !is_git_repo(&repo) {
-            false
-        } else {
-            match porcelain_entries(&repo) {
-                Ok(e) if !e.is_empty() => now.saturating_sub(last) >= idle_secs,
-                _ => false,
-            }
-        }
+        let path_allow: Vec<String> = rules
+            .pointer("/rules/path_allow")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_else(|| CurationRules::default().path_allow);
+        let mut tmp = CurationRules::default();
+        tmp.path_allow = path_allow;
+        let due = now.saturating_sub(last) >= idle_secs;
+        due && resolve_curation_repos(&tmp).into_iter().any(|repo| {
+            repo.is_dir()
+                && is_git_repo(&repo)
+                && porcelain_entries(&repo)
+                    .map(|e| !e.is_empty())
+                    .unwrap_or(false)
+        })
     };
 
     if !want_daily && !want_idle {
@@ -348,9 +430,119 @@ fn head_sha_short(cwd: &Path) -> Option<String> {
     git(cwd, &["rev-parse", "--short", "HEAD"]).ok()
 }
 
-/// Run one curation cycle against the shell-overlay repo.
+/// Run one curation cycle against every existing git root in `path_allow`.
 pub fn run_curation_cycle(rules: &CurationRules, message: &str) -> Value {
-    run_curation_cycle_at(&resolve_curation_repo(), rules, message)
+    let roots = resolve_curation_repos(rules);
+    let mut repos = Vec::new();
+    let mut any_committed = false;
+    let mut any_failed = false;
+    let mut any_executed = false;
+    let mut all_present_skipped = true;
+    let mut present = 0u32;
+    let mut binary_skips: Vec<Value> = Vec::new();
+
+    for root in &roots {
+        if !root.is_dir() || !is_git_repo(root) {
+            repos.push(json!({
+                "path": root.display().to_string(),
+                "skipped": true,
+                "reason": "missing_or_not_git",
+                "committed": false,
+                "ok": true,
+            }));
+            continue;
+        }
+        present += 1;
+        let cycle = run_curation_cycle_at(root, rules, message);
+        let ok = cycle.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let executed = cycle
+            .get("executed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let committed = cycle
+            .get("committed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let skipped = cycle
+            .get("skipped")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !ok {
+            any_failed = true;
+        }
+        if executed {
+            any_executed = true;
+        }
+        if committed {
+            any_committed = true;
+            all_present_skipped = false;
+        } else if !skipped {
+            all_present_skipped = false;
+        }
+        if let Some(bins) = cycle.get("skipped_binaries").and_then(|v| v.as_array()) {
+            binary_skips.extend(bins.iter().cloned());
+        }
+        repos.push(cycle);
+    }
+
+    let ok = !any_failed;
+    let skipped = present == 0 || (all_present_skipped && !any_committed);
+    // Backward-compatible top-level fields: prefer first committed repo, else first present.
+    let primary = repos
+        .iter()
+        .find(|r| r.get("committed").and_then(|v| v.as_bool()).unwrap_or(false))
+        .or_else(|| {
+            repos
+                .iter()
+                .find(|r| r.get("repo").is_some() || r.get("path").is_some())
+        });
+
+    let mut out = json!({
+        "ok": ok,
+        "executed": any_executed || present > 0,
+        "mode": "host",
+        "committed": any_committed,
+        "skipped": skipped,
+        "repos": repos,
+        "path_allow": rules.path_allow,
+        "skipped_binaries": binary_skips,
+        "ipfs_policy": "pointer_only",
+        "message": message,
+        "cadence": rules.cadence,
+    });
+    if let Some(p) = primary {
+        if let Some(obj) = out.as_object_mut() {
+            for key in [
+                "repo",
+                "branch",
+                "sha",
+                "paths",
+                "denied",
+                "reason",
+                "error",
+                "git_output",
+            ] {
+                if let Some(v) = p.get(key) {
+                    obj.insert(key.to_string(), v.clone());
+                }
+            }
+            if let Some(path) = p.get("path") {
+                obj.entry("repo".to_string()).or_insert(path.clone());
+            }
+        }
+    }
+    if present == 0 {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("reason".into(), json!("no_git_roots"));
+            obj.insert(
+                "message".into(),
+                json!(
+                    "No allowlisted curation git roots found. Ensure shell overlay and/or Desktop are init'd (ensure-shell-overlay.sh / init-git-desktop.sh)."
+                ),
+            );
+        }
+    }
+    out
 }
 
 /// Same as [`run_curation_cycle`] with an explicit repo root (tests + callers).
@@ -364,7 +556,7 @@ pub fn run_curation_cycle_at(repo: &Path, rules: &CurationRules, message: &str) 
             "repo": repo.display().to_string(),
             "error": "curation_repo_missing",
             "message": format!(
-                "Shell overlay not found at {}. Run scripts/ensure-shell-overlay.sh first.",
+                "Curation root not found at {}. Run ensure-shell-overlay.sh or init-git-desktop.sh.",
                 repo.display()
             ),
         });
@@ -377,7 +569,7 @@ pub fn run_curation_cycle_at(repo: &Path, rules: &CurationRules, message: &str) 
             "repo": repo.display().to_string(),
             "error": "not_a_git_repo",
             "message": format!(
-                "{} is not a git repo. Run scripts/ensure-shell-overlay.sh.",
+                "{} is not a git repo. Run ensure-shell-overlay.sh or init-git-desktop.sh.",
                 repo.display()
             ),
         });
@@ -440,8 +632,7 @@ pub fn run_curation_cycle_at(repo: &Path, rules: &CurationRules, message: &str) 
         });
     }
 
-    // Repo root == allowlist for C3 shell overlay. Stage everything then
-    // unstage denied + binary paths (C4 — agree with tip pre-commit).
+    // Stage worktree then unstage denied + binary paths (C4 — tip pre-commit).
     if let Err(e) = git(&repo, &["add", "-A"]) {
         return json!({
             "ok": false,
@@ -726,5 +917,47 @@ mod tests {
         assert_eq!(res["skipped"], true);
         assert_eq!(res["reason"], "clean");
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn dual_root_commits_shell_and_desktop_skips_missing() {
+        let shell = tmp_repo();
+        let desk = tmp_repo();
+        let missing = std::env::temp_dir().join(format!(
+            "si-curation-missing-{}",
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&missing);
+        fs::write(shell.join("a.txt"), "shell\n").unwrap();
+        fs::write(desk.join("b.txt"), "desk\n").unwrap();
+
+        std::env::set_var("RELAY_SI_CURATION_REPO", &shell);
+        std::env::set_var("CLEVOS_DESKTOP", &desk);
+
+        let mut rules = CurationRules::default();
+        rules.path_allow = vec![
+            "~/.clevos/shell/**".into(),
+            "~/Desktop/**".into(),
+            missing.display().to_string() + "/**",
+        ];
+        let res = run_curation_cycle(&rules, "curation: dual");
+        assert_eq!(res["ok"], true, "cycle={res}");
+        assert_eq!(res["committed"], true, "cycle={res}");
+        let repos = res["repos"].as_array().expect("repos array");
+        assert!(repos.len() >= 2, "repos={repos:?}");
+        let committed: Vec<_> = repos
+            .iter()
+            .filter(|r| r.get("committed").and_then(|v| v.as_bool()) == Some(true))
+            .collect();
+        assert_eq!(committed.len(), 2, "repos={repos:?}");
+        let skipped_missing = repos.iter().any(|r| {
+            r.get("reason").and_then(|v| v.as_str()) == Some("missing_or_not_git")
+        });
+        assert!(skipped_missing, "expected missing root skip: {repos:?}");
+
+        std::env::remove_var("RELAY_SI_CURATION_REPO");
+        std::env::remove_var("CLEVOS_DESKTOP");
+        let _ = fs::remove_dir_all(&shell);
+        let _ = fs::remove_dir_all(&desk);
     }
 }

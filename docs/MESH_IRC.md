@@ -2,6 +2,8 @@
 
 Ergo + per-node **irc-agent** are the preferred **control-plane signal bus**. HTTP **`POST /hooks/peer`** remains a **legacy fallback** when `RELAY_IRC_MESH` is off. Product chat rooms share the same Ergo network (separate channels); see [`RELAY_CHAT.md`](RELAY_CHAT.md).
 
+**Server roles:** publisher = Ergo hub; light mesh = `--edge-only` → hub. Product doc: [`../../relay-os/docs/PROFILE_GATEWAY.md`](../../relay-os/docs/PROFILE_GATEWAY.md) · ports: [`../../relay-os/docs/SERVER_PORTS.md`](../../relay-os/docs/SERVER_PORTS.md).
+
 ## Architecture
 
 - **Ergo** stays external (Flashback: `fan-edits/ops/chat` on the chat primary). Do not embed a full IRCd in `relay-gateway`.

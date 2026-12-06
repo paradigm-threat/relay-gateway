@@ -65,6 +65,7 @@ jobs:
         working-directory: relay-gateway
         run: |
           cargo test --locked --lib si_console_state
+          cargo test --locked --lib taxonomy_
           cargo test --locked --lib si_curation_worker
           cargo test --locked --lib inference_cache
           cargo test --locked --lib mcp_os

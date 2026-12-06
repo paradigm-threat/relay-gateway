@@ -39,7 +39,7 @@ Env:
 - `RELAY_SI_CACHE_PATH` — override Cache B persist file
 - `RELAY_SI_CONSOLE_STATE_PATH` — override twofold console state (outbox / overlay / jobs / curation rules)
 - `RELAY_SI_SEED_PATH` — override curated distro seed JSON
-- `RELAY_SI_CURATION_REPO` / `CLEVOS_SHELL_OVERLAY` — C3 file-history git root (default `~/.clevos/shell`)
+- `RELAY_SI_CURATION_REPO` / `CLEVOS_SHELL_OVERLAY` — primary shell-overlay git root (default `~/.clevos/shell`); Desktop uses `CLEVOS_DESKTOP` / `~/Desktop` via `path_allow`
 - `RELAY_SI_CURATION_REAL_GIT=0` — stub `os_git_*` even for the overlay (default: real git for overlay)
 - `RELAY_SI_CURATION_SCHEDULER=0` — disable C3b daily/idle background tick (default on)
 - `RELAY_SI_BACKEND=0` — disable backends on miss (default on)
@@ -60,7 +60,7 @@ Default mode is **simulated**. Set `RELAY_OS_MCP_REAL_EXEC=1` for host `shutdown
 
 **SI spine (Cache B):** `si_classify`, `si_cache_lookup`, `si_cache_put`, `si_cache_stats`, `si_mesh_history`  
 **Twofold Console (Cache A + jobs):** `si_outbox_append`, `si_outbox_delta`, `si_outbox_ack`, `si_curate_topics`, `si_overlay_get`, `si_jobs_list`, `si_job_plan`, `si_job_approve`, `si_job_cancel`, `si_topic_reassign`, `si_panel_snapshot`  
-**File-history curation (C2 MCP + C3 shell overlay):** `si_curation_get_rules`, `si_curation_put_rules`, `si_curation_run_once` (default cadence **daily**; commits dirty `~/.clevos/shell` / `CLEVOS_SHELL_OVERLAY` / `RELAY_SI_CURATION_REPO`)  
+**File-history curation (C2 MCP + C3 dual-root):** `si_curation_get_rules`, `si_curation_put_rules`, `si_curation_run_once` (default cadence **daily**; default `path_allow` shell + Desktop; skips non-git Desktop; shell root via `CLEVOS_SHELL_OVERLAY` / `RELAY_SI_CURATION_REPO`)  
 **OS (read / stub):** `os_sys_status`, `os_apps_list`, `os_net_status`, `os_wifi_list`, `os_settings_open`, `os_receiver_leave`, `os_fs_find`, `os_net_port_owner`  
 **OS (mesh):** `os_mesh_status`  
 **OS (confirm-gated):** `os_sys_shutdown`, `os_sys_restart`, `os_pkg_install`, `os_pkg_update`, `os_pkg_remove`, `os_wifi_connect`, `os_fs_delete`, `os_fs_move`  
@@ -93,9 +93,9 @@ cargo test --locked --lib mcp_os
 bash scripts/check-si-seed-parity.sh   # skip if sibling relay-os missing; fail on hash drift
 # Live MCP (gateway already running with RELAY_SI_CACHE=1, SCHEDULER=0, temp overlay):
 node scripts/validate-clevos-os-mcp.mjs http://127.0.0.1:8088
-# CI-safe temp-overlay curation smoke (never ~/.clevos/shell):
+# CI-safe temp overlay + temp Desktop smoke (never ~/.clevos/shell or ~/Desktop):
 bash scripts/si-curation-ci-smoke.sh http://127.0.0.1:18081
-# Full local smoke against real shell overlay:
+# Full local smoke (shell overlay + temp Desktop under /tmp):
 ../relay-os/scripts/si-curation-local-smoke.sh
 ```
 

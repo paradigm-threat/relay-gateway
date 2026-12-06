@@ -145,9 +145,9 @@ pub struct CurationRules {
     /// Wall-clock hour (0–23) for daily catch-up when cadence includes daily.
     #[serde(default = "default_daily_hour")]
     pub daily_hour_local: u8,
-    #[serde(default)]
+    #[serde(default = "default_path_allow")]
     pub path_allow: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_path_deny")]
     pub path_deny: Vec<String>,
     #[serde(default = "default_true")]
     pub topic_batch: bool,
@@ -174,6 +174,18 @@ fn default_daily_hour() -> u8 {
 fn default_true() -> bool {
     true
 }
+fn default_path_allow() -> Vec<String> {
+    // Dual-root: shell overlay + Desktop (skip non-git Desktop at cycle time).
+    vec!["~/.clevos/shell/**".into(), "~/Desktop/**".into()]
+}
+fn default_path_deny() -> Vec<String> {
+    vec![
+        "**/.env*".into(),
+        "**/node_modules/**".into(),
+        "**/target/**".into(),
+        "**/*.key".into(),
+    ]
+}
 
 impl Default for CurationRules {
     fn default() -> Self {
@@ -181,14 +193,8 @@ impl Default for CurationRules {
             cadence: default_cadence(),
             idle_debounce_sec: default_idle_secs(),
             daily_hour_local: default_daily_hour(),
-            // Locked default: shell overlay only (expand later via put_rules / Settings).
-            path_allow: vec!["~/.clevos/shell/**".into()],
-            path_deny: vec![
-                "**/.env*".into(),
-                "**/node_modules/**".into(),
-                "**/target/**".into(),
-                "**/*.key".into(),
-            ],
+            path_allow: default_path_allow(),
+            path_deny: default_path_deny(),
             topic_batch: true,
             quiet_hours: None,
             reasoned_messages: true,
@@ -424,36 +430,37 @@ impl SiConsoleState {
 
         for (msg_ref, text) in refs {
             let classified = crate::inference_cache::classify_ask(text);
-            let (topic_id, slug, title, create, kind) = if let Some((template_id, _slots, _c)) =
-                classified
-            {
-                let family = template_family(&template_id);
-                if let Some((tid, s, t, _)) = &active_topic {
-                    if s == &family.slug {
-                        (*tid, s.clone(), t.clone(), false, "os".to_string())
+            let template_id = classified.as_ref().map(|(t, _, _)| t.as_str());
+            let (topic_id, slug, title, create, kind) =
+                if let Some(family) = family_for_curation(text, template_id) {
+                    if let Some((tid, s, t, _)) = &active_topic {
+                        if s == &family.slug {
+                            (*tid, s.clone(), t.clone(), false, "os".to_string())
+                        } else {
+                            let tid = self.alloc_topic(&family.slug, &family.title, "os");
+                            active_topic =
+                                Some((tid, family.slug.clone(), family.title.clone(), true));
+                            (tid, family.slug, family.title, true, "os".to_string())
+                        }
                     } else {
-                        let tid = self.alloc_topic(&family.slug, &family.title, "os");
-                        active_topic = Some((tid, family.slug.clone(), family.title.clone(), true));
-                        (tid, family.slug, family.title, true, "os".to_string())
+                        // Prefer static family topic if present
+                        let tid = static_family_topic_id(&family.slug)
+                            .unwrap_or_else(|| self.alloc_topic(&family.slug, &family.title, "os"));
+                        let create = static_family_topic_id(&family.slug).is_none();
+                        active_topic =
+                            Some((tid, family.slug.clone(), family.title.clone(), create));
+                        (tid, family.slug, family.title, create, "os".to_string())
                     }
                 } else {
-                    // Prefer static family topic if present
-                    let tid = static_family_topic_id(&family.slug)
-                        .unwrap_or_else(|| self.alloc_topic(&family.slug, &family.title, "os"));
-                    let create = static_family_topic_id(&family.slug).is_none();
-                    active_topic = Some((tid, family.slug.clone(), family.title.clone(), create));
-                    (tid, family.slug, family.title, create, "os".to_string())
-                }
-            } else {
-                active_topic = None;
-                (
-                    UNORGANIZED_TOPIC_ID,
-                    UNORGANIZED_SLUG.to_string(),
-                    "Unorganized".to_string(),
-                    false,
-                    "backlog".to_string(),
-                )
-            };
+                    active_topic = None;
+                    (
+                        UNORGANIZED_TOPIC_ID,
+                        UNORGANIZED_SLUG.to_string(),
+                        "Unorganized".to_string(),
+                        false,
+                        "backlog".to_string(),
+                    )
+                };
 
             let _ = kind;
             let already = assignments.iter().any(|a: &Assignment| a.topic_id == topic_id);
@@ -959,6 +966,10 @@ impl SiConsoleState {
             "repo": crate::si_curation_worker::resolve_curation_repo()
                 .display()
                 .to_string(),
+            "repos": crate::si_curation_worker::resolve_curation_repos(&self.data.curation_rules)
+                .into_iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>(),
             "ipfs_policy": "pointer_only",
         })
     }
@@ -998,7 +1009,7 @@ impl SiConsoleState {
         }
     }
 
-    /// C3 auto-commit cycle against the shell-overlay repo (`~/.clevos/shell`).
+    /// C3 auto-commit cycle against allowlisted git roots (shell overlay + Desktop).
     pub fn curation_run_once(&mut self, message: Option<&str>, confirm: bool) -> Value {
         if !self.data.curation_rules.enabled {
             return json!({
@@ -1008,6 +1019,11 @@ impl SiConsoleState {
             });
         }
         if !confirm {
+            let roots: Vec<String> =
+                crate::si_curation_worker::resolve_curation_repos(&self.data.curation_rules)
+                    .into_iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
             return json!({
                 "ok": false,
                 "confirm_required": true,
@@ -1015,10 +1031,11 @@ impl SiConsoleState {
                 "plan": {
                     "tool": "si_curation_run_once",
                     "confirm_required": true,
-                    "summary": "Would batch dirty allowlisted shell-overlay paths into a reasoned daily commit",
+                    "summary": "Would batch dirty allowlisted paths (shell overlay + Desktop) into reasoned commits",
                     "repo": crate::si_curation_worker::resolve_curation_repo()
                         .display()
                         .to_string(),
+                    "repos": roots,
                     "path_allow": self.data.curation_rules.path_allow,
                 },
             });
@@ -1060,9 +1077,23 @@ impl SiConsoleState {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         self.data.curation_runs += 1;
-        if cycle.get("committed").and_then(|v| v.as_bool()).unwrap_or(false) {
-            self.data.curation_commits += 1;
-        }
+        // Count per-root commits when dual-root aggregate is present.
+        let commit_n = cycle
+            .get("repos")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter(|r| r.get("committed").and_then(|v| v.as_bool()).unwrap_or(false))
+                    .count() as u64
+            })
+            .unwrap_or_else(|| {
+                if cycle.get("committed").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    1
+                } else {
+                    0
+                }
+            });
+        self.data.curation_commits += commit_n;
         if cycle.get("skipped").and_then(|v| v.as_bool()).unwrap_or(false) {
             self.data.curation_skips += 1;
         }
@@ -1129,6 +1160,11 @@ fn default_topics() -> HashMap<String, TopicMeta> {
         ),
         (7, "finder", "Finder", "family"),
         (8, "file-history", "File history", "family"),
+        (9, "network", "Network", "family"),
+        (10, "apps", "Apps", "family"),
+        (11, "devices", "Devices", "family"),
+        (12, "storage", "Storage", "family"),
+        (13, "security", "Security", "family"),
     ];
     for (id, slug, title, kind) in defs {
         m.insert(
@@ -1150,15 +1186,105 @@ struct Family {
     title: String,
 }
 
+fn family_title(slug: &str) -> &'static str {
+    match slug {
+        "packages" => "Packages",
+        "power" => "Power",
+        "system-health" => "System health",
+        "files" => "Files",
+        "finder" => "Finder",
+        "file-history" => "File history",
+        "updates" => "Updates",
+        "network" => "Network",
+        "apps" => "Apps",
+        "devices" => "Devices",
+        "storage" => "Storage",
+        "security" => "Security",
+        "general" => "General",
+        UNORGANIZED_SLUG => "Unorganized",
+        _ => "General",
+    }
+}
+
+fn make_family(slug: &str) -> Family {
+    Family {
+        slug: slug.into(),
+        title: family_title(slug).into(),
+    }
+}
+
+/// Phrase → family assists for domains without (or ahead of) seed templates.
+/// Also overrides disk-space asks that classify as `os.sys.status`.
+fn phrase_family_assist(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("disk space")
+        || lower.contains("free space")
+        || lower.contains("how much disk")
+        || (lower.contains("mount")
+            && (lower.contains("usb") || lower.contains("drive") || lower.contains("disk")))
+        || (lower.contains("usb")
+            && (lower.contains("drive") || lower.contains("mount") || lower.contains("stick")))
+    {
+        return Some("storage");
+    }
+    if lower.contains("device apps")
+        || lower.contains("host bridge")
+        || lower.contains("host-bridge")
+        || lower.contains("peripheral")
+        || (lower.contains("from device") && lower.contains("app"))
+    {
+        return Some("devices");
+    }
+    if lower.contains("firewall")
+        || lower.contains("who can access")
+        || lower.contains("security status")
+        || (lower.contains("credential")
+            && (lower.contains("status") || lower.contains("check") || lower.contains("who")))
+    {
+        return Some("security");
+    }
+    if (lower.contains("this computer")
+        || lower.contains("my computer")
+        || lower.contains("this machine"))
+        && (lower.contains("help") || lower.contains("assist"))
+    {
+        return Some("general");
+    }
+    None
+}
+
+fn family_for_curation(text: &str, template_id: Option<&str>) -> Option<Family> {
+    if let Some(slug) = phrase_family_assist(text) {
+        return Some(make_family(slug));
+    }
+    template_id.map(template_family)
+}
+
 fn template_family(template_id: &str) -> Family {
-    let slug = if template_id.starts_with("os.pkg") {
+    let slug = if template_id.starts_with("os.pkg.update") {
+        "updates"
+    } else if template_id.starts_with("os.pkg") {
         "packages"
     } else if template_id.starts_with("os.sys.shutdown") || template_id.starts_with("os.sys.restart")
     {
         "power"
-    } else if template_id.starts_with("os.sys") || template_id.starts_with("os.settings") {
-        "system-health"
-    } else if template_id.starts_with("os.net") || template_id.starts_with("os.mesh") {
+    } else if template_id.starts_with("os.apps")
+        || template_id.starts_with("os.receiver")
+        || template_id.starts_with("os.mesh.receiver")
+    {
+        "apps"
+    } else if template_id.starts_with("os.net") || template_id.starts_with("os.wifi") {
+        "network"
+    } else if template_id.starts_with("os.devices") {
+        "devices"
+    } else if template_id.starts_with("os.storage") {
+        "storage"
+    } else if template_id.starts_with("os.security") {
+        "security"
+    } else if template_id.starts_with("os.sys")
+        || template_id.starts_with("os.settings")
+        || template_id.starts_with("os.mesh")
+    {
         "system-health"
     } else if template_id.starts_with("os.curation") || template_id.starts_with("os.git") {
         "file-history"
@@ -1171,20 +1297,7 @@ fn template_family(template_id: &str) -> Family {
     } else {
         "general"
     };
-    let title = match slug {
-        "packages" => "Packages",
-        "power" => "Power",
-        "system-health" => "System health",
-        "files" => "Files",
-        "finder" => "Finder",
-        "file-history" => "File history",
-        "updates" => "Updates",
-        _ => "General",
-    };
-    Family {
-        slug: slug.into(),
-        title: title.into(),
-    }
+    make_family(slug)
 }
 
 fn static_family_topic_id(slug: &str) -> Option<u32> {
@@ -1198,6 +1311,11 @@ fn static_family_topic_id(slug: &str) -> Option<u32> {
         UNORGANIZED_SLUG => Some(UNORGANIZED_TOPIC_ID),
         "finder" => Some(7),
         "file-history" => Some(8),
+        "network" => Some(9),
+        "apps" => Some(10),
+        "devices" => Some(11),
+        "storage" => Some(12),
+        "security" => Some(13),
         _ => None,
     }
 }
@@ -1482,6 +1600,111 @@ mod tests {
     }
 
     #[test]
+    fn taxonomy_static_families_cover_computer_asks() {
+        let cases = [
+            ("Help with this computer", "general", 0u32),
+            ("System status", "system-health", 1),
+            ("Delete ~/Downloads/old.zip", "files", 2),
+            ("Install Firefox", "packages", 3),
+            ("Update packages", "updates", 4),
+            ("Shut down the computer", "power", 5),
+            ("What is the capital of France?", "unorganized", UNORGANIZED_TOPIC_ID),
+            ("Find files named budget", "finder", 7),
+            ("Git status", "file-history", 8),
+            ("List Wi-Fi networks", "network", 9),
+            ("List installed apps", "apps", 10),
+            ("Enter receiver mode", "apps", 10),
+            ("Open Cursor from Device apps", "devices", 11),
+            ("How much disk space is left?", "storage", 12),
+            ("Check firewall status", "security", 13),
+        ];
+        for (ask, slug, id) in cases {
+            let mut st = fresh();
+            let res = st.curate_topics(&[json!({"msg_ref": "t1", "text": ask})], true);
+            let a = &res["plan"]["assignments"][0];
+            assert_eq!(a["topic_id"], id, "ask={ask}");
+            assert_eq!(a["topic_slug"], slug, "ask={ask}");
+            assert_eq!(static_family_topic_id(slug), Some(id));
+            assert_eq!(family_title(slug), a["topic_title"].as_str().unwrap());
+        }
+        assert_eq!(template_family("os.net.wifi_list").slug, "network");
+        assert_eq!(template_family("os.apps.list").slug, "apps");
+        assert_eq!(template_family("os.mesh.receiver_enter").slug, "apps");
+        assert_eq!(template_family("os.mesh.status").slug, "system-health");
+        assert_eq!(template_family("os.pkg.update").slug, "updates");
+        assert_eq!(template_family("os.pkg.install").slug, "packages");
+    }
+
+    #[test]
+    fn taxonomy_batch_network_apps_stay_different() {
+        let mut st = fresh();
+        let lines = vec![
+            json!({"msg_ref": "n1", "text": "List Wi-Fi networks"}),
+            json!({"msg_ref": "a1", "text": "List installed apps"}),
+        ];
+        let res = st.curate_topics(&lines, true);
+        let assigns = res["plan"]["assignments"].as_array().unwrap();
+        assert_eq!(assigns[0]["topic_slug"], "network");
+        assert_eq!(assigns[1]["topic_slug"], "apps");
+        assert_ne!(assigns[0]["topic_id"], assigns[1]["topic_id"]);
+    }
+
+    #[test]
+    fn taxonomy_unknown_family_creates_dynamic_once_then_reuses() {
+        let mut st = fresh();
+        assert_eq!(static_family_topic_id("custom-widgets"), None);
+        let tid = st.alloc_topic("custom-widgets", "Custom widgets", "os");
+        assert!(tid >= 100);
+        let tid2 = st.alloc_topic("custom-widgets", "Custom widgets", "os");
+        assert_eq!(tid, tid2, "second ask must reuse dynamic topic");
+        let count = st
+            .data
+            .topics
+            .values()
+            .filter(|t| t.slug == "custom-widgets")
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn taxonomy_reassign_across_families_requires_confirm() {
+        let mut st = fresh();
+        let _ = st.curate_topics(
+            &[json!({"msg_ref": "x1", "text": "List Wi-Fi networks"})],
+            true,
+        );
+        let from = st.overlay_topic_for("x1").unwrap();
+        assert_eq!(from, 9);
+        st.topic_reassign_propose(TopicReassignPlan {
+            from_topic_id: from,
+            to_topic_id: 10,
+            msg_refs: vec!["x1".into()],
+            reason: "actually apps".into(),
+            create_topic: false,
+            to_topic_slug: None,
+            to_topic_title: None,
+        });
+        let denied = st.topic_reassign_authorize(false);
+        assert_eq!(denied["confirm_required"], true);
+        assert_eq!(st.overlay_topic_for("x1"), Some(9));
+        let ok = st.topic_reassign_authorize(true);
+        assert_eq!(ok["executed"], true);
+        assert_eq!(st.overlay_topic_for("x1"), Some(10));
+    }
+
+    #[test]
+    fn taxonomy_default_topics_include_0_through_13() {
+        let topics = default_topics();
+        for id in 0u32..=13 {
+            assert!(
+                topics.contains_key(&id.to_string()),
+                "missing static topic {id}"
+            );
+        }
+        assert_eq!(topics.len(), 14);
+    }
+
+    #[test]
     fn curation_run_once_requires_confirm_then_executes() {
         let mut st = fresh();
         let denied = st.curation_run_once(Some("test batch"), false);
@@ -1518,6 +1741,7 @@ mod tests {
         let rules = st.curation_get_rules();
         assert_eq!(rules["rules"]["cadence"], "daily");
         assert_eq!(rules["rules"]["path_allow"][0], "~/.clevos/shell/**");
+        assert_eq!(rules["rules"]["path_allow"][1], "~/Desktop/**");
         let _ = fs::remove_dir_all(&repo);
         std::env::remove_var("RELAY_SI_CURATION_REPO");
     }
