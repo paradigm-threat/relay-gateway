@@ -352,6 +352,15 @@ fn ensure_tray_icon_files(error: bool, inbox: bool) -> (String, String) {
     (path_if_file(&normal), path_if_file(&attention))
 }
 
+/// Public helpers for the ClevOS hook-driven tray.
+pub fn ensure_icon_paths() -> (String, String) {
+    ensure_tray_icon_files(false, false)
+}
+
+pub fn ensure_icon_paths_with(error: bool, inbox: bool) -> (String, String) {
+    ensure_tray_icon_files(error, inbox)
+}
+
 fn path_if_file(path: &Path) -> String {
     if path.is_file() {
         path.display().to_string()

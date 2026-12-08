@@ -1,7 +1,7 @@
 # SI routine cache (gateway)
 
-**Canonical product + architecture doc:** sibling checkout **`relay-os/docs/SI_ROUTINE_CACHE.md`** (clevos).  
-**OS MCP tool catalog:** **`relay-os/docs/SI_OS_MCP.md`** · gateway runtime: [`CLEVOS_OS_MCP.md`](CLEVOS_OS_MCP.md).
+**Canonical product + architecture doc:** sibling checkout **`clevos/docs/SI_ROUTINE_CACHE.md`** (clevos).  
+**OS MCP tool catalog:** **`clevos/docs/SI_OS_MCP.md`** · gateway runtime: [`CLEVOS_OS_MCP.md`](CLEVOS_OS_MCP.md).
 
 ## Gateway role
 
@@ -19,6 +19,6 @@
 
 **Lookup order:** tip-local (seed + puts) → LAN peers (`RELAY_SI_CACHE_PEERS`) → **built-in backends** (local planner / optional `RELAY_SI_BACKEND_URL`) → auto put → HIT. HIT `source`: `local` \| `lan` \| `distro` \| `backend`.
 
-**Console:** dual input (CLI-style + natural language; **SI** classifies → cache/backends) and **non-blocking** concurrent jobs — not a REPL. Product language **SI**, never “AI.” See `relay-os/docs/CHAT.md`.
+**Console:** dual input (CLI-style + natural language; **SI** classifies → cache/backends) and **non-blocking** concurrent jobs — not a REPL. Product language **SI**, never “AI.” See `clevos/docs/CHAT.md`.
 
-Enablement: `relay.env.example` · `RELAY_INFERENCE_CACHE=1` (alias `RELAY_SI_CACHE`) · `RELAY_SI_CACHE_PEERS=http://peer:8080` · `RELAY_SI_SEED_PATH` (M5) · backends default-on (`RELAY_SI_BACKEND=0` to disable; optional `RELAY_SI_BACKEND_URL`). Fleet bus: [`MESH_IRC.md`](MESH_IRC.md). Smoke: `node scripts/validate-clevos-os-mcp.mjs`. Build milestones M0–M6: `relay-os/docs/SI_ROUTINE_CACHE.md`.
+Enablement: `relay.env.example` · `RELAY_INFERENCE_CACHE=1` (alias `RELAY_SI_CACHE`) · `RELAY_SI_CACHE_PEERS=http://peer:8080` · `RELAY_SI_SEED_PATH` (M5) · backends default-on (`RELAY_SI_BACKEND=0` to disable; optional `RELAY_SI_BACKEND_URL`). Fleet bus: [`MESH_IRC.md`](MESH_IRC.md). Smoke: `node scripts/validate-clevos-os-mcp.mjs`. Build milestones M0–M6: `clevos/docs/SI_ROUTINE_CACHE.md`.

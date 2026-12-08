@@ -1,7 +1,7 @@
 # clevos OS MCP (`/api/mcp/clevos-os`)
 
 **Milestone:** **M6** + Phase **16 C1/C2-MCP** + **twofold console** (Cache A `si_curate_topics` / outbox / overlay / jobs; Cache B OS plans; `si_curation_*` daily default).  
-**Canonical docs:** `relay-os/docs/SI_OS_MCP.md` · `SI_TWOFOLD_CACHE.md` · `SI_ROUTINE_CACHE.md` · `SI_OS_CURATION.md` · seed `relay-os/si-cache/` (**24** routines) · state `src/si_console_state.rs` (`RELAY_SI_CONSOLE_STATE_PATH`)
+**Canonical docs:** `clevos/docs/SI_OS_MCP.md` · `SI_TWOFOLD_CACHE.md` · `SI_ROUTINE_CACHE.md` · `SI_OS_CURATION.md` · `SI_ONBOARD_STOPGAP.md` · seed `clevos/si-cache/` (**24** routines) · state `src/si_console_state.rs` (`RELAY_SI_CONSOLE_STATE_PATH`)
 
 ## Endpoint
 
@@ -30,7 +30,7 @@ Same Streamable HTTP shape as per-repo `POST /api/mcp/:repo`. Agent and user/con
 2. Else `$RELAY_INSTALL_ROOT/si-cache/si_routine_seed.json` (appliance: `/opt/clevos/si-cache/…`)  
 3. Else embedded `src/si_routine_seed.json`  
 
-Canonical OS-repo copy: **`relay-os/si-cache/si_routine_seed.json`**. Empty durable store still HITs the seed offline.
+Canonical OS-repo copy: **`clevos/si-cache/si_routine_seed.json`**. Empty durable store still HITs the seed offline.
 
 Env:
 
@@ -69,7 +69,7 @@ Default mode is **simulated**. Set `RELAY_OS_MCP_REAL_EXEC=1` for host `shutdown
 
 ## Chat / console
 
-Canonical model: **`relay-os/docs/CHAT.md`** + **`SI_TWOFOLD_CACHE.md`**.
+Canonical model: **`clevos/docs/CHAT.md`** + **`SI_TWOFOLD_CACHE.md`**.
 
 Profile C Console:
 
@@ -90,14 +90,14 @@ cargo test --locked --lib si_console_state
 cargo test --locked --lib si_curation_worker
 cargo test --locked --lib inference_cache
 cargo test --locked --lib mcp_os
-bash scripts/check-si-seed-parity.sh   # skip if sibling relay-os missing; fail on hash drift
+bash scripts/check-si-seed-parity.sh   # skip if sibling clevos missing; fail on hash drift
 # Live MCP (gateway already running with RELAY_SI_CACHE=1, SCHEDULER=0, temp overlay):
 node scripts/validate-clevos-os-mcp.mjs http://127.0.0.1:8088
 # CI-safe temp overlay + temp Desktop smoke (never ~/.clevos/shell or ~/Desktop):
 bash scripts/si-curation-ci-smoke.sh http://127.0.0.1:18081
 # Full local smoke (shell overlay + temp Desktop under /tmp):
-../relay-os/scripts/si-curation-local-smoke.sh
+../clevos/scripts/si-curation-local-smoke.sh
 ```
 
-**Seed sync:** after editing `relay-os/si-cache/si_routine_seed.json`, copy → `src/si_routine_seed.json` before release.  
+**Seed sync:** after editing `clevos/si-cache/si_routine_seed.json`, copy → `src/si_routine_seed.json` before release.  
 **CI:** [`.github/workflows/si-verify.yml`](../.github/workflows/si-verify.yml) on `paradigm-threat/relay-gateway` (push/PR/`workflow_dispatch`). GitLab CI is off.

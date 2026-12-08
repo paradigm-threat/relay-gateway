@@ -169,8 +169,18 @@ pub fn recommend(input: &RecommendInput<'_>) -> Option<Recommendation> {
             blocked: false,
         });
     }
-    if !input.missing_repos.is_empty()
-        || input.drift.iter().any(|d| d.kind != DriftKind::ReplicaAhead)
+    if !input.missing_repos.is_empty() {
+        let list = input.missing_repos.join(", ");
+        return Some(Recommendation {
+            message: format!(
+                "Missing bare repo(s): {list} — Synchronize (publisher seeds via ensure-bare + peer fetch; tip drift is separate)."
+            ),
+            primary_action: Some("sync".into()),
+            scenario_id: None,
+            blocked: false,
+        });
+    }
+    if input.drift.iter().any(|d| d.kind != DriftKind::ReplicaAhead)
         || (!input.sync_ok && !only_replica_ahead(input))
     {
         return Some(Recommendation {
@@ -314,5 +324,17 @@ mod tests {
         i.drift = &d;
         assert_eq!(recommend(&i).unwrap().primary_action.as_deref(), Some("sync"));
         assert!(visible_actions(&i).sync);
+    }
+
+    #[test]
+    fn missing_repos_message_names_slugs() {
+        let missing = vec!["clevos-music".to_string()];
+        let mut i = base();
+        i.sync_ok = false;
+        i.missing_repos = &missing;
+        let r = recommend(&i).unwrap();
+        assert!(r.message.contains("Missing bare repo(s): clevos-music"), "{}", r.message);
+        assert_eq!(r.primary_action.as_deref(), Some("sync"));
+        assert!(!r.message.contains("Git tip / catalog out of sync"));
     }
 }

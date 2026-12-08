@@ -20,6 +20,8 @@ mod ssh;
 mod topology;
 #[cfg(unix)]
 mod tray;
+#[cfg(unix)]
+mod clevos_tray;
 mod vercel;
 
 use anyhow::{anyhow, Context, Result};
@@ -189,6 +191,16 @@ enum Commands {
     /// Install login daemon (systemd --user or Windows Startup).
     #[command(name = "install-service")]
     InstallService,
+    /// ClevOS StatusNotifier tray (hook-driven menu; replaces Fleet UI tray).
+    #[command(name = "clevos-tray")]
+    ClevosTray {
+        /// Shell URL opened by menu actions (default https://clevos.app/).
+        #[arg(long, default_value = "https://clevos.app/")]
+        url: String,
+    },
+    /// Install/enable the ClevOS tray user service (and disable legacy Fleet tray).
+    #[command(name = "install-clevos-tray")]
+    InstallClevosTray,
     /// Brain subcommands (disabled stub — prints disabled).
     Brain {
         #[command(subcommand)]
@@ -421,7 +433,130 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::InstallService => install_service(&cfg),
+        Commands::ClevosTray { url } => {
+            #[cfg(unix)]
+            {
+                crate::clevos_tray::run(url).await
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = url;
+                Err(anyhow!("clevos-tray is Linux/macOS StatusNotifier only"))
+            }
+        }
+        Commands::InstallClevosTray => install_clevos_tray(),
         Commands::Brain { cmd } => cmd_brain(cmd).await,
+    }
+}
+
+/// Install ClevOS tray user service; strip legacy Fleet UI tray/autostart.
+fn install_clevos_tray() -> Result<()> {
+    #[cfg(not(unix))]
+    {
+        return Err(anyhow!("install-clevos-tray is Unix only"));
+    }
+    #[cfg(unix)]
+    {
+        let exe = std::env::current_exe()?;
+        let home = dirs::home_dir().ok_or_else(|| anyhow!("no home dir"))?;
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(&bin)?;
+        let dest = bin.join("relay-ops");
+        if exe != dest {
+            fs::copy(&exe, &dest).with_context(|| format!("copy to {}", dest.display()))?;
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
+        }
+        // Symlink friendly name
+        let tray_link = bin.join("clevos-tray");
+        let _ = fs::remove_file(&tray_link);
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(&dest, &tray_link);
+        }
+
+        let unit_dir = dirs::config_dir()
+            .ok_or_else(|| anyhow!("no config dir"))?
+            .join("systemd/user");
+        fs::create_dir_all(&unit_dir)?;
+        let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
+        let xauth = std::env::var("XAUTHORITY").unwrap_or_default();
+        let url = std::env::var("CLEVOS_URL").unwrap_or_else(|_| "https://clevos.app/".into());
+        let hook = std::env::var("CLEVOS_TRAY_MENU_HOOK").unwrap_or_else(|_| {
+            "/home/ari/dev/relay/clevos/tips/clevos-home/hooks/client/tray-menu.mjs".into()
+        });
+        let mut env_lines = format!(
+            "Environment=DISPLAY={display}\nEnvironment=CLEVOS_URL={url}\nEnvironment=CLEVOS_TRAY_MENU_HOOK={hook}\nEnvironment=RELAY_OPS_URL=http://127.0.0.1:7780\n"
+        );
+        if !xauth.is_empty() {
+            env_lines.push_str(&format!("Environment=XAUTHORITY={xauth}\n"));
+        }
+        // Optional MCP bearer for admin tray tools (never commit secrets).
+        if let Ok(tok) = std::env::var("CLEVOS_MCP_BEARER") {
+            if !tok.is_empty() {
+                env_lines.push_str("Environment=CLEVOS_MCP_BEARER=");
+                // systemd Environment= cannot safely embed all chars — use env file instead
+                let _ = tok;
+            }
+        }
+        let env_file = dirs::config_dir()
+            .unwrap()
+            .join("clevos-tray.env");
+        let mut env_body = String::new();
+        if let Ok(tok) = std::env::var("CLEVOS_MCP_BEARER") {
+            if !tok.is_empty() {
+                env_body.push_str(&format!("CLEVOS_MCP_BEARER={tok}\n"));
+            }
+        }
+        if let Ok(tok) = std::env::var("CLEVERTREE_MCP_WRITE_TOKEN") {
+            if !tok.is_empty() && !env_body.contains("CLEVOS_MCP_BEARER=") {
+                env_body.push_str(&format!("CLEVOS_MCP_BEARER={tok}\n"));
+            }
+        }
+        if !env_body.is_empty() {
+            fs::write(&env_file, &env_body)?;
+            env_lines.push_str(&format!("EnvironmentFile={}\n", env_file.display()));
+        }
+
+        let unit = unit_dir.join("clevos-tray.service");
+        let body = format!(
+            "[Unit]\nDescription=ClevOS tray (hook-driven fleet/inbox menu)\nAfter=graphical-session.target network-online.target\nWants=relay-ops.service\n\n[Service]\nWorkingDirectory={wd}\n{env}ExecStart={dest} clevos-tray --url {url}\nRestart=always\nRestartSec=3\nKillMode=process\n\n[Install]\nWantedBy=default.target\n",
+            wd = home.display(),
+            env = env_lines,
+            dest = dest.display(),
+            url = url,
+        );
+        fs::write(&unit, body)?;
+
+        // Drop legacy Fleet UI tray/autostart; keep relay-ops API service.
+        let autostart = dirs::config_dir()
+            .unwrap()
+            .join("autostart/relay-ops.desktop");
+        let _ = fs::remove_file(&autostart);
+        // Ensure relay-ops serve has no tray
+        let drop_in = unit_dir.join("relay-ops.service.d");
+        fs::create_dir_all(&drop_in)?;
+        fs::write(
+            drop_in.join("40-no-tray.conf"),
+            "[Service]\nEnvironment=RELAY_OPS_TRAY=0\n",
+        )?;
+
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status();
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "enable", "--now", "clevos-tray.service"])
+            .status();
+        // Restart API service so old tray drops (RELAY_OPS_TRAY=0).
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "restart", "relay-ops.service"])
+            .status();
+
+        println!("installed clevos-tray.service");
+        println!("  hook:  {hook}");
+        println!("  cache: ~/.cache/clevos/tray-menu.json");
+        println!("  API:   relay-ops.service (tray off, UI retired)");
+        Ok(())
     }
 }
 
@@ -521,8 +656,20 @@ async fn cmd_serve(cfg: &OpsConfig, bind: Option<String>) -> Result<()> {
     let url = gitlab_url(cfg)?;
     let bind = bind.unwrap_or_else(|| cfg.bind_addr());
     let (fleet, source) = gitlab::load_topology(cfg, &url).await?;
+    // Fleet HTML + tray retired — ClevOS tray owns the StatusNotifier menu.
+    // Opt back in with RELAY_OPS_TRAY=1 (development only).
     #[cfg(unix)]
-    let tray_tx = Some(crate::tray::spawn_with_updates(format!("http://{bind}")));
+    let tray_tx = {
+        let enable = std::env::var("RELAY_OPS_TRAY")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false);
+        if enable {
+            Some(crate::tray::spawn_with_updates(format!("http://{bind}")))
+        } else {
+            tracing::info!("relay-ops tray disabled (use ClevOS tray; RELAY_OPS_TRAY=1 to restore)");
+            None
+        }
+    };
     let (mesh_log, mesh_rx) = mesh_log::MeshLog::new(mesh_log::env_creds());
     let app = App {
         mesh_log: mesh_log.clone(),

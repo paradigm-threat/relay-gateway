@@ -16,7 +16,7 @@
 
 **Live fleet:** `pub1.relaygateway.net` (publisher) + `mesh1.relaygateway.net` + `mesh2.relaygateway.net` — see [`ops/fleet.json`](../ops/fleet.json).
 
-**Product vocabulary:** **light mesh node** (default server) = `role: mesh`; **publisher full node** = `role: publisher`. Orientation + capability matrix: [`../../relay-os/docs/PROFILE_GATEWAY.md`](../../relay-os/docs/PROFILE_GATEWAY.md). Port matrix: [`../../relay-os/docs/SERVER_PORTS.md`](../../relay-os/docs/SERVER_PORTS.md).
+**Product vocabulary:** **light mesh node** (default server) = `role: mesh`; **publisher full node** = `role: publisher`. Orientation + capability matrix: [`../../clevos/docs/PROFILE_GATEWAY.md`](../../clevos/docs/PROFILE_GATEWAY.md). Port matrix: [`../../clevos/docs/SERVER_PORTS.md`](../../clevos/docs/SERVER_PORTS.md).
 
 **Linode sizes (2026-12-01):** **pub1** `g6-standard-2` (4 GB, us-iad); **mesh1** / **mesh2** `g6-nanode-1` (1 GB, us-ord / sg-sin-2). Edges are lightweight chat/git proxies (Nanode test); publisher holds Ergo + SSR bake at 4 GB (~$34/mo fleet).
 

@@ -1,20 +1,22 @@
 # Relay ops (`relay-ops`)
 
-Linode-first fleet **CLI + local UI** (no Spot reclaim, no brain scenarios). Topology: [`ops/fleet.json`](../ops/fleet.json) (`schema: relay.ops.fleet.v1`). Credit burn calendar: [`ops/CREDIT_BURN.md`](../ops/CREDIT_BURN.md).
+Linode-first fleet **CLI + API** (no Spot reclaim, no brain scenarios). Topology: [`ops/fleet.json`](../ops/fleet.json) (`schema: relay.ops.fleet.v1`). Credit burn calendar: [`ops/CREDIT_BURN.md`](../ops/CREDIT_BURN.md).
 
 `./scripts/relay-fleet.sh` remains a thin wrapper around `relay-ops`.
+
+**Operator UI:** **ClevOS** (Fleet hook) — not `ui.html` (retired, `GET /` → 410). Real-time mesh log = IRC **`#relay`** (all pub/mesh nodes). Mutate APIs remain under `/api/*` for MCP.
 
 ## Product shape
 
 | Concern | Tool |
 |---------|------|
-| Observe nodes | `relay-ops serve` → `http://127.0.0.1:7780` |
-| Tip / catalog lag | UI **Synchronize** / `relay-ops sync` |
-| SearchStore lag | UI **Warm indexes** (escape hatch); gateway should warm on every accepted tip |
+| Observe nodes | ClevOS Fleet + MCP `fleet_snapshot` / `mesh_log` (IRC `#relay`); API `GET /api/snapshot` on `:7780` |
+| Tip / catalog lag | IRC `irc_resync` / `POST /api/irc/resync` (default); SSH `sync` only with `RELAY_OPS_ALLOW_SSH=1` |
+| SearchStore lag | MCP / job warm indexes (escape hatch); gateway should warm on every accepted tip |
 | DNS | `point-dns`, `fleet-dns` (Vercel); **fleet A = publisher only** (`fleetDns: true`) |
-| Redeploy | `update` / Repair button → Linode seed redeploy |
+| Redeploy | `update` / repair API → Linode seed redeploy (SSH gated) |
 
-**Not included:** Spot reclaim, brain Approve/Decline, scenario YAML.
+**Not included:** Spot reclaim, brain Approve/Decline, scenario YAML, parallel HTTP log SoT.
 
 ## Topology roles
 
@@ -48,8 +50,8 @@ Fetch order for topology: GitLab `ops/fleet.json` → local checkout → env pee
 | Command | Notes |
 |---------|--------|
 | `hosts` / `status` / `health` / `ssl` | Observer probes |
-| `serve` | Thin UI `:7780` |
-| `sync` | Catalog ensure-bare + peer fetch |
+| `serve` | API `:7780` (Fleet HTML retired; MCP + ClevOS) |
+| `sync` | Catalog ensure-bare + peer fetch (SSH; needs `RELAY_OPS_ALLOW_SSH=1` via API) |
 | `update` / `deploy-all` | Pack + Linode redeploy seed |
 | `features-set` | Reconfigure optional features; **Piper TTS on by default** (`--piper 0` to disable) |
 | `index-warm` (via UI job) | POST `/api/index/warm` |
@@ -74,7 +76,7 @@ Manual warm remains an escape hatch only.
 
 See [`ops/CREDIT_BURN.md`](../ops/CREDIT_BURN.md) + [`ops/credit_burn.json`](../ops/credit_burn.json): pub1 8 GB us-iad + mesh1/mesh2 4 GB.
 
-Fleet UI shows **credit runway** and **warnings** (down meshes, ghost peers still in `RELAY_MASTER_PEER_LIST`, index pending/errors). Before destroying meshes:
+ClevOS Fleet / MCP snapshot shows **credit runway** and **warnings** (down meshes, ghost peers still in `RELAY_MASTER_PEER_LIST`, index pending/errors). Before destroying meshes:
 
 ```bash
 ./scripts/relay-scale-down-check.sh          # writes ops/scale-down-last-check.log

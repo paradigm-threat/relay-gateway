@@ -2,7 +2,7 @@
 
 Ergo + per-node **irc-agent** are the preferred **control-plane signal bus**. HTTP **`POST /hooks/peer`** remains a **legacy fallback** when `RELAY_IRC_MESH` is off. Product chat rooms share the same Ergo network (separate channels); see [`RELAY_CHAT.md`](RELAY_CHAT.md).
 
-**Server roles:** publisher = Ergo hub; light mesh = `--edge-only` → hub. Product doc: [`../../relay-os/docs/PROFILE_GATEWAY.md`](../../relay-os/docs/PROFILE_GATEWAY.md) · ports: [`../../relay-os/docs/SERVER_PORTS.md`](../../relay-os/docs/SERVER_PORTS.md).
+**Server roles:** publisher = Ergo hub; light mesh = `--edge-only` → hub. Product doc: [`../../clevos/docs/PROFILE_GATEWAY.md`](../../clevos/docs/PROFILE_GATEWAY.md) · ports: [`../../clevos/docs/SERVER_PORTS.md`](../../clevos/docs/SERVER_PORTS.md).
 
 ## Architecture
 
@@ -92,4 +92,4 @@ See [`MAIL_INBOUND.md`](./MAIL_INBOUND.md) § IRC DM and § Fleet UI Chat embed.
 
 ## clevos / LAN defaults (Phase 10)
 
-For home/LAN server profiles, `relay-os/scripts/enable-fleet-mesh.sh` writes `RELAY_IRC_MESH=1`, channel `#relay`, local `RELAY_IRC_MESH_ADDR=127.0.0.1:6667`, and `RELAY_INFERENCE_CACHE=1` / `RELAY_SI_CACHE=1` (SI fleet arm + durable store). Optional `RELAY_SI_CACHE_PEERS` lists peer HTTP bases. Gateway also accepts aliases `RELAY_IRC_ENABLED` and `RELAY_FLEET_CHANNEL`. Credentials still come from `RELAY_IRC_ACCOUNT` / `RELAY_IRC_PASSWORD` (or `/opt/relay/irc-mesh.env`).
+For home/LAN server profiles, `clevos/scripts/enable-fleet-mesh.sh` writes `RELAY_IRC_MESH=1`, channel `#relay`, local `RELAY_IRC_MESH_ADDR=127.0.0.1:6667`, and `RELAY_INFERENCE_CACHE=1` / `RELAY_SI_CACHE=1` (SI fleet arm + durable store). Optional `RELAY_SI_CACHE_PEERS` lists peer HTTP bases. Gateway also accepts aliases `RELAY_IRC_ENABLED` and `RELAY_FLEET_CHANNEL`. Credentials still come from `RELAY_IRC_ACCOUNT` / `RELAY_IRC_PASSWORD` (or `/opt/relay/irc-mesh.env`).

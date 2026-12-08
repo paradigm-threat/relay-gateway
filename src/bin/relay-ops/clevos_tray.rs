@@ -12,9 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// ClevOS brand mark (A-M01) — not the legacy Relay glyph.
-const CLEVOS_ICON_PNG: &[u8] = include_bytes!("../../../media/clevos-mark-dark-192.png");
-const TRAY_SIZES: [u32; 2] = [32, 48];
+/// ClevOS brand mark (A-M01) — 512² source, cropped tight for StatusNotifier.
+const CLEVOS_ICON_PNG: &[u8] = include_bytes!("../../../media/clevos-mark-dark-512.png");
+/// Panel hosts pick among these ARGB pixmaps; include 22/24 for GNOME, 64 for HiDPI.
+const TRAY_SIZES: [u32; 5] = [22, 24, 32, 48, 64];
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct MenuDoc {
@@ -455,7 +456,7 @@ fn resolve_hook() -> PathBuf {
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     for c in [
-        PathBuf::from("/home/ari/dev/relay/relay-os/tips/clevos-home/hooks/client/tray-menu.mjs"),
+        PathBuf::from("/home/ari/dev/relay/clevos/tips/clevos-home/hooks/client/tray-menu.mjs"),
         home.join(".clevos/home/hooks/client/tray-menu.mjs"),
         home.join(".local/share/clevos/hooks/tray-menu.mjs"),
     ] {
@@ -463,7 +464,7 @@ fn resolve_hook() -> PathBuf {
             return c;
         }
     }
-    PathBuf::from("/home/ari/dev/relay/relay-os/tips/clevos-home/hooks/client/tray-menu.mjs")
+    PathBuf::from("/home/ari/dev/relay/clevos/tips/clevos-home/hooks/client/tray-menu.mjs")
 }
 
 fn resolve_cache() -> PathBuf {
@@ -710,21 +711,59 @@ fn clevos_icon_dir() -> Option<PathBuf> {
 fn source_clevos_rgba() -> &'static image::RgbaImage {
     static SRC: OnceLock<image::RgbaImage> = OnceLock::new();
     SRC.get_or_init(|| {
-        image::load_from_memory(CLEVOS_ICON_PNG)
-            .expect("media/clevos-mark-dark-192.png")
-            .to_rgba8()
+        let mut img = image::load_from_memory(CLEVOS_ICON_PNG)
+            .expect("media/clevos-mark-dark-512.png")
+            .to_rgba8();
+        // Mark assets ship on solid black — punch to alpha, then crop padding so
+        // the glyph fills the StatusNotifier slot at normal panel size.
+        punch_near_black(&mut img);
+        crop_to_opaque(&img)
     })
+}
+
+fn punch_near_black(img: &mut image::RgbaImage) {
+    for p in img.pixels_mut() {
+        let [r, g, b, a] = p.0;
+        if a > 0 && r < 28 && g < 28 && b < 28 {
+            p.0 = [0, 0, 0, 0];
+        }
+    }
+}
+
+fn crop_to_opaque(img: &image::RgbaImage) -> image::RgbaImage {
+    let mut min_x = img.width();
+    let mut min_y = img.height();
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    for (x, y, p) in img.enumerate_pixels() {
+        if p.0[3] > 40 {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    if max_x <= min_x || max_y <= min_y {
+        return img.clone();
+    }
+    // Tiny pad only — tray icons need the glyph to read at ~panel icon size.
+    let pad = ((max_x - min_x).max(max_y - min_y) / 32).max(2);
+    let x0 = min_x.saturating_sub(pad);
+    let y0 = min_y.saturating_sub(pad);
+    let x1 = (max_x + pad + 1).min(img.width());
+    let y1 = (max_y + pad + 1).min(img.height());
+    image::imageops::crop_imm(img, x0, y0, x1 - x0, y1 - y0).to_image()
 }
 
 fn scaled_clevos(n: u32, error: bool, inbox: bool) -> image::RgbaImage {
     let src = source_clevos_rgba();
     let (w, h) = src.dimensions();
-    let inner = (n * 7 / 8).max(1);
+    // Fill almost the full tray slot (was 7/8 of an already-padded mark → tiny).
+    let inner = (n * 15 / 16).max(1);
     let scale = inner as f32 / w.max(h) as f32;
     let nw = ((w as f32 * scale).round() as u32).clamp(1, n);
     let nh = ((h as f32 * scale).round() as u32).clamp(1, n);
     let resized = image::imageops::resize(src, nw, nh, image::imageops::FilterType::Lanczos3);
-    // Transparent panel so the ClevOS mark sits cleanly in the StatusNotifier tray.
     let mut img = image::RgbaImage::from_pixel(n, n, image::Rgba([0, 0, 0, 0]));
     let ox = i64::from((n - nw) / 2);
     let oy = i64::from((n - nh) / 2);
@@ -789,15 +828,22 @@ fn ensure_clevos_icon_files(error: bool, inbox: bool) -> (String, String) {
     let _ = std::fs::create_dir_all(&dir);
     let normal = dir.join("tray.png");
     let attention = dir.join("tray-attention.png");
-    let _ = scaled_clevos(64, error, inbox).save(&normal);
-    let _ = scaled_clevos(64, error, inbox).save(&attention);
+    // Path-based IconName hosts: use a large, cropped glyph PNG.
+    let _ = scaled_clevos(128, error, inbox).save(&normal);
+    let _ = scaled_clevos(128, error, inbox).save(&attention);
     // Also publish theme name `clevos` for hosts that prefer icon_name.
     if let Some(home) = dirs::home_dir() {
-        for size in [32u32, 48, 64, 128] {
+        for size in [22u32, 24, 32, 48, 64, 128, 256] {
             let idir = home.join(format!(".local/share/icons/hicolor/{size}x{size}/apps"));
             let _ = std::fs::create_dir_all(&idir);
             let _ = scaled_clevos(size, false, false).save(idir.join("clevos.png"));
         }
+        let _ = Command::new("gtk-update-icon-cache")
+            .args(["-f", "-t"])
+            .arg(home.join(".local/share/icons/hicolor"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
     let path_str = |p: &Path| {
         if p.is_file() {

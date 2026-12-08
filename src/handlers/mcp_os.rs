@@ -1,7 +1,7 @@
 //! Streamable HTTP MCP for manage-my-OS (`/api/mcp/clevos-os`).
 //!
 //! Same tools for onboard SI agent and user/console clients.
-//! See `relay-os/docs/SI_OS_MCP.md`.
+//! See `clevos/docs/SI_OS_MCP.md`.
 
 use crate::inference_cache::{self, store};
 use axum::{

@@ -8,7 +8,7 @@ use crate::topology::FleetFile;
 use crate::vercel::Vercel;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -367,8 +367,8 @@ pub async fn serve(app: App, bind: &str) -> anyhow::Result<()> {
         }
     });
     let router = Router::new()
-        .route("/", get(ui))
-        .route("/chat-embed.html", get(chat_embed))
+        .route("/", get(ui_retired))
+        .route("/chat-embed.html", get(chat_embed_retired))
         .route("/icon.png", get(icon_png))
         .route("/favicon.png", get(favicon_png))
         .route("/favicon.ico", get(favicon_png))
@@ -392,17 +392,40 @@ pub async fn serve(app: App, bind: &str) -> anyhow::Result<()> {
         .route("/api/mcp-auth", get(mcp_auth_proxy))
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    tracing::info!("relay-ops UI http://{bind}");
+    tracing::info!("relay-ops API http://{bind} (Fleet HTML retired — use ClevOS + IRC #relay)");
     axum::serve(listener, router).await?;
     Ok(())
 }
 
-async fn ui() -> Html<&'static str> {
-    Html(include_str!("ui.html"))
+/// Fleet HTML UI retired — ClevOS desktop + IRC `#relay` are the operator surfaces.
+async fn ui_retired() -> impl IntoResponse {
+    (
+        StatusCode::GONE,
+        [("content-type", "text/html; charset=utf-8")],
+        concat!(
+            "<!doctype html><meta charset=utf-8><title>Fleet UI retired</title>",
+            "<body style=\"font:16px system-ui;max-width:40rem;margin:2rem auto;padding:0 1rem\">",
+            "<h1>Fleet UI retired</h1>",
+            "<p>Operator UI is <strong>ClevOS</strong>. Real-time mesh log is IRC ",
+            "<code>#relay</code> (all pub/mesh nodes). Mutate APIs remain under ",
+            "<code>/api/*</code> for MCP.</p>",
+            "<p>Open <a href=\"https://clevos.app/\">clevos.app</a> · join ",
+            "<code>#relay</code> in Chat.</p></body>"
+        ),
+    )
 }
 
-async fn chat_embed() -> Html<&'static str> {
-    Html(include_str!("chat_embed.html"))
+async fn chat_embed_retired() -> impl IntoResponse {
+    (
+        StatusCode::GONE,
+        [("content-type", "text/html; charset=utf-8")],
+        concat!(
+            "<!doctype html><meta charset=utf-8><title>Embed retired</title>",
+            "<body style=\"font:14px system-ui;padding:1rem\">",
+            "<p>Chat embed retired. Mount Clevertree room on <code>#relay</code> in ClevOS.</p>",
+            "</body>"
+        ),
+    )
 }
 
 async fn icon_png() -> impl IntoResponse {
@@ -678,6 +701,12 @@ async fn point_dns(State(app): State<App>, Json(body): Json<FqdnIp>) -> impl Int
 }
 
 async fn repair_job(State(app): State<App>, Json(body): Json<FqdnIp>) -> impl IntoResponse {
+    if !ssh_ops_allowed() {
+        return (
+            StatusCode::FORBIDDEN,
+            "SSH ops disabled — set RELAY_OPS_ALLOW_SSH=1 (dev) or use IRC irc_resync".to_string(),
+        );
+    }
     // Repair = Linode seed redeploy (`update` job).
     if !Inventory::collect(&app.cfg).admin_ready {
         return (StatusCode::BAD_REQUEST, "needs ssh + identity".to_string());
@@ -723,9 +752,41 @@ struct JobReq {
     dry_run: Option<bool>,
 }
 
+/// SSH-backed job kinds — development-only unless `RELAY_OPS_ALLOW_SSH=1`.
+fn ssh_job_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "ssh-check"
+            | "sync"
+            | "ensure-bare"
+            | "repair"
+            | "update"
+            | "fix-repo-ownership"
+            | "known-hosts-reset"
+            | "install-deploy-key"
+            | "peer-fetch"
+    )
+}
+
+fn ssh_ops_allowed() -> bool {
+    matches!(
+        std::env::var("RELAY_OPS_ALLOW_SSH")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
 async fn job(State(app): State<App>, Json(body): Json<JobReq>) -> impl IntoResponse {
     let inv = Inventory::collect(&app.cfg);
     let kind = body.kind.as_str();
+    if ssh_job_kind(kind) && !ssh_ops_allowed() {
+        return (
+            StatusCode::FORBIDDEN,
+            "SSH ops disabled in production — use IRC irc_resync / #relay (set RELAY_OPS_ALLOW_SSH=1 for development)".to_string(),
+        );
+    }
     let needs_admin = !matches!(kind, "health" | "ssl" | "hosts");
     if needs_admin && !inv.admin_ready {
         return (StatusCode::BAD_REQUEST, "needs ssh + identity".to_string());
@@ -948,6 +1009,12 @@ async fn job(State(app): State<App>, Json(body): Json<JobReq>) -> impl IntoRespo
 }
 
 async fn known_hosts(State(app): State<App>, Json(body): Json<FqdnIp>) -> impl IntoResponse {
+    if !ssh_ops_allowed() {
+        return (
+            StatusCode::FORBIDDEN,
+            "SSH ops disabled — set RELAY_OPS_ALLOW_SSH=1 (dev) or use IRC #relay".to_string(),
+        );
+    }
     if !Inventory::collect(&app.cfg).admin_ready {
         return (StatusCode::BAD_REQUEST, "needs ssh + identity".to_string());
     }

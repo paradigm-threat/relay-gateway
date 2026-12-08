@@ -1,8 +1,8 @@
 //! Optional ops-bus emit to the local Flashback/Relay IRC agent (`POST /emit`).
 //!
 //! Enable with **`RELAY_IRC_EVENTS=1`**. The agent (nick = short hostname) publishes
-//! into Ergo channels such as `#logs` / `#relay`. Does not replace peer tip notify
-//! or `relay-ops` probe — IRC is a human + low-rate pubsub plane only.
+//! into the sole realtime ops channel `#relay` (all pub/mesh nodes). Does not replace
+//! peer tip notify or `relay-ops` probe — IRC is the human + low-rate pubsub plane.
 
 use std::time::Duration;
 
@@ -107,29 +107,10 @@ pub fn spawn_emit_mesh_event(
     spawn_emit(&ch, "warn", "mesh", &text);
 }
 
-/// Short repo → ops log channel (`#logs-fb`, `#logs-ct`, …). See docs/RELAY_CHAT.md.
-pub fn repo_logs_channel(repo: &str) -> String {
-    let r = repo.trim().to_ascii_lowercase();
-    let prefix: String = match r.as_str() {
-        "fan-edits" => "fb".into(),
-        "clevertree-site" => "ct".into(),
-        "paradigm-threat-files" => "pt".into(),
-        "paradigm-threat-timeline" => "ptt".into(),
-        "relay-master" => "rm".into(),
-        "relay-web-assets" => "rwa".into(),
-        other => {
-            let mut s: String = other
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric())
-                .take(6)
-                .collect();
-            if s.len() < 2 {
-                s = "repo".into();
-            }
-            s
-        }
-    };
-    format!("#logs-{prefix}")
+/// Ops log channel for repo-tagged lines — always `#relay` (IRC-only mesh log SoT).
+/// Retained for call-site compatibility; per-repo `#logs-*` channels are retired.
+pub fn repo_logs_channel(_repo: &str) -> String {
+    "#relay".into()
 }
 
 /// Tip apply announcement (successful peer fetch that moved the tip).
@@ -144,13 +125,13 @@ pub fn spawn_emit_tip_apply(repo: &str, branch: &str, sha: &str, node_fqdn: Opti
     spawn_emit("#relay", "info", "peer_hook", &text);
 }
 
-/// Park TLS Caddyfile rewrite notice (warn → `#logs`; info no longer fills chat history).
+/// Park TLS Caddyfile rewrite notice → `#relay` (sole realtime ops log channel).
 pub fn spawn_emit_park_rewrite(host_count: usize) {
     if !irc_events_enabled() {
         return;
     }
     let text = format!("park Caddyfile regenerated ({host_count} hosts)");
-    spawn_emit("#logs", "warn", "park_tls", &text);
+    spawn_emit("#relay", "warn", "park_tls", &text);
 }
 
 #[cfg(test)]
@@ -164,9 +145,9 @@ mod tests {
     }
 
     #[test]
-    fn repo_logs_channel_prefixes() {
-        assert_eq!(repo_logs_channel("fan-edits"), "#logs-fb");
-        assert_eq!(repo_logs_channel("clevertree-site"), "#logs-ct");
-        assert_eq!(repo_logs_channel("paradigm-threat-files"), "#logs-pt");
+    fn repo_logs_channel_is_relay() {
+        assert_eq!(repo_logs_channel("fan-edits"), "#relay");
+        assert_eq!(repo_logs_channel("clevertree-site"), "#relay");
+        assert_eq!(repo_logs_channel("paradigm-threat-files"), "#relay");
     }
 }

@@ -641,9 +641,15 @@ function autoSyncReconcile() {
             autoSyncLog(`${n.fqdn}: job #${j.id} FAILED — ${info.summary}`);
             continue;
           }
+          // Missing-bare-only failures: keep retrying sync (ensure-bare path) but surface cause.
+          const missingOnly = (n.missing_repos || []).length && !(n.drift || []).length;
+          if (missingOnly) {
+            st.lastFailure = `missing bare: ${(n.missing_repos || []).join(', ')}`;
+          } else {
+            st.lastFailure = info.summary;
+          }
           st.fails += 1;
-          st.lastFailure = info.summary;
-          autoSyncLog(`${n.fqdn}: job #${j.id} FAILED (${info.summary}) [${st.fails}/${AUTO_SYNC_MAX_FAILS}]`);
+          autoSyncLog(`${n.fqdn}: job #${j.id} FAILED (${st.lastFailure}) [${st.fails}/${AUTO_SYNC_MAX_FAILS}]`);
           if (st.fails >= AUTO_SYNC_MAX_FAILS) {
             st.givenUp = true;
             st.deadline = null;
@@ -657,6 +663,14 @@ function autoSyncReconcile() {
           st.deferProbeEval = true; // evaluate after next refresh load, not this pass
           autoSyncLog(`${n.fqdn}: job #${j.id} OK — refreshing tip probe`);
         }
+      } else if (!j && !runningFor(n.fqdn)) {
+        // Job dropped from snapshot with no running marker — clear stuck "Sync in progress…".
+        st.inFlight = false;
+        st.awaitingResult = false;
+        st.pendingProbe = true;
+        st.deferProbeEval = true;
+        autoSyncLog(`${n.fqdn}: job #${st.lastJobId} left snapshot — re-probe`);
+        st.lastJobId = null;
       }
     } else if (st.awaitingResult && st.inFlight && !runningFor(n.fqdn)) {
       // Job id unknown but no longer running — re-probe path.
@@ -772,6 +786,8 @@ function render() {
     if (va['fix-repo-ownership']) acts.push(btn('Fix ownership', () => job('fix-repo-ownership', n.fqdn), busy));
     const rec = n.recommendation?.message || '';
     const pendingRepos = (n.index_pending_repos||[]).join(', ');
+    const missingRepos = (n.missing_repos||[]).join(', ');
+    const driftRepos = (n.drift||[]).map(d => `${d.repo}@${d.branch}`).join(', ');
     const idxErr = (n.index_errors||[]).join('; ');
     const peers = (n.configured_peers||[]).join(', ');
     const badPeers = (n.unreachable_peers||[]).join(', ');
@@ -783,11 +799,14 @@ function render() {
         ${role ? `<span class="pill">${role}${n.fleet_dns?' · fleetDns':''}</span>` : ''}
         ${pill(n.sync_ok, n.sync_ok?'sync':'out of sync')}
         ${pill(n.index_ok, n.index_ok?'index':'index stale')}
+        ${missingRepos ? pill(false, 'missing '+(n.missing_repos||[]).length, 'warn') : ''}
         ${pendingRepos ? pill(false, 'warming', 'warn') : ''}
         ${busy ? pill(false, 'job running', 'warn') : ''}
       </div>
       <div class="muted">DNS ${(n.dns||[]).join(', ')||'—'} · 443 ${n.tcp443?'open':'closed'} · git ${n.tcp_git?'open':'closed'}</div>
       ${peers ? `<div class="muted">peers ${peers}${badPeers ? ` · unreachable ${badPeers}` : ''}</div>` : ''}
+      ${missingRepos ? `<div class="err">missing bare: ${esc(missingRepos)}</div>` : ''}
+      ${driftRepos ? `<div class="muted">tip drift: ${esc(driftRepos)}</div>` : ''}
       ${pendingRepos ? `<div class="muted">index pending: ${pendingRepos}</div>` : ''}
       ${idxErr ? `<div class="err">index error: ${idxErr}</div>` : ''}
       ${rec ? `<div style="margin-top:6px">${rec}</div>` : ''}

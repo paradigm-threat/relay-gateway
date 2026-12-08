@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CI-safe dual-root curation smoke (temp overlay + temp Desktop; scheduler off).
-# Does not require a relay-os checkout. Expects gateway binary at RELAY_GW
+# Does not require a clevos checkout. Expects gateway binary at RELAY_GW
 # or ./target/release|debug/relay-gateway.
 set -euo pipefail
 

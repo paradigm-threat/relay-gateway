@@ -124,26 +124,36 @@ if [[ -n "$PEER" && -d "$DATA" ]]; then
   echo "peer-fetch from $PEER"
   shopt -s nullglob
   # Catalog-missing repos: create empty bare then fill from peer (no GitLab needed).
+  # Prefer the union of local authorized_repos AND the peer's on-disk repos so a
+  # publisher-seeded slug (e.g. clevos-music) is ensured even when this node's
+  # /api/config authorized list has not caught up yet.
   if [[ "$SKIP_CATALOG" != "1" ]] && command -v curl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
     AUTH_JSON=$(curl -fsS -m 30 -X POST http://127.0.0.1:8080/api/config 2>/dev/null </dev/null || true)
-    if [[ -n "${AUTH_JSON:-}" ]]; then
-      while IFS= read -r name; do
-        [[ -z "$name" ]] && continue
-        bare="$DATA/${name}.git"
-        if [[ ! -d "$bare" ]]; then
-          echo "ensure-bare $name (in catalog, missing locally)"
-          curl -fsS -m 60 -X POST "http://127.0.0.1:8080/api/git/ensure-bare/${name}" </dev/null \
-            || echo "WARN ensure-bare $name failed"
-        fi
-      done < <(printf '%s' "$AUTH_JSON" | python3 -c 'import json,sys
-try:
-  d=json.load(sys.stdin)
-  for n in (d.get("authorized_repos") or []):
-    if isinstance(n, str) and n.strip():
-      print(n.strip())
-except Exception:
-  pass')
-    fi
+    PEER_JSON=$(curl -fsS -m 30 -X POST "http://${PEER}:8080/api/config" 2>/dev/null </dev/null || true)
+    NAMES=$(python3 -c 'import json,sys
+names=[]
+def add(raw):
+  if not raw: return
+  try:
+    d=json.loads(raw)
+  except Exception:
+    return
+  for key in ("authorized_repos", "repos"):
+    for n in (d.get(key) or []):
+      if isinstance(n, str) and n.strip() and n.strip() not in names:
+        names.append(n.strip())
+add(sys.argv[1]); add(sys.argv[2])
+print("\n".join(names))
+' "${AUTH_JSON:-}" "${PEER_JSON:-}" 2>/dev/null || true)
+    while IFS= read -r name; do
+      [[ -z "$name" ]] && continue
+      bare="$DATA/${name}.git"
+      if [[ ! -d "$bare" ]]; then
+        echo "ensure-bare $name (in catalog/peer, missing locally)"
+        curl -fsS -m 60 -X POST "http://127.0.0.1:8080/api/git/ensure-bare/${name}" </dev/null \
+          || echo "WARN ensure-bare $name failed"
+      fi
+    done <<<"$NAMES"
   fi
   # No --prune: a branch only this node has is reported (local_only), never deleted.
   for bare in "$DATA"/*.git; do

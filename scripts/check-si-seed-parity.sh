@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compare gateway embed seed to optional relay-os canonical copy.
+# Compare gateway embed seed to optional clevos canonical copy.
 # Skip (exit 0) when the sibling/os seed is absent; fail only on hash mismatch.
 set -euo pipefail
 
@@ -13,8 +13,8 @@ resolve_os_seed() {
     return
   fi
   local candidates=(
-    "$GW_ROOT/../relay-os/si-cache/si_routine_seed.json"
-    "$GW_ROOT/../../relay/relay-os/si-cache/si_routine_seed.json"
+    "$GW_ROOT/../clevos/si-cache/si_routine_seed.json"
+    "$GW_ROOT/../../relay/clevos/si-cache/si_routine_seed.json"
   )
   local c
   for c in "${candidates[@]}"; do
@@ -32,7 +32,7 @@ if [[ ! -f "$EMBED" ]]; then
 fi
 
 if ! OS_SEED="$(resolve_os_seed)"; then
-  echo "SKIP: relay-os si_routine_seed.json not found (set RELAY_OS_SI_SEED to enforce)"
+  echo "SKIP: clevos si_routine_seed.json not found (set RELAY_OS_SI_SEED to enforce)"
   exit 0
 fi
 
@@ -52,8 +52,8 @@ echo "os:    $OS_SEED"
 echo "  sha256=$H_OS"
 
 if [[ "$H_EMBED" != "$H_OS" ]]; then
-  echo "FAIL: SI seed hash drift between gateway embed and relay-os canonical" >&2
-  echo "Copy relay-os/si-cache/si_routine_seed.json → relay-gateway/src/si_routine_seed.json before release." >&2
+  echo "FAIL: SI seed hash drift between gateway embed and clevos canonical" >&2
+  echo "Copy clevos/si-cache/si_routine_seed.json → relay-gateway/src/si_routine_seed.json before release." >&2
   exit 1
 fi
 
