@@ -8,6 +8,7 @@ use serde::Deserialize;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -64,6 +65,9 @@ pub struct ClevosTray {
     cache: Cache,
     icon_path: String,
     attention_icon_path: String,
+    /// Debounce left-click → single (windowed) vs double (fullscreen).
+    last_activate: Option<Instant>,
+    click_epoch: Arc<AtomicU64>,
 }
 
 impl ClevosTray {
@@ -74,6 +78,17 @@ impl ClevosTray {
             cache,
             icon_path,
             attention_icon_path,
+            last_activate: None,
+            click_epoch: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn default_target_raw(&self) -> String {
+        let d = self.cache.get();
+        if d.inbox_unread > 0 {
+            join_url(&self.shell_url, "/inbox/")
+        } else {
+            join_url(&self.shell_url, "/fleet/")
         }
     }
 }
@@ -132,12 +147,36 @@ impl ksni::Tray for ClevosTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        let d = self.cache.get();
-        if d.inbox_unread > 0 {
-            open_shell(&join_url(&self.shell_url, "/inbox/"));
-        } else {
-            open_shell(&join_url(&self.shell_url, "/fleet/"));
+        // Left click: single → windowed shell + app; double → fullscreen.
+        // Right click is the StatusNotifier context menu (unchanged).
+        let now = Instant::now();
+        let is_double = self
+            .last_activate
+            .map(|t| now.duration_since(t) < Duration::from_millis(450))
+            .unwrap_or(false);
+        self.last_activate = Some(now);
+        let raw = self.default_target_raw();
+
+        if is_double {
+            // Cancel any pending single-click open.
+            self.click_epoch.fetch_add(1, Ordering::SeqCst);
+            open_clevos(&raw, true);
+            return;
         }
+
+        let epoch = self.click_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let watch = Arc::clone(&self.click_epoch);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(280));
+            if watch.load(Ordering::SeqCst) == epoch {
+                open_clevos(&raw, false);
+            }
+        });
+    }
+
+    fn secondary_activate(&mut self, _x: i32, _y: i32) {
+        // Middle click → fullscreen (same as double left-click).
+        open_clevos(&self.default_target_raw(), true);
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -149,7 +188,7 @@ impl ksni::Tray for ClevosTray {
             items.push(
                 StandardItem {
                     label: "Open ClevOS".into(),
-                    activate: Box::new(move |_| open_shell(&url)),
+                    activate: Box::new(move |_| open_clevos(&url, false)),
                     ..Default::default()
                 }
                 .into(),
@@ -197,7 +236,7 @@ impl ksni::Tray for ClevosTray {
                 items.push(
                     StandardItem {
                         label: it.label.clone(),
-                        activate: Box::new(move |_| open_shell(&url)),
+                        activate: Box::new(move |_| open_clevos(&url, false)),
                         ..Default::default()
                     }
                     .into(),
@@ -228,9 +267,154 @@ fn join_url(base: &str, path: &str) -> String {
     format!("{}{}", base.trim_end_matches('/'), path)
 }
 
-fn open_shell(url: &str) {
-    // Prefer Chromium --app= fullscreen (Profile C); fall back to xdg-open.
+/// Tip park serves directory JSON for trailing-slash paths (`/fleet/` → listing).
+/// Map those to shell deep links `/?open=fleet` so Profile C mounts the real app.
+fn shell_deep_link(raw: &str, fullscreen: bool) -> String {
+    let (origin, path, query) = match split_url(raw) {
+        Some(t) => t,
+        None => return raw.to_string(),
+    };
+    let host = origin_host(&origin);
+    let is_clevos = host == "clevos.app"
+        || host.ends_with(".clevos.app")
+        || host.contains("relaygateway.net")
+        || host == "127.0.0.1"
+        || host == "localhost";
+    if !is_clevos {
+        return rewrite_tip_index(raw, &origin, &path, &query);
+    }
+
+    let path_trim = path.trim_end_matches('/');
+    if path_trim.is_empty() || path_trim == "/" {
+        let mut out = format!("{origin}/");
+        if !query.is_empty() {
+            out.push('?');
+            out.push_str(&query);
+        }
+        if fullscreen && !query.contains("fs=1") {
+            out.push_str(if out.contains('?') { "&fs=1" } else { "?fs=1" });
+        }
+        return out;
+    }
+
+    let (open_id, extra) = if path_trim.starts_with("/fleet") || path_trim.starts_with("/ops") {
+        ("fleet", String::new())
+    } else if path_trim.starts_with("/inbox") {
+        (
+            "inbox",
+            query_param(&query, "box")
+                .map(|v| format!("&box={}", urlencoding_lite(&v)))
+                .unwrap_or_default(),
+        )
+    } else if path_trim.starts_with("/si-chat")
+        || path_trim == "/chat"
+        || path_trim.starts_with("/chat/")
+    {
+        (
+            "chat",
+            query_param(&query, "channel")
+                .map(|v| format!("&channel={}", urlencoding_lite(&v)))
+                .unwrap_or_default(),
+        )
+    } else if path_trim.starts_with("/console") {
+        ("console", String::new())
+    } else if path_trim.starts_with("/finder") {
+        ("finder", String::new())
+    } else if path_trim.starts_with("/notepad") {
+        ("notepad", String::new())
+    } else if path_trim.starts_with("/settings") {
+        ("settings", String::new())
+    } else if path_trim.starts_with("/apps") {
+        ("apps", String::new())
+    } else {
+        return rewrite_tip_index(raw, &origin, &path, &query);
+    };
+
+    let fs = if fullscreen { "&fs=1" } else { "" };
+    format!("{origin}/?open={open_id}{extra}{fs}")
+}
+
+fn split_url(raw: &str) -> Option<(String, String, String)> {
+    let scheme_end = raw.find("://")?;
+    let rest = &raw[scheme_end + 3..];
+    let path_start = rest.find('/').unwrap_or(rest.len());
+    let origin = raw[..scheme_end + 3 + path_start].to_string();
+    let after = &rest[path_start..];
+    let (path, query) = match after.find('?') {
+        Some(i) => (after[..i].to_string(), after[i + 1..].to_string()),
+        None => {
+            let (path, _hash) = match after.find('#') {
+                Some(i) => (after[..i].to_string(), after[i + 1..].to_string()),
+                None => (after.to_string(), String::new()),
+            };
+            (path, String::new())
+        }
+    };
+    let query = query
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    Some((origin, if path.is_empty() { "/".into() } else { path }, query))
+}
+
+fn origin_host(origin: &str) -> String {
+    let rest = origin.split("://").nth(1).unwrap_or(origin);
+    rest.split(':').next().unwrap_or(rest).to_string()
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for part in query.split('&') {
+        let mut it = part.splitn(2, '=');
+        let k = it.next()?;
+        if k == key {
+            return Some(it.next().unwrap_or("").to_string());
+        }
+    }
+    None
+}
+
+fn rewrite_tip_index(raw: &str, origin: &str, path: &str, query: &str) -> String {
+    let mut path_owned = path.to_string();
+    if path_owned.ends_with('/') {
+        path_owned.push_str("index.html");
+    } else if !path_owned.rsplit('/').next().unwrap_or("").contains('.') {
+        path_owned.push_str("/index.html");
+    } else {
+        return raw.to_string();
+    }
+    if query.is_empty() {
+        format!("{origin}{path_owned}")
+    } else {
+        format!("{origin}{path_owned}?{query}")
+    }
+}
+
+fn urlencoding_lite(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn chrome_profile_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"));
+    home.join(".local/share/clevos/chrome-app-profile")
+}
+
+fn open_clevos(raw_url: &str, fullscreen: bool) {
+    let url = shell_deep_link(raw_url, fullscreen);
+    tracing::info!(%url, fullscreen, "tray open clevos");
     let app = format!("--app={url}");
+    let profile = chrome_profile_dir();
+    let _ = std::fs::create_dir_all(&profile);
     for bin in [
         "google-chrome",
         "google-chrome-stable",
@@ -239,12 +423,16 @@ fn open_shell(url: &str) {
         "microsoft-edge",
     ] {
         let mut c = Command::new(bin);
-        c.arg(&app).arg("--start-fullscreen");
+        c.arg(&app)
+            .arg(format!("--user-data-dir={}", profile.display()));
+        if fullscreen {
+            c.arg("--start-fullscreen");
+        }
         if c.spawn().is_ok() {
             return;
         }
     }
-    let _ = Command::new("xdg-open").arg(url).spawn();
+    let _ = Command::new("xdg-open").arg(&url).spawn();
 }
 
 fn request_quit() {
@@ -648,5 +836,21 @@ mod tests {
         assert!(menu_acceptable(&doc));
         assert_eq!(doc.inbox_unread, 2);
         assert_eq!(doc.items.len(), 4);
+    }
+
+    #[test]
+    fn deep_link_rewrites_fleet_dir_json_path() {
+        assert_eq!(
+            shell_deep_link("https://clevos.app/fleet/", false),
+            "https://clevos.app/?open=fleet"
+        );
+        assert_eq!(
+            shell_deep_link("https://clevos.app/fleet/", true),
+            "https://clevos.app/?open=fleet&fs=1"
+        );
+        assert_eq!(
+            shell_deep_link("https://clevos.app/inbox/?box=clevertree.net", false),
+            "https://clevos.app/?open=inbox&box=clevertree.net"
+        );
     }
 }
