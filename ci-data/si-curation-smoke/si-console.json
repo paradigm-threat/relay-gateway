@@ -1,0 +1,202 @@
+{
+  "outbox": [],
+  "acked_through": "",
+  "overlay": {},
+  "topics": {
+    "3": {
+      "id": 3,
+      "slug": "packages",
+      "title": "Packages",
+      "kind": "family",
+      "status": "idle"
+    },
+    "7": {
+      "id": 7,
+      "slug": "finder",
+      "title": "Finder",
+      "kind": "family",
+      "status": "idle"
+    },
+    "1": {
+      "id": 1,
+      "slug": "system-health",
+      "title": "System health",
+      "kind": "family",
+      "status": "idle"
+    },
+    "0": {
+      "id": 0,
+      "slug": "general",
+      "title": "General",
+      "kind": "family",
+      "status": "idle"
+    },
+    "4": {
+      "id": 4,
+      "slug": "updates",
+      "title": "Updates",
+      "kind": "family",
+      "status": "idle"
+    },
+    "2": {
+      "id": 2,
+      "slug": "files",
+      "title": "Files",
+      "kind": "family",
+      "status": "idle"
+    },
+    "8": {
+      "id": 8,
+      "slug": "file-history",
+      "title": "File history",
+      "kind": "family",
+      "status": "idle"
+    },
+    "5": {
+      "id": 5,
+      "slug": "power",
+      "title": "Power",
+      "kind": "family",
+      "status": "idle"
+    },
+    "6": {
+      "id": 6,
+      "slug": "unorganized",
+      "title": "Unorganized",
+      "kind": "backlog",
+      "status": "idle"
+    }
+  },
+  "jobs": [
+    {
+      "job_id": "job-8-1796564127",
+      "topic_id": 8,
+      "status": "done",
+      "kind": "os",
+      "template_id": "os.curation.run",
+      "summary": "curation: ci smoke batch",
+      "plan": {
+        "cadence": "daily",
+        "cycle": {
+          "branch": "main",
+          "cadence": "daily",
+          "committed": true,
+          "denied": [],
+          "executed": true,
+          "git_output": "[main 06f60ba] curation: ci smoke batch\n 1 file changed, 1 insertion(+)\n create mode 100644 ci-marker.txt",
+          "ipfs_policy": "pointer_only",
+          "message": "curation: ci smoke batch",
+          "mode": "host",
+          "ok": true,
+          "path_allow": [
+            "~/.clevos/shell/**",
+            "~/Desktop/**"
+          ],
+          "paths": [
+            "ci-marker.txt"
+          ],
+          "repo": "/home/ari/dev/relay/relay-gateway/ci-data/si-curation-smoke/overlay",
+          "repos": [
+            {
+              "branch": "main",
+              "cadence": "daily",
+              "committed": true,
+              "denied": [],
+              "executed": true,
+              "git_output": "[main 06f60ba] curation: ci smoke batch\n 1 file changed, 1 insertion(+)\n create mode 100644 ci-marker.txt",
+              "ipfs_policy": "pointer_only",
+              "message": "curation: ci smoke batch",
+              "mode": "host",
+              "ok": true,
+              "paths": [
+                "ci-marker.txt"
+              ],
+              "repo": "/home/ari/dev/relay/relay-gateway/ci-data/si-curation-smoke/overlay",
+              "sha": "06f60ba",
+              "skipped": false,
+              "skipped_binaries": []
+            },
+            {
+              "branch": "main",
+              "cadence": "daily",
+              "committed": true,
+              "denied": [],
+              "executed": true,
+              "git_output": "[main 86e3202] curation: ci smoke batch\n 1 file changed, 1 insertion(+)\n create mode 100644 ci-desk-marker.txt",
+              "ipfs_policy": "pointer_only",
+              "message": "curation: ci smoke batch",
+              "mode": "host",
+              "ok": true,
+              "paths": [
+                "ci-desk-marker.txt"
+              ],
+              "repo": "/home/ari/dev/relay/relay-gateway/ci-data/si-curation-smoke/desktop",
+              "sha": "86e3202",
+              "skipped": false,
+              "skipped_binaries": []
+            }
+          ],
+          "sha": "06f60ba",
+          "skipped": false,
+          "skipped_binaries": []
+        },
+        "mode": "host",
+        "path_allow": [
+          "~/.clevos/shell/**",
+          "~/Desktop/**"
+        ],
+        "steps": [
+          {
+            "confirm_required": false,
+            "tool": "os_git_status"
+          },
+          {
+            "confirm_required": true,
+            "tool": "os_git_add"
+          },
+          {
+            "args": {
+              "message": "curation: ci smoke batch"
+            },
+            "confirm_required": true,
+            "tool": "os_git_commit"
+          }
+        ],
+        "summary": "curation: ci smoke batch"
+      },
+      "confirm_required": false,
+      "msg_refs": [
+        "curation-run"
+      ],
+      "updated_at": 1796564127
+    }
+  ],
+  "curation_cache": {},
+  "next_dynamic_topic": 100,
+  "pending_reassign": null,
+  "curation_rules": {
+    "cadence": "daily",
+    "idle_debounce_sec": 120,
+    "daily_hour_local": 2,
+    "path_allow": [
+      "~/.clevos/shell/**",
+      "~/Desktop/**"
+    ],
+    "path_deny": [
+      "**/.env*",
+      "**/node_modules/**",
+      "**/target/**",
+      "**/*.key"
+    ],
+    "topic_batch": true,
+    "quiet_hours": null,
+    "reasoned_messages": true,
+    "use_branches_for_topics": true,
+    "enabled": true
+  },
+  "last_curation_run_at": 1796564127,
+  "curation_runs": 1,
+  "curation_commits": 2,
+  "curation_skips": 0,
+  "curation_binary_skips": 0
+}

@@ -14,6 +14,7 @@ Registered in `relay-runtime/src/relay_modules.rs` (SSR + WASM). Spec table: `re
 | `@relay/catalog` | TOC extract/nest, dir tree + expand-to-current, **dir hub listing** (`dirTreeNode` / `dirIndexListing` / `autoIndexDirFromPath`), Feeling Lucky pick |
 | `@relay/ui` | `cachedGet`, `Link`, `RadioTabs`, `safeProps` |
 | `@relay/tts` | Piper synthesize + audio player vnode |
+| `@relay/schedule` | Day-desk parse/filter/hostname + Linux bridge `replace()` — CleverScript remains final desider ([`SCHEDULER.md`](../../clevos/docs/SCHEDULER.md)) |
 
 ## Shipped gateway natives (server GET / hooks)
 
