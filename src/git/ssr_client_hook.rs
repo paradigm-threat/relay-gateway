@@ -427,6 +427,17 @@ fn store_late_ssr(key: &str, value: ClientHookSsrResult) {
 /// Runs on a dedicated OS thread under [`crate::git::ssr_limits`] with per-path coalesce and
 /// cooperative cancel on wall-clock timeout.
 pub fn try_ssr_client_hook(req: &ClientHookSsrRequest<'_>) -> Option<ClientHookSsrResult> {
+    try_ssr_client_hook_budget(req, None)
+}
+
+/// Same as [`try_ssr_client_hook`], with a per-call timeout.
+///
+/// `timeout_override`: `None` uses `RELAY_SSR_TIMEOUT_SECS` (live requests, default 30s).
+/// `Some(0)` disables the wall clock. `Some(n)` is the publish/bake budget.
+pub fn try_ssr_client_hook_budget(
+    req: &ClientHookSsrRequest<'_>,
+    timeout_override: Option<u64>,
+) -> Option<ClientHookSsrResult> {
     let tip = crate::git::ssr_html_cache::tip_oid_for_ssr(req.repo_path, req.branch);
     let key = crate::git::ssr_limits::coalesce_key(
         req.repo_path,
@@ -458,7 +469,7 @@ pub fn try_ssr_client_hook(req: &ClientHookSsrRequest<'_>) -> Option<ClientHookS
         .clone();
     let key_store = key.clone();
     let key_clear = key.clone();
-    let out = crate::git::ssr_limits::run_ssr_coalesced(reg, key, move || {
+    let out = crate::git::ssr_limits::run_ssr_coalesced(reg, key, timeout_override, move || {
         let req = ClientHookSsrRequest {
             repo_path: &owned.repo_path,
             branch: &owned.branch,

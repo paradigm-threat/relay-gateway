@@ -1628,6 +1628,12 @@ append_relay_env_ssr_defaults() {
   if ! grep -q '^RELAY_SSR_MAX_CONCURRENT=' "$f" 2>/dev/null; then
     echo "RELAY_SSR_MAX_CONCURRENT=${RELAY_SSR_MAX_CONCURRENT:-2}" >>"$f"
   fi
+  # Pre-receive / bake only. A ~100KB index is ~15s locally and was cancelled
+  # at the live 30s cap on the publisher, which rejected the article push.
+  # The wall grows with the changed-path count in code; this is the per-path floor.
+  if ! grep -q '^RELAY_SSR_PRE_RECEIVE_TIMEOUT_SECS=' "$f" 2>/dev/null; then
+    echo "RELAY_SSR_PRE_RECEIVE_TIMEOUT_SECS=${RELAY_SSR_PRE_RECEIVE_TIMEOUT_SECS:-60}" >>"$f"
+  fi
   # Drop the homepage-for-every-URL rewrite if a previous install wrote it.
   if grep -q '^RELAY_SSR_SHELL_ONLY=' "$f" 2>/dev/null; then
     sed -i '/^RELAY_SSR_SHELL_ONLY=/d' "$f"

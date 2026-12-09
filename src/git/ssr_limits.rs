@@ -227,17 +227,31 @@ where
     true
 }
 
+fn resolve_timeout(override_secs: Option<u64>) -> Option<u64> {
+    match override_secs {
+        // Explicit 0: this call has no wall clock (pre-receive opt-out).
+        Some(0) => None,
+        Some(n) => Some(n.clamp(2, 180)),
+        None => timeout_secs(),
+    }
+}
+
 /// Run `work` under concurrency + timeout + coalesce for `key`.
+///
+/// `timeout_override` replaces [`timeout_secs`] for this call. `None` keeps the
+/// live-request default (`RELAY_SSR_TIMEOUT_SECS`, 30s). Publish/bake passes a
+/// longer budget so a ~100KB index page is not cancelled on the publisher.
 pub fn run_ssr_coalesced_with<T, F>(
     registry: Arc<CoalesceRegistry<T>>,
     key: String,
+    timeout_override: Option<u64>,
     work: F,
 ) -> Option<T>
 where
     T: Clone + Send + 'static,
     F: FnOnce() -> Option<T> + Send + 'static,
 {
-    let timeout = timeout_secs();
+    let timeout = resolve_timeout(timeout_override);
     let (tx, rx) = mpsc::channel::<Option<T>>();
 
     {
@@ -375,13 +389,14 @@ pub fn coalesce_key(
 pub fn run_ssr_coalesced<T, F>(
     registry: Arc<CoalesceRegistry<T>>,
     key: String,
+    timeout_override: Option<u64>,
     work: F,
 ) -> Option<T>
 where
     T: Clone + Send + 'static,
     F: FnOnce() -> Option<T> + Send + 'static,
 {
-    run_ssr_coalesced_with(registry, key, work)
+    run_ssr_coalesced_with(registry, key, timeout_override, work)
 }
 
 #[cfg(test)]
@@ -499,7 +514,7 @@ mod tests {
         let reg1 = reg.clone();
         let gr1 = gate_rx.clone();
         let h1 = std::thread::spawn(move || {
-            run_ssr_coalesced_with(reg1, "k".into(), move || {
+            run_ssr_coalesced_with(reg1, "k".into(), None, move || {
                 calls_a.fetch_add(1, Ordering::SeqCst);
                 if let Ok(mut g) = gr1.lock() {
                     if let Some(rx) = g.take() {
@@ -512,7 +527,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(80));
         let reg2 = reg.clone();
         let h2 = std::thread::spawn(move || {
-            run_ssr_coalesced_with(reg2, "k".into(), move || {
+            run_ssr_coalesced_with(reg2, "k".into(), None, move || {
                 calls_b.fetch_add(1, Ordering::SeqCst);
                 Some(99u32)
             })

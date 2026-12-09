@@ -135,7 +135,7 @@ pub fn enforce_ssr_pre_receive_qa(
         return Ok(());
     }
 
-    let budget = pre_receive_wall_budget();
+    let budget = pre_receive_wall_budget(paths.len());
     let started = Instant::now();
     let mut errors: Vec<SsrRenderError> = Vec::new();
 

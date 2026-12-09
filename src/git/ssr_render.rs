@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use crate::git::embed_html;
 use crate::git::relay_config_cache;
-use crate::git::ssr_client_hook::{try_ssr_client_hook, ClientHookSsrRequest, ClientHookSsrResult};
+use crate::git::ssr_client_hook::{
+    try_ssr_client_hook_budget, ClientHookSsrRequest, ClientHookSsrResult,
+};
 use crate::git::ssr_html_quality::{
     check_ssr_html, infer_route_class, load_profile_from_path, QualityFailure, QualityOptions,
     SsrQaProfile,
@@ -61,13 +63,17 @@ pub fn ssr_render_path_at_commit(
     let hook_owned = client_hook_rel.clone();
     let path_owned = initial_path.clone();
 
-    let rendered: Option<ClientHookSsrResult> = try_ssr_client_hook(&ClientHookSsrRequest {
-        repo_path: &repo_buf,
-        branch: &rev_owned,
-        client_hook_rel: &hook_owned,
-        asset_base_url: "",
-        initial_path: &path_owned,
-    });
+    let rendered: Option<ClientHookSsrResult> =
+        try_ssr_client_hook_budget(
+            &ClientHookSsrRequest {
+                repo_path: &repo_buf,
+                branch: &rev_owned,
+                client_hook_rel: &hook_owned,
+                asset_base_url: "",
+                initial_path: &path_owned,
+            },
+            pre_receive_render_timeout(),
+        );
 
     let Some(result) = rendered else {
         return Err(SsrRenderError {
@@ -184,13 +190,37 @@ pub fn ssr_render_and_qa(
     Ok(out)
 }
 
-/// Wall-clock budget for a whole pre-receive SSR pass.
-pub fn pre_receive_wall_budget() -> Duration {
-    let secs = std::env::var("RELAY_SSR_PRE_RECEIVE_WALL_SECS")
+/// Per-path budget for pre-receive QA and the bake that follows it.
+///
+/// Live HTML requests stay on `RELAY_SSR_TIMEOUT_SECS` (default 30). A ~100KB
+/// index page is about 15s on a workstation and was cancelled at 30s on the
+/// publisher, which rejected the whole article push. Default here is 60s.
+/// `RELAY_SSR_PRE_RECEIVE_TIMEOUT_SECS=0` disables the per-path clock.
+pub fn pre_receive_render_timeout() -> Option<u64> {
+    let raw = std::env::var("RELAY_SSR_PRE_RECEIVE_TIMEOUT_SECS")
         .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(90);
-    Duration::from_secs(secs.max(5))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(60);
+    if raw == 0 {
+        None
+    } else {
+        Some(raw.clamp(15, 180))
+    }
+}
+
+/// Wall-clock budget for a whole pre-receive SSR pass.
+///
+/// Always at least one full per-path timeout per changed path. A configured
+/// `RELAY_SSR_PRE_RECEIVE_WALL_SECS` (publisher has used 120) is a floor, not
+/// a cap that stops the pass before the article itself is rendered.
+pub fn pre_receive_wall_budget(path_count: usize) -> Duration {
+    let per = pre_receive_render_timeout().unwrap_or(180);
+    let needed = per.saturating_mul(path_count.max(1) as u64);
+    let configured = std::env::var("RELAY_SSR_PRE_RECEIVE_WALL_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    Duration::from_secs(needed.max(configured).max(90))
 }
 
 pub fn deadline_exceeded(started: Instant, budget: Duration) -> bool {
@@ -280,5 +310,23 @@ export default function App() {
             "{}",
             err.reason
         );
+    }
+
+    #[test]
+    fn wall_budget_covers_every_changed_path() {
+        let _guard = SSR_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("RELAY_SSR_PRE_RECEIVE_WALL_SECS", "120");
+        std::env::set_var("RELAY_SSR_PRE_RECEIVE_TIMEOUT_SECS", "60");
+        // Eight markdown paths is a normal article ship (essay, dossier, indexes).
+        // A fixed 120s cap cancelled that ship after four 30s timeouts.
+        let budget = pre_receive_wall_budget(8);
+        assert!(
+            budget >= Duration::from_secs(8 * 60),
+            "budget {}s",
+            budget.as_secs()
+        );
+        assert_eq!(pre_receive_render_timeout(), Some(60));
+        std::env::remove_var("RELAY_SSR_PRE_RECEIVE_WALL_SECS");
+        std::env::remove_var("RELAY_SSR_PRE_RECEIVE_TIMEOUT_SECS");
     }
 }

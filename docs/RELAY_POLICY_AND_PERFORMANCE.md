@@ -93,7 +93,7 @@ Repos that have not opted into `ssrCache` may still call `ssrClientHookFromGetCo
 | **Invalidation** | New tip commit or new `relay-web-assets` tip → new key |
 | **Disable** | `RELAY_DISABLE_SSR_HTML_CACHE=1` |
 
-**Related SSR env (gateway):** `RELAY_SSR_TIMEOUT_SECS` (default **30**; `0` disables wall timeout), `RELAY_SSR_MAX_CONCURRENT` (default 2). Concurrent live SSR + accept-queue wedge (~10 GiB RSS) is why parked production Hosts must migrate to `ssrCache`. HEAD, prefetch, and known crawler UAs skip live SSR. Coalesce + cooperative cancel live in `ssr_limits` / `relay_runtime::ssr_cancel`.
+**Related SSR env (gateway):** `RELAY_SSR_TIMEOUT_SECS` (default **30**; `0` disables wall timeout) is the **live request** cap. Pre-receive QA and bake use `RELAY_SSR_PRE_RECEIVE_TIMEOUT_SECS` (default **60**) so a ~100KB index page is not cancelled, and the pre-receive wall is at least that timeout times the changed-path count (`RELAY_SSR_PRE_RECEIVE_WALL_SECS` is a floor, not a cap). `RELAY_SSR_MAX_CONCURRENT` (default 2). Concurrent live SSR + accept-queue wedge (~10 GiB RSS) is why parked production Hosts must migrate to `ssrCache`. HEAD, prefetch, and known crawler UAs skip live SSR. Coalesce + cooperative cancel live in `ssr_limits` / `relay_runtime::ssr_cancel`.
 
 **Runtime performance strategies** (preferred vs alternate, `RELAY_PERF_*`): [`relay-runtime/docs/PERF_FEATURE_FLAGS.md`](../../relay-runtime/docs/PERF_FEATURE_FLAGS.md).
 
