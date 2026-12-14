@@ -1,6 +1,8 @@
 # The Relay Project Vision
 
-*How Relay Solves Today’s Internet Failures, Defines the Future of Web 3.0,  
+> **Superseded archive (investor / Web 3.0 pitch).** Do **not** treat this file as public mission SoT. Current directive: standing up a nonprofit for high-quality SI as a **public utility** (free for the public forever; fees only for private use; Clever Tree OS + Relay WebSocket mesh; inference-backend competition as the cost barrier). See sibling [`clevertree-llc-plan/00-mission.md`](../../../clevertree-llc-plan/00-mission.md).
+
+*Historical draft: How Relay Solves Today’s Internet Failures, Defines the Future of Web 3.0,  
 and Unlocks Massive Investor Opportunities*
 
 ---
