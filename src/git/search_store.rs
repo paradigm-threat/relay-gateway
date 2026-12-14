@@ -725,8 +725,16 @@ fn parse_object_predicates(q_obj: &Map<String, Value>) -> Option<Vec<(String, Fi
     Some(preds)
 }
 
-fn field_value_str<'a>(item_obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
-    item_obj.get(key).and_then(|v| v.as_str())
+/// Scalar field as text so numeric meta fields (`id: 42`) match string object-QUERY predicates.
+fn field_value_str<'a>(
+    item_obj: &'a Map<String, Value>,
+    key: &str,
+) -> Option<std::borrow::Cow<'a, str>> {
+    match item_obj.get(key)? {
+        Value::String(s) => Some(std::borrow::Cow::Borrowed(s.as_str())),
+        Value::Number(n) => Some(std::borrow::Cow::Owned(n.to_string())),
+        _ => None,
+    }
 }
 
 fn row_matches_predicates(item: &Value, preds: &[(String, FieldPred)]) -> bool {
@@ -736,10 +744,14 @@ fn row_matches_predicates(item: &Value, preds: &[(String, FieldPred)]) -> bool {
     for (key, pred) in preds {
         let got = field_value_str(item_obj, key);
         let ok = match pred {
-            FieldPred::Eq(want) => got == Some(want.as_str()),
-            FieldPred::Ne(want) => got != Some(want.as_str()),
-            FieldPred::In(want) => got.is_some_and(|g| want.iter().any(|w| w == g)),
-            FieldPred::Nin(want) => !got.is_some_and(|g| want.iter().any(|w| w == g)),
+            FieldPred::Eq(want) => got.as_deref() == Some(want.as_str()),
+            FieldPred::Ne(want) => got.as_deref() != Some(want.as_str()),
+            FieldPred::In(want) => got
+                .as_deref()
+                .is_some_and(|g| want.iter().any(|w| w == g)),
+            FieldPred::Nin(want) => !got
+                .as_deref()
+                .is_some_and(|g| want.iter().any(|w| w == g)),
         };
         if !ok {
             return false;
@@ -752,7 +764,8 @@ fn object_filter_sql(preds: &[(String, FieldPred)]) -> Option<(String, Vec<Strin
     let mut sql = String::new();
     let mut binds = Vec::new();
     for (key, pred) in preds {
-        let extract = format!("json_extract(json, '$.{key}')");
+        // CAST so numeric fields (`id: 42`) compare equal to their string predicate.
+        let extract = format!("CAST(json_extract(json, '$.{key}') AS TEXT)");
         match pred {
             FieldPred::Eq(v) => {
                 sql.push_str(&format!(" AND {extract} = ?"));
@@ -1504,6 +1517,52 @@ mod tests {
             )
             .unwrap();
         assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn numeric_id_matches_string_object_query() {
+        let dir = tempdir().unwrap();
+        let store = SqliteSearchStore::open(&dir.path().join("s.db")).unwrap();
+        let key = StoreKey::new("clevos-music", "main");
+        store
+            .replace_collection(
+                &key,
+                "index",
+                &[
+                    json!({"id": 42, "title": "Forty-two", "path": "a.mp3"}),
+                    json!({"id": 43, "title": "Forty-three", "path": "b.mp3"}),
+                ],
+                None,
+                None,
+                Some("h"),
+            )
+            .unwrap();
+        let filters = effective_filter_fields(None);
+        let hits = store
+            .query(
+                &key,
+                "index",
+                Some(&json!({"id": "42"})),
+                None,
+                None,
+                QueryOrder::default(),
+                &filters,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["title"], "Forty-two");
+        let miss = store
+            .query(
+                &key,
+                "index",
+                Some(&json!({"id": "44"})),
+                None,
+                None,
+                QueryOrder::default(),
+                &filters,
+            )
+            .unwrap();
+        assert!(miss.is_empty());
     }
 
     #[test]

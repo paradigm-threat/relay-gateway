@@ -1,0 +1,644 @@
+//! MCP write/read tools for the taste tip and permanent-id `add_track` for the music tips.
+//!
+//! Writes are authenticated with `Authorization: Bearer $RELAY_MCP_WRITE_TOKEN` (writes are off
+//! when the variable is unset), attributed to `X-Relay-User` (default `house` until accounts
+//! exist), serialized by a process-wide lock, and limited to one taste commit per user per
+//! interval (default one hour, `RELAY_TASTE_MIN_COMMIT_INTERVAL_SECS`). One tool call is one
+//! commit, so a client sends its whole batch at once.
+
+use crate::git::repo::read_file_from_repo;
+use crate::handlers::write::{write_files_to_repo, FileChange};
+use crate::taste::{
+    self, build_filter_context, iso_utc, list_feedback, list_playlists, normalize_op, now_secs, plan_update,
+    read_profile, run_filter_rules, CommitLimiter, FilterOptions, TasteStore, TASTE_WRITE_LOCK,
+};
+use crate::types::AppState;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+/// Who is calling an MCP tool (resolved from HTTP headers in `post_mcp`).
+#[derive(Debug, Clone)]
+pub struct McpCaller {
+    pub user: String,
+    pub authorized: bool,
+}
+
+impl McpCaller {
+    pub fn anonymous() -> Self {
+        Self {
+            user: taste::DEFAULT_USER.to_string(),
+            authorized: false,
+        }
+    }
+
+    /// `Authorization: Bearer <RELAY_MCP_WRITE_TOKEN>` and optional `X-Relay-User`.
+    pub fn from_headers(headers: &axum::http::HeaderMap) -> Self {
+        let token = std::env::var("RELAY_MCP_WRITE_TOKEN").unwrap_or_default();
+        let presented = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .unwrap_or("");
+        let authorized = !token.is_empty() && constant_time_eq(token.as_bytes(), presented.as_bytes());
+        let user = headers
+            .get("x-relay-user")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| taste::DEFAULT_USER.to_string());
+        Self { user, authorized }
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[derive(Debug)]
+pub enum ToolFailure {
+    /// Taste commit limit hit; the caller may retry after this many seconds.
+    RateLimited { retry_after_secs: u64 },
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for ToolFailure {
+    fn from(e: anyhow::Error) -> Self {
+        ToolFailure::Other(e)
+    }
+}
+
+type ToolResult = Result<Value, ToolFailure>;
+
+fn other(msg: impl Into<String>) -> ToolFailure {
+    ToolFailure::Other(anyhow::anyhow!(msg.into()))
+}
+
+/// Git-tip backed [`TasteStore`].
+pub struct GitStore {
+    pub repo_full: PathBuf,
+    pub branch: String,
+}
+
+impl TasteStore for GitStore {
+    fn read(&self, path: &str) -> Option<String> {
+        read_file_from_repo(&self.repo_full, &self.branch, path)
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    }
+
+    fn list(&self, dir: &str) -> Vec<String> {
+        let Ok(repo) = git2::Repository::open_bare(&self.repo_full) else {
+            return vec![];
+        };
+        let Ok(reference) = repo.find_reference(&format!("refs/heads/{}", self.branch)) else {
+            return vec![];
+        };
+        let Ok(commit) = reference.peel_to_commit() else {
+            return vec![];
+        };
+        let Ok(root) = commit.tree() else {
+            return vec![];
+        };
+        let tree = match root
+            .get_path(std::path::Path::new(dir))
+            .and_then(|e| repo.find_tree(e.id()))
+        {
+            Ok(t) => t,
+            Err(_) => return vec![],
+        };
+        tree.iter()
+            .filter_map(|e| e.name().map(str::to_string))
+            .collect()
+    }
+}
+
+fn require_write(caller: &McpCaller) -> Result<(), ToolFailure> {
+    if std::env::var("RELAY_MCP_WRITE_TOKEN").unwrap_or_default().is_empty() {
+        return Err(other(
+            "writes are disabled on this gateway (set RELAY_MCP_WRITE_TOKEN to enable MCP writes)",
+        ));
+    }
+    if !caller.authorized {
+        return Err(other(
+            "write access denied: send Authorization: Bearer <write token>",
+        ));
+    }
+    Ok(())
+}
+
+fn arg_user(args: &Value, caller: &McpCaller) -> Result<String, ToolFailure> {
+    let user = args
+        .get("user")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| caller.user.clone());
+    if !taste::valid_key(&user, 40) {
+        return Err(other(format!("bad user key {user:?}")));
+    }
+    Ok(user)
+}
+
+fn candidates_arg(args: &Value) -> Result<Vec<String>, ToolFailure> {
+    let arr = args
+        .get("candidates")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| other("candidates must be an array of <repo>:<id> refs"))?;
+    Ok(arr
+        .iter()
+        .map(|v| v.as_str().unwrap_or_default().to_string())
+        .collect())
+}
+
+fn filter_options(args: &Value) -> FilterOptions {
+    let d = FilterOptions::default();
+    let pick = |k: &str, dv: u8| {
+        args.get(k)
+            .and_then(|v| v.as_u64())
+            .filter(|n| (1..=5).contains(n))
+            .map(|n| n as u8)
+            .unwrap_or(dv)
+    };
+    FilterOptions {
+        like_stars: pick("likeStars", d.like_stars),
+        dislike_stars: pick("dislikeStars", d.dislike_stars),
+        threshold: args
+            .get("threshold")
+            .and_then(|v| v.as_f64())
+            .filter(|t| t.is_finite() && (0.0..=taste::MAX_THRESHOLD).contains(t)),
+    }
+}
+
+pub fn taste_read(state: &AppState, repo: &str, branch: &str, op: &str, args: &Value, caller: &McpCaller) -> ToolResult {
+    let store = GitStore {
+        repo_full: state.repo_path.join(format!("{repo}.git")),
+        branch: branch.to_string(),
+    };
+    match op {
+        "list_taste" => {
+            let user = arg_user(args, caller)?;
+            let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("playlists");
+            match kind {
+                "playlists" => Ok(list_playlists(&store, &user)),
+                "profile" => Ok(read_profile(&store, &user).to_json()),
+                "feedback" => {
+                    let target = args
+                        .get("repo")
+                        .and_then(|v| v.as_str())
+                        .filter(|r| taste::valid_key(r, 40))
+                        .ok_or_else(|| other("feedback needs repo (e.g. clevos-music)"))?;
+                    let limit = args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n.clamp(1, 5000) as usize)
+                        .unwrap_or(1000);
+                    Ok(list_feedback(&store, &user, target, limit))
+                }
+                other_kind => Err(other(format!("kind must be playlists, feedback or profile (got {other_kind})"))),
+            }
+        }
+        "get_filter_context" => {
+            let user = arg_user(args, caller)?;
+            let candidates = candidates_arg(args)?;
+            let pool = args.get("pool").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(build_filter_context(&store, &user, &candidates, pool, filter_options(args))?)
+        }
+        "apply_filter" => {
+            let user = arg_user(args, caller)?;
+            let candidates = candidates_arg(args)?;
+            let profile = read_profile(&store, &user);
+            let preset = args
+                .get("preset")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| profile.filter_preset.clone());
+            if !taste::valid_key(&preset, 64) {
+                return Err(other(format!("bad preset name {preset:?}")));
+            }
+            // Profile rules are untrusted CleverScript; the gateway only runs inline rules when the
+            // operator opts in. Clients evaluate their own inline rules locally.
+            let inline = if std::env::var("RELAY_TASTE_ALLOW_INLINE_RULES").ok().as_deref() == Some("1") {
+                profile.rules.clone()
+            } else {
+                None
+            };
+            let (source, label) = match inline {
+                Some(src) => (src, "profile rules".to_string()),
+                None => {
+                    let path = format!("filter/presets/{preset}.cs");
+                    let src = store
+                        .read(&path)
+                        .ok_or_else(|| other(format!("no such preset {preset:?} ({path} not found)")))?;
+                    (src, format!("preset {preset}"))
+                }
+            };
+            let wants_pool = source.contains("pool");
+            let ctx = build_filter_context(&store, &user, &candidates, wants_pool, filter_options(args))?;
+            let mut out = run_filter_rules(&source, &ctx)?;
+            if let Some(o) = out.as_object_mut() {
+                o.insert("rules".into(), json!(label));
+                o.insert("user".into(), json!(user));
+                o.insert("follows".into(), json!(profile.follows));
+            }
+            Ok(out)
+        }
+        other_op => Err(other(format!("unknown taste read op: {other_op}"))),
+    }
+}
+
+pub fn taste_write(state: &AppState, repo: &str, branch: &str, op: &str, args: &Value, caller: &McpCaller) -> ToolResult {
+    require_write(caller)?;
+    let update = normalize_op(op, args)?;
+    let store = GitStore {
+        repo_full: state.repo_path.join(format!("{repo}.git")),
+        branch: branch.to_string(),
+    };
+    let limiter = CommitLimiter::for_repos_root(&state.repo_path);
+    let _guard = TASTE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_secs();
+    if let Err(retry_after_secs) = limiter.check(repo, &caller.user, now) {
+        return Err(ToolFailure::RateLimited { retry_after_secs });
+    }
+    let plan = plan_update(&caller.user, &update, &store, now)?;
+    let changes: Vec<FileChange> = plan
+        .changes
+        .iter()
+        .map(|(path, content)| FileChange {
+            path: path.clone(),
+            content: content.clone().map(String::into_bytes),
+        })
+        .collect();
+    let (commit, branch) = write_files_to_repo(state, repo, branch, &changes, &plan.message)?;
+    limiter
+        .record(repo, &caller.user, now)
+        .map_err(|e| ToolFailure::Other(anyhow::anyhow!("commit {commit} written but limiter state failed: {e}")))?;
+    Ok(json!({
+        "commit": commit,
+        "branch": branch,
+        "user": caller.user,
+        "files": changes.len(),
+        "feedbackWritten": plan.feedback_written,
+        "feedbackCleared": plan.feedback_cleared,
+        "playlistsSaved": plan.playlists_saved,
+        "playlistsDeleted": plan.playlists_deleted,
+        "profileUpdated": plan.profile_updated,
+        "nextCommitAfter": iso_utc(now + limiter.min_interval_secs()),
+    }))
+}
+
+// ------------------------------------------------------------------ music: add_track
+
+fn meta_quote(s: &str) -> String {
+    let clean: String = s
+        .chars()
+        .filter(|c| *c >= ' ' && *c != '\u{7f}' && !('\u{80}'..='\u{9f}').contains(c))
+        .collect();
+    format!("\"{}\"", clean.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn digits(s: &str) -> Option<u64> {
+    let d: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    d.parse().ok().filter(|n| *n >= 1)
+}
+
+/// Create one track with a permanent id: `meta.yaml` (with `id:`) and the advanced
+/// `catalog/next_id` go into the same commit. Repos with `catalog/id_source` take the site number
+/// (e.g. `ocr_id: OCR00776` -> 776) when it is free; otherwise the next id is allocated.
+pub fn music_add_track(state: &AppState, repo: &str, branch: &str, args: &Value, caller: &McpCaller) -> ToolResult {
+    require_write(caller)?;
+    let obj = args.as_object().ok_or_else(|| other("arguments must be an object"))?;
+    let get = |k: &str| obj.get(k).and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
+    let title = get("title");
+    if title.is_empty() || title.chars().count() > 300 {
+        return Err(other("title is required (max 300 chars)"));
+    }
+    let ocr_id = get("ocr_id");
+    if !ocr_id.is_empty() && !(ocr_id.len() == 8 && ocr_id.starts_with("OCR") && digits(ocr_id).is_some()) {
+        return Err(other("ocr_id must look like OCR00776"));
+    }
+    let youtube_id = get("youtube_id");
+    let key = if !get("key").is_empty() {
+        get("key").to_string()
+    } else if !youtube_id.is_empty() {
+        youtube_id.to_string()
+    } else if !ocr_id.is_empty() {
+        format!("ocr-{ocr_id}")
+    } else {
+        return Err(other("key is required (or youtube_id / ocr_id to derive it)"));
+    };
+    if key.len() > 80 || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(other("key may only contain letters, digits, - and _ (max 80)"));
+    }
+
+    let repo_full = state.repo_path.join(format!("{repo}.git"));
+    let store = GitStore {
+        repo_full: repo_full.clone(),
+        branch: branch.to_string(),
+    };
+    let _guard = TASTE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let meta_path = format!("data/{key}/meta.yaml");
+    if store.read(&meta_path).is_some() {
+        return Err(other(format!("{meta_path} already exists; ids are permanent, edit it instead")));
+    }
+    let next_id = store
+        .read("catalog/next_id")
+        .and_then(|t| t.trim().parse::<u64>().ok())
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| other("catalog/next_id is missing; backfill ids first (assign-ids.py)"))?;
+    let source_field = store.read("catalog/id_source").map(|t| t.trim().to_string()).filter(|s| !s.is_empty());
+    let id_in_use = |n: u64| -> bool {
+        crate::git::search_plugins::run_plugin_ordered(
+            crate::git::search_plugins::PLUGIN_SQLITE,
+            &repo_full,
+            branch,
+            "index",
+            Some(&json!({ "id": n.to_string() })),
+            None,
+            Some(1),
+            crate::git::sqlite_index::QueryOrder::default(),
+        )
+        .map(|rows| !rows.is_empty())
+        .unwrap_or(false)
+    };
+    let site = source_field
+        .as_deref()
+        .and_then(|f| obj.get(f).and_then(|v| v.as_str()))
+        .and_then(digits)
+        .filter(|n| !id_in_use(*n));
+    let id = site.unwrap_or(next_id);
+    if id < 1 {
+        return Err(other("allocated id must be >= 1"));
+    }
+    let new_next = next_id.max(id + 1);
+
+    let content_kind = if get("content_kind").is_empty() { "track" } else { get("content_kind") };
+    let mut lines = vec![
+        format!("id: {id}"),
+        format!("title: {}", meta_quote(title)),
+        format!("artist: {}", meta_quote(get("artist"))),
+        format!("album: {}", meta_quote(get("album"))),
+        format!("duration_ms: {}", obj.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0)),
+        format!("content_kind: {}", meta_quote(content_kind)),
+    ];
+    for k in ["availability", "shelf", "source", "path", "origin", "content_sha256", "ipfs", "youtube_id", "ocr_id", "playlists", "account_labels"] {
+        let v = get(k);
+        if !v.is_empty() || matches!(k, "availability" | "shelf" | "source" | "path" | "content_sha256" | "ipfs" | "youtube_id" | "playlists") {
+            lines.push(format!("{k}: {}", meta_quote(v)));
+        }
+    }
+    let meta = lines.join("\n") + "\n";
+    let changes = vec![
+        FileChange { path: meta_path.clone(), content: Some(meta.into_bytes()) },
+        FileChange { path: "catalog/next_id".into(), content: Some(format!("{new_next}\n").into_bytes()) },
+    ];
+    let message = format!("feat(catalog): add {repo}:{id} {title}");
+    let (commit, branch) = write_files_to_repo(state, repo, branch, &changes, &message)?;
+    Ok(json!({
+        "commit": commit,
+        "branch": branch,
+        "ref": format!("{repo}:{id}"),
+        "id": id,
+        "key": key,
+        "path": meta_path,
+        "nextId": new_next,
+        "siteId": site.is_some(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderMap;
+
+    #[test]
+    #[serial_test::serial]
+    fn caller_needs_the_exact_token() {
+        // Env is process-global; this test owns RELAY_MCP_WRITE_TOKEN.
+        std::env::set_var("RELAY_MCP_WRITE_TOKEN", "s3cret");
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer s3cret".parse().unwrap());
+        h.insert("x-relay-user", "alice".parse().unwrap());
+        let c = McpCaller::from_headers(&h);
+        assert!(c.authorized);
+        assert_eq!(c.user, "alice");
+
+        let mut bad = HeaderMap::new();
+        bad.insert("authorization", "Bearer nope".parse().unwrap());
+        let c = McpCaller::from_headers(&bad);
+        assert!(!c.authorized);
+        assert_eq!(c.user, "house");
+        assert!(!McpCaller::from_headers(&HeaderMap::new()).authorized);
+
+        std::env::remove_var("RELAY_MCP_WRITE_TOKEN");
+        let mut h = HeaderMap::new();
+        h.insert("authorization", "Bearer ".parse().unwrap());
+        assert!(!McpCaller::from_headers(&h).authorized, "empty token must never authorize");
+    }
+
+    #[test]
+    fn meta_quote_strips_controls_and_escapes() {
+        assert_eq!(meta_quote("a\"b\\c\nd"), "\"a\\\"b\\\\cd\"");
+    }
+
+    #[test]
+    fn digits_reads_site_numbers() {
+        assert_eq!(digits("OCR00776"), Some(776));
+        assert_eq!(digits("OCR00000"), None);
+        assert_eq!(digits("x"), None);
+    }
+
+    // ---- end to end against real bare repos built from the content checkouts next to this crate.
+
+    use crate::types::ServeContext;
+    use git2::{Repository, Signature};
+    use serial_test::serial;
+    use std::path::Path;
+
+    fn state_for(root: &Path) -> AppState {
+        AppState {
+            repo_path: root.to_path_buf(),
+            serve_context: ServeContext::BareFleet,
+            static_paths: Vec::new(),
+            node_fqdn: Some("test.local".to_string()),
+            relay_server_id: None,
+            authorized_repos: None,
+            parked_domains: None,
+            features_manifest: None,
+            git_ensure_bare_enabled: true,
+            web_assets_repo: None,
+            web_assets_branch: "release".to_string(),
+        }
+    }
+
+    fn insert_path(repo: &Repository, tree: Option<git2::Oid>, comps: &[&str], blob: git2::Oid) -> git2::Oid {
+        let base = tree.map(|o| repo.find_tree(o).unwrap());
+        let mut tb = repo.treebuilder(base.as_ref()).unwrap();
+        if comps.len() == 1 {
+            tb.insert(comps[0], blob, 0o100644).unwrap();
+        } else {
+            let sub = base
+                .as_ref()
+                .and_then(|t| t.get_name(comps[0]))
+                .map(|e| e.id());
+            let new_sub = insert_path(repo, sub, &comps[1..], blob);
+            tb.insert(comps[0], new_sub, 0o040000).unwrap();
+        }
+        tb.write().unwrap()
+    }
+
+    fn init_repo(root: &Path, name: &str, files: &[(String, Vec<u8>)]) {
+        let repo = Repository::init_bare(root.join(format!("{name}.git"))).unwrap();
+        let mut tree = None;
+        for (path, bytes) in files {
+            let blob = repo.blob(bytes).unwrap();
+            let comps: Vec<&str> = path.split('/').collect();
+            tree = Some(insert_path(&repo, tree, &comps, blob));
+        }
+        let sig = Signature::now("t", "t@t").unwrap();
+        let tree = repo.find_tree(tree.unwrap()).unwrap();
+        repo.commit(Some("refs/heads/main"), &sig, &sig, "init", &tree, &[]).unwrap();
+    }
+
+    fn checkout_files(dir: &Path, keep: &dyn Fn(&str) -> bool) -> Option<Vec<(String, Vec<u8>)>> {
+        if !dir.is_dir() {
+            return None;
+        }
+        let mut out = vec![];
+        fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = e.path();
+                let name = e.file_name().to_string_lossy().to_string();
+                if name == ".git" {
+                    continue;
+                }
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else {
+                    let rel = path.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+                    out.push((rel, std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        walk(dir, dir, &mut out);
+        out.retain(|(p, _)| keep(p));
+        Some(out)
+    }
+
+    fn tip_file(root: &Path, repo: &str, path: &str) -> Option<String> {
+        GitStore { repo_full: root.join(format!("{repo}.git")), branch: "main".into() }.read(path)
+    }
+
+    fn authorized(user: &str) -> McpCaller {
+        McpCaller { user: user.into(), authorized: true }
+    }
+
+    #[test]
+    #[serial]
+    fn taste_batch_commits_once_then_rate_limits() {
+        let taste_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../clevos-music-taste");
+        let Some(files) = checkout_files(&taste_dir, &|p| !p.starts_with("data/users/house/feedback/") || p.ends_with(".gitkeep")) else { return };
+        std::env::set_var("RELAY_MCP_WRITE_TOKEN", "t");
+        std::env::set_var("RELAY_TASTE_MIN_COMMIT_INTERVAL_SECS", "3600");
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path(), "clevos-music-taste", &files);
+        let state = state_for(tmp.path());
+        let repo = "clevos-music-taste";
+
+        // Unauthorized and token-less callers cannot write.
+        let denied = taste_write(&state, repo, "main", "set_feedback", &json!({"ref": "clevos-music:1", "thumb": "up"}), &McpCaller::anonymous());
+        assert!(matches!(denied, Err(ToolFailure::Other(_))));
+
+        let batch = json!({"entries": [
+            {"ref": "clevos-music:1", "thumb": "up", "stars": 5, "review": "so good: \"wow\""},
+            {"ref": "clevos-ocremix:776", "thumb": "down"},
+        ]});
+        let ok = taste_write(&state, repo, "main", "batch_feedback", &batch, &authorized("house"));
+        let ok = match ok { Ok(v) => v, Err(ToolFailure::Other(e)) => panic!("write failed: {e:#}"), Err(_) => panic!("rate limited early") };
+        assert_eq!(ok["files"], 2);
+        let body = tip_file(tmp.path(), repo, "data/users/house/feedback/clevos-music/1.yaml").expect("feedback file committed");
+        assert!(body.contains("thumb: up") && body.contains("stars: 5"));
+        assert!(tip_file(tmp.path(), repo, "data/users/house/feedback/clevos-ocremix/776.yaml").is_some());
+
+        // Exactly one commit landed for the whole batch.
+        let git = Repository::open_bare(tmp.path().join(format!("{repo}.git"))).unwrap();
+        let head = git.find_reference("refs/heads/main").unwrap().peel_to_commit().unwrap();
+        assert_eq!(head.parent_count(), 1);
+        assert_eq!(head.summary(), Some("feat(taste): house: 2 feedback"));
+
+        // A second write inside the hour is refused and leaves the tip alone.
+        let again = taste_write(&state, repo, "main", "set_feedback", &json!({"ref": "clevos-music:2", "thumb": "up"}), &authorized("house"));
+        match again {
+            Err(ToolFailure::RateLimited { retry_after_secs }) => assert!(retry_after_secs > 3500 && retry_after_secs <= 3600),
+            other => panic!("expected rate limit, got {other:?}"),
+        }
+        assert_eq!(git.find_reference("refs/heads/main").unwrap().peel_to_commit().unwrap().id(), head.id());
+        // Another user is not blocked by house's commit.
+        let alice = taste_write(&state, repo, "main", "set_feedback", &json!({"ref": "clevos-music:2", "stars": 3}), &authorized("alice"));
+        assert!(alice.is_ok(), "{alice:?}");
+        assert!(tip_file(tmp.path(), repo, "data/users/alice/feedback/clevos-music/2.yaml").is_some());
+
+        // Reads see the committed data.
+        let listed = taste_read(&state, repo, "main", "list_taste", &json!({"kind": "feedback", "repo": "clevos-music"}), &McpCaller::anonymous()).unwrap();
+        assert_eq!(listed["feedback"][0]["ref"], "clevos-music:1");
+
+        // A hook-invalid write never commits and does not use up the hour.
+        std::env::set_var("RELAY_TASTE_MIN_COMMIT_INTERVAL_SECS", "0");
+        let tip = git.find_reference("refs/heads/main").unwrap().peel_to_commit().unwrap().id();
+        let bad = taste_write(&state, repo, "main", "save_playlist", &json!({"slug": "x", "name": "X", "tracks": ["nope"]}), &authorized("house"));
+        assert!(matches!(bad, Err(ToolFailure::Other(_))));
+        assert_eq!(git.find_reference("refs/heads/main").unwrap().peel_to_commit().unwrap().id(), tip);
+
+        // Interval 0 lets a user write back to back; deleting and re-saving playlists works.
+        let pl = taste_write(&state, repo, "main", "save_playlist", &json!({"slug": "late-night", "name": "Late night", "tracks": ["clevos-music:1"]}), &authorized("house"));
+        assert!(pl.is_ok(), "{pl:?}");
+        let del = taste_write(&state, repo, "main", "delete_playlist", &json!({"slug": "late-night"}), &authorized("house"));
+        assert!(del.is_ok(), "{del:?}");
+        assert!(tip_file(tmp.path(), repo, "data/users/house/playlists/late-night.yaml").is_none());
+        std::env::remove_var("RELAY_MCP_WRITE_TOKEN");
+        std::env::remove_var("RELAY_TASTE_MIN_COMMIT_INTERVAL_SECS");
+    }
+
+    #[test]
+    #[serial]
+    fn add_track_allocates_permanent_ids_and_site_numbers() {
+        let music = Path::new(env!("CARGO_MANIFEST_DIR")).join("../clevos-music");
+        let Some(mut files) = checkout_files(&music, &|p| p == ".relay.yaml" || p == "search.yaml" || p.starts_with("hooks/server/")) else { return };
+        if files.is_empty() { return; }
+        files.push(("catalog/next_id".into(), b"5\n".to_vec()));
+        files.push(("data/old/meta.yaml".into(), b"id: 4\ntitle: \"Old\"\n".to_vec()));
+        std::env::set_var("RELAY_MCP_WRITE_TOKEN", "t");
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path(), "clevos-music", &files);
+        let mut ocr_files = files.clone();
+        ocr_files.push(("catalog/id_source".into(), b"ocr_id\n".to_vec()));
+        init_repo(tmp.path(), "clevos-ocremix", &ocr_files);
+        let state = state_for(tmp.path());
+
+        let denied = music_add_track(&state, "clevos-music", "main", &json!({"title": "T", "key": "k1"}), &McpCaller::anonymous());
+        assert!(matches!(denied, Err(ToolFailure::Other(_))));
+
+        let a = music_add_track(&state, "clevos-music", "main", &json!({"title": "New \"song\"", "artist": "Me", "youtube_id": "abcdefghijk"}), &authorized("house")).expect("add ok");
+        assert_eq!((a["ref"].as_str(), a["id"].as_u64()), (Some("clevos-music:5"), Some(5)));
+        assert_eq!(tip_file(tmp.path(), "clevos-music", "catalog/next_id").unwrap().trim(), "6");
+        let meta = tip_file(tmp.path(), "clevos-music", "data/abcdefghijk/meta.yaml").unwrap();
+        assert!(meta.starts_with("id: 5\n") && meta.contains("title: \"New \\\"song\\\"\""), "{meta}");
+        let b = music_add_track(&state, "clevos-music", "main", &json!({"title": "Second", "key": "k2"}), &authorized("house")).unwrap();
+        assert_eq!(b["id"], 6);
+        // Keys are never overwritten.
+        assert!(music_add_track(&state, "clevos-music", "main", &json!({"title": "Dup", "key": "k2"}), &authorized("house")).is_err());
+
+        // Site-numbered repo: OCR00776 -> id 776 and next_id jumps past it; a plain add continues after.
+        let o = music_add_track(&state, "clevos-ocremix", "main", &json!({"title": "Journey", "ocr_id": "OCR00776", "availability": "mirror"}), &authorized("house")).expect("ocr add");
+        assert_eq!((o["id"].as_u64(), o["siteId"].as_bool()), (Some(776), Some(true)));
+        assert_eq!(o["key"], "ocr-OCR00776");
+        assert_eq!(tip_file(tmp.path(), "clevos-ocremix", "catalog/next_id").unwrap().trim(), "777");
+        let low = music_add_track(&state, "clevos-ocremix", "main", &json!({"title": "Low", "ocr_id": "OCR00007"}), &authorized("house")).unwrap();
+        assert_eq!(low["id"], 7);
+        assert_eq!(tip_file(tmp.path(), "clevos-ocremix", "catalog/next_id").unwrap().trim(), "777");
+        let plain = music_add_track(&state, "clevos-ocremix", "main", &json!({"title": "Plain", "key": "plain"}), &authorized("house")).unwrap();
+        assert_eq!(plain["id"], 777);
+        std::env::remove_var("RELAY_MCP_WRITE_TOKEN");
+    }
+}

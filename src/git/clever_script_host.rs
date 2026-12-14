@@ -67,7 +67,24 @@ fn git_exports(repo_root: PathBuf, branch: String) -> CsValue {
             Ok(CsValue::String(B64.encode(bytes)))
         })
     };
+    // `ctx.files` values are base64 blobs of the pushed content; hooks decode them here because
+    // `readFile` reads the branch tip, which is still the old commit during pre-receive.
+    let decode_b64 = Rc::new(|args: &[CsValue]| {
+        let text = args
+            .first()
+            .and_then(|v| match v {
+                CsValue::String(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .ok_or_else(|| "@relay/git decodeBase64 requires a string".to_string())?;
+        let bytes = B64.decode(text.trim()).map_err(|e| e.to_string())?;
+        Ok(CsValue::String(String::from_utf8_lossy(&bytes).into_owned()))
+    });
     let mut git = HashMap::new();
+    git.insert(
+        "decodeBase64".to_string(),
+        CsValue::NativeFn(NativeFnClosure(decode_b64)),
+    );
     git.insert(
         "readFile".to_string(),
         CsValue::NativeFn(NativeFnClosure(read)),

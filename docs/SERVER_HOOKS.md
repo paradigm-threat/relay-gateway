@@ -93,7 +93,7 @@ git:
 When a file is uploaded via the Relay `PUT` API:
 1.  The server checks `.relay.yaml` for `server.hooks.pre-commit`.
 2.  If found, it loads the CleverScript file (must end with `.cs`) and runs its default export with a JSON `context` (`old_commit`, `new_commit`, `branch`, `files`, `is_verified`, etc.).
-3.  Git APIs are available only via **`import { readFile, readFileBase64 } from '@relay/git'`** (reads from the **new** commit on the hook branch). There is **no** global `Relay`.
+3.  Git APIs are available only via **`import { readFile, readFileBase64, decodeBase64 } from '@relay/git'`** (reads from the **new** commit on the hook branch; `decodeBase64` turns `ctx.files` values into text). `readFile` throws for a missing path, so wrap it in `try/catch`. There is **no** global `Relay`.
 4.  If the runtime throws or the hook returns `false` / `{ ok: false }`, the commit is rejected.
 
 ### 2. Pre-Receive Hook (`git push`)

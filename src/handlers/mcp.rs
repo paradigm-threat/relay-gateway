@@ -5,6 +5,7 @@ use crate::git::index_policy;
 use crate::git::query::{execute_search_limited, execute_search_outcome};
 use crate::git::repo::{read_file_from_repo, read_relay_config};
 use crate::git::sqlite_index;
+use crate::handlers::mcp_taste::{self, McpCaller, ToolFailure};
 use crate::git::{get_branch_commit_info, open_repo};
 use crate::types::AppState;
 use crate::DEFAULT_BRANCH;
@@ -130,8 +131,12 @@ pub struct McpToolDef {
     #[serde(default)]
     pub aliases: Vec<String>,
     /// `query` | `git_read` | `json_match` | `events_lookup` | `research_status`
+    /// | `taste_read` | `taste_write` | `music_add_track` (the last two write to git).
     #[serde(default)]
     pub via: Option<String>,
+    /// Operation name for `taste_read` / `taste_write` tools.
+    #[serde(default)]
+    pub op: Option<String>,
     #[serde(default)]
     pub collection: Option<String>,
     #[serde(default)]
@@ -192,6 +197,107 @@ fn resolve_tool<'a>(manifest: &'a McpManifest, name: &'a str) -> Option<(&'a str
     None
 }
 
+fn is_write_via(via: &str) -> bool {
+    matches!(via, "taste_write" | "music_add_track")
+}
+
+fn feedback_entry_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["ref"],
+        "properties": {
+            "ref": { "type": "string", "description": "Song address <repo>:<id>, e.g. clevos-music:42" },
+            "thumb": { "type": ["string", "null"], "enum": ["up", "down", null] },
+            "stars": { "type": ["integer", "null"], "minimum": 1, "maximum": 5 },
+            "review": { "type": ["string", "null"], "maxLength": 4000 }
+        }
+    })
+}
+
+fn schema_for_op(via: &str, op: &str) -> Value {
+    let refs = json!({ "type": "array", "items": { "type": "string" }, "description": "<repo>:<id> refs" });
+    match (via, op) {
+        ("taste_read", "list_taste") => json!({
+            "type": "object",
+            "properties": {
+                "user": { "type": "string" },
+                "kind": { "type": "string", "enum": ["playlists", "feedback", "profile"], "default": "playlists" },
+                "repo": { "type": "string", "description": "Required for kind=feedback" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 5000 }
+            }
+        }),
+        ("taste_read", "get_filter_context") | ("taste_read", "apply_filter") => json!({
+            "type": "object",
+            "required": ["candidates"],
+            "properties": {
+                "user": { "type": "string" },
+                "candidates": refs,
+                "preset": { "type": "string" },
+                "pool": { "type": "boolean" },
+                "likeStars": { "type": "integer", "minimum": 1, "maximum": 5 },
+                "dislikeStars": { "type": "integer", "minimum": 1, "maximum": 5 }
+            }
+        }),
+        ("taste_write", "set_feedback") => feedback_entry_schema(),
+        ("taste_write", "batch_feedback") => json!({
+            "type": "object",
+            "required": ["entries"],
+            "properties": { "entries": { "type": "array", "maxItems": 2000, "items": feedback_entry_schema() } }
+        }),
+        ("taste_write", "save_playlist") => json!({
+            "type": "object",
+            "required": ["slug", "name", "tracks"],
+            "properties": {
+                "slug": { "type": "string" },
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "tracks": refs
+            }
+        }),
+        ("taste_write", "delete_playlist") => json!({
+            "type": "object",
+            "required": ["slug"],
+            "properties": { "slug": { "type": "string" } }
+        }),
+        ("taste_write", "set_filter_profile") => json!({
+            "type": "object",
+            "properties": {
+                "enabled": { "type": "boolean" },
+                "follows": { "type": "array", "items": { "type": "string" }, "maxItems": 50 },
+                "preset": { "type": "string" },
+                "rules": { "type": ["string", "null"], "description": "CleverScript source" },
+                "display_name": { "type": ["string", "null"] }
+            }
+        }),
+        ("taste_write", "batch_update") => json!({
+            "type": "object",
+            "properties": {
+                "feedback": { "type": "array", "items": feedback_entry_schema() },
+                "playlists": { "type": "array", "items": { "type": "object" } },
+                "removePlaylists": { "type": "array", "items": { "type": "string" } },
+                "profile": { "type": "object" }
+            }
+        }),
+        ("music_add_track", _) => json!({
+            "type": "object",
+            "required": ["title"],
+            "properties": {
+                "title": { "type": "string" },
+                "artist": { "type": "string" },
+                "album": { "type": "string" },
+                "key": { "type": "string", "description": "data/<key>/ directory; defaults to youtube_id or ocr-<ocr_id>" },
+                "duration_ms": { "type": "integer" },
+                "youtube_id": { "type": "string" },
+                "ocr_id": { "type": "string", "description": "OCR00776; repos with catalog/id_source take this number as the permanent id" },
+                "availability": { "type": "string" },
+                "path": { "type": "string" },
+                "origin": { "type": "string" }
+            }
+        }),
+        _ => json!({ "type": "object" }),
+    }
+}
+
 fn schema_for_via(via: &str) -> Value {
     match via {
         "git_read" => json!({
@@ -245,10 +351,14 @@ fn tools_list_payload(manifest: &McpManifest) -> Value {
     let mut tools = Vec::new();
     for (name, def) in &manifest.tools {
         let via = def.via.as_deref().unwrap_or("query");
-        let schema = def
-            .input_schema
-            .clone()
-            .unwrap_or_else(|| schema_for_via(via));
+        let schema = def.input_schema.clone().unwrap_or_else(|| {
+            if matches!(via, "taste_read" | "taste_write" | "music_add_track") {
+                schema_for_op(via, def.op.as_deref().unwrap_or(name))
+            } else {
+                schema_for_via(via)
+            }
+        });
+        let read_only = !is_write_via(via);
         let mut names = vec![name.clone()];
         names.extend(def.aliases.clone());
         for n in names {
@@ -256,7 +366,7 @@ fn tools_list_payload(manifest: &McpManifest) -> Value {
                 "name": n,
                 "description": def.description.clone().unwrap_or_default(),
                 "inputSchema": schema,
-                "annotations": { "readOnlyHint": true }
+                "annotations": { "readOnlyHint": read_only }
             }));
         }
     }
@@ -401,12 +511,36 @@ fn call_tool(
     manifest: &McpManifest,
     tool_name: &str,
     arguments: &Value,
+    caller: &McpCaller,
 ) -> Value {
     let repo_full = state.repo_path.join(format!("{}.git", repo_name));
-    let Some((_canonical, def)) = resolve_tool(manifest, tool_name) else {
+    let Some((canonical, def)) = resolve_tool(manifest, tool_name) else {
         return json_tool_error(format!("unknown tool: {tool_name}"));
     };
     let via = def.via.as_deref().unwrap_or("query");
+
+    if matches!(via, "taste_read" | "taste_write" | "music_add_track") {
+        let op = def.op.as_deref().unwrap_or(canonical);
+        let outcome = match via {
+            "taste_read" => mcp_taste::taste_read(state, repo_name, branch, op, arguments, caller),
+            "taste_write" => mcp_taste::taste_write(state, repo_name, branch, op, arguments, caller),
+            _ => mcp_taste::music_add_track(state, repo_name, branch, arguments, caller),
+        };
+        return match outcome {
+            Ok(data) => json_tool_result(data),
+            Err(ToolFailure::RateLimited { retry_after_secs }) => json!({
+                "content": [{
+                    "type": "text",
+                    "text": format!(
+                        "rate limited: one commit per user per interval; retry in {retry_after_secs}s"
+                    )
+                }],
+                "isError": true,
+                "structuredContent": { "error": "rate_limited", "retry_after_secs": retry_after_secs }
+            }),
+            Err(ToolFailure::Other(e)) => json_tool_error(e.to_string()),
+        };
+    }
 
     let result = (|| -> anyhow::Result<Value> {
         match via {
@@ -664,6 +798,7 @@ fn handle_jsonrpc(
     branch: &str,
     manifest: &McpManifest,
     body: &Value,
+    caller: &McpCaller,
 ) -> Value {
     let id = body.get("id").cloned().unwrap_or(Value::Null);
     let method = body.get("method").and_then(|m| m.as_str()).unwrap_or("");
@@ -695,7 +830,7 @@ fn handle_jsonrpc(
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 // tools/call errors are returned as tool results with isError (MCP convention),
                 // not as JSON-RPC errors, when the method itself is valid.
-                Ok(call_tool(state, repo_name, branch, manifest, name, &args))
+                Ok(call_tool(state, repo_name, branch, manifest, name, &args, caller))
             }
         }
         "ping" => Ok(json!({})),
@@ -737,6 +872,15 @@ fn mcp_enabled(state: &AppState, repo_name: &str, branch: &str) -> bool {
     let cfg = read_relay_config(&repo, &oid).unwrap_or_default();
     index_policy::clever_mcp_hook_path(&cfg).is_some()
         || read_file_from_repo(&repo_full, branch, "mcp.yaml").is_ok()
+}
+
+/// `Some(secs)` when a (non-batch) tool result says the taste commit limit was hit.
+fn rate_limit_retry_after(resp: &Value) -> Option<u64> {
+    let sc = resp.pointer("/result/structuredContent")?;
+    if sc.get("error").and_then(|v| v.as_str()) != Some("rate_limited") {
+        return None;
+    }
+    sc.get("retry_after_secs").and_then(|v| v.as_u64())
 }
 
 fn json_response(status: StatusCode, body: Value) -> Response {
@@ -867,19 +1011,27 @@ pub async fn post_mcp(
     };
 
     let manifest = load_manifest(&repo_full, branch);
+    let caller = McpCaller::from_headers(&headers);
 
     if let Value::Array(batch) = &body {
         let out: Vec<Value> = batch
             .iter()
-            .map(|b| handle_jsonrpc(&state, &repo, branch, &manifest, b))
+            .map(|b| handle_jsonrpc(&state, &repo, branch, &manifest, b, &caller))
             .filter(|r| r.as_object().map(|o| !o.is_empty()).unwrap_or(true))
             .collect();
         return json_response(StatusCode::OK, Value::Array(out));
     }
 
-    let resp = handle_jsonrpc(&state, &repo, branch, &manifest, &body);
+    let resp = handle_jsonrpc(&state, &repo, branch, &manifest, &body, &caller);
     if resp.as_object().map(|o| o.is_empty()).unwrap_or(false) {
         return StatusCode::ACCEPTED.into_response();
+    }
+    if let Some(retry_after) = rate_limit_retry_after(&resp) {
+        let mut out = json_response(StatusCode::TOO_MANY_REQUESTS, resp);
+        if let Ok(v) = header::HeaderValue::from_str(&retry_after.to_string()) {
+            out.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return out;
     }
     json_response(StatusCode::OK, resp)
 }
@@ -923,5 +1075,39 @@ mod tests {
         assert_eq!(overlap, full);
         let none = blip_overlap_years(1200, 1800);
         assert_eq!(none, 0);
+    }
+
+    #[test]
+    fn rate_limited_tool_result_maps_to_retry_after() {
+        let resp = json!({
+            "jsonrpc": "2.0", "id": 1,
+            "result": { "isError": true, "structuredContent": { "error": "rate_limited", "retry_after_secs": 1234 } }
+        });
+        assert_eq!(rate_limit_retry_after(&resp), Some(1234));
+        let ok = json!({ "result": { "isError": false } });
+        assert_eq!(rate_limit_retry_after(&ok), None);
+        let other = json!({ "result": { "structuredContent": { "error": "nope" } } });
+        assert_eq!(rate_limit_retry_after(&other), None);
+    }
+
+    #[test]
+    fn write_tools_are_not_marked_read_only() {
+        let manifest: McpManifest = serde_yaml::from_str(
+            "tools:\n  set_feedback:\n    via: taste_write\n    op: set_feedback\n  list_taste:\n    via: taste_read\n    op: list_taste\n  add_track:\n    via: music_add_track\n",
+        )
+        .unwrap();
+        let list = tools_list_payload(&manifest);
+        let tools = list["tools"].as_array().unwrap();
+        let hint = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .map(|t| t["annotations"]["readOnlyHint"].clone())
+        };
+        assert_eq!(hint("set_feedback"), Some(json!(false)));
+        assert_eq!(hint("add_track"), Some(json!(false)));
+        assert_eq!(hint("list_taste"), Some(json!(true)));
+        let set = tools.iter().find(|t| t["name"] == "set_feedback").unwrap();
+        assert_eq!(set["inputSchema"]["required"][0], "ref");
     }
 }

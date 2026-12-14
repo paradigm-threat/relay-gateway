@@ -64,7 +64,21 @@ tools:
 | `events_lookup` | Find timeline event by `eventId` / `titleQuery`; return signed year + calendar / blip-adjusted elapsed |
 | `research_status` | Coverage envelope from QUERY hits (`not_in_corpus` / `partial`) |
 
+| `taste_read` | Taste repo reads selected by `op`: `list_taste`, `get_filter_context`, `apply_filter` (see `clevos-music-taste`) |
+| `taste_write` | Taste repo writes selected by `op`: `set_feedback`, `batch_feedback`, `save_playlist`, `delete_playlist`, `set_filter_profile`, `batch_update` |
+| `music_add_track` | Create a track in a music catalog with its permanent id (`catalog/next_id`, optional `catalog/id_source`) |
+
 `tools/list` ships per-`via` **inputSchema** (overridable with `inputSchema:` in yaml) and `readOnlyHint: true`. Tool failures use MCP **`isError: true`** content results (not JSON-RPC errors) when `tools/call` itself is valid.
+
+## Write tools
+
+`taste_write` and `music_add_track` commit to the repo and are marked `readOnlyHint: false`.
+
+- **Auth.** Set `RELAY_MCP_WRITE_TOKEN` on the gateway and send `Authorization: Bearer <token>`. With the variable unset every write tool fails. Read tools never need it.
+- **User.** `X-Relay-User` (default `house`) names the acting user for taste writes.
+- **Commits.** The gateway is the committer. One tool call is one unsigned commit (all entries of a batch together) on the request branch. The repo's `.relay.yaml` must allow it: `git.branchRules` that cover the branch with `allowUnsigned: true`. The repo's pre-commit hook runs on every write.
+- **Limit.** Taste writes are limited to one commit per user per repo per hour (`RELAY_TASTE_MIN_COMMIT_INTERVAL_SECS`, default 3600; state in `<repos_root>/.taste-commits.json`). A write inside the window changes nothing and returns HTTP **429** with `Retry-After: <secs>` and a JSON-RPC result `{ isError: true, structuredContent: { error: "rate_limited", retry_after_secs } }`. In a JSON-RPC batch the 429 mapping does not apply; read `structuredContent` per result.
+- **Inline Filter rules.** `apply_filter` ignores `filter_rules` from a profile unless `RELAY_TASTE_ALLOW_INLINE_RULES=1`.
 
 ## Cursor / HTTP client
 

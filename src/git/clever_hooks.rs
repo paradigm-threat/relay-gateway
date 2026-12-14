@@ -744,3 +744,117 @@ export default function run(ctx) {
         assert_eq!(body, payload);
     }
 }
+
+/// Music catalog repos ship `hooks/server/pre-receive.cs` (permanent track ids). The hook lives in
+/// the content repos next to this one; tests skip when that checkout is absent.
+#[cfg(test)]
+mod music_id_hook_tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+    use git2::{Repository, Signature};
+    use tempfile::tempdir;
+
+    fn hook_source() -> Option<String> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../clevos-music/hooks/server/pre-receive.cs");
+        std::fs::read_to_string(p).ok()
+    }
+
+    fn run(next_id: Option<&str>, files: &[(&str, &str)]) -> Option<serde_json::Value> {
+        let src = hook_source()?;
+        let dir = tempdir().unwrap();
+        let repo_path = dir.path().join("m.git");
+        let repo = Repository::init_bare(&repo_path).unwrap();
+        let sig = Signature::now("t", "t@t").unwrap();
+        let mut root = repo.treebuilder(None).unwrap();
+        if let Some(n) = next_id {
+            let blob = repo.blob(format!("{n}\n").as_bytes()).unwrap();
+            let mut cat = repo.treebuilder(None).unwrap();
+            cat.insert("next_id", blob, 0o100644).unwrap();
+            root.insert("catalog", cat.write().unwrap(), 0o040000).unwrap();
+        }
+        let tree = repo.find_tree(root.write().unwrap()).unwrap();
+        repo.commit(Some("refs/heads/main"), &sig, &sig, "c", &tree, &[])
+            .unwrap();
+        let mut map = serde_json::Map::new();
+        for (path, text) in files {
+            map.insert((*path).to_string(), serde_json::json!(B64.encode(text)));
+        }
+        let ctx = serde_json::json!({ "files": map, "branch": "main" });
+        Some(run_clever_hook(&src, &ctx, repo_path, "main".into(), false).unwrap())
+    }
+
+    fn rejected(v: &serde_json::Value, needle: &str) -> bool {
+        v["ok"] == serde_json::json!(false)
+            && v["error"].as_str().is_some_and(|e| e.contains(needle))
+    }
+
+    const META: &str = "id: 3\ntitle: \"t\"\n";
+
+    #[test]
+    fn accepts_valid_new_track() {
+        let Some(v) = run(Some("5"), &[("data/abc/meta.yaml", META)]) else { return };
+        assert_eq!(v, serde_json::json!(true), "{v}");
+    }
+
+    #[test]
+    fn ignores_commits_without_meta_changes() {
+        let Some(v) = run(None, &[("catalog/browse.jsonl", "{}")]) else { return };
+        assert_eq!(v, serde_json::json!(true));
+    }
+
+    #[test]
+    fn rejects_missing_id() {
+        let Some(v) = run(Some("5"), &[("data/abc/meta.yaml", "title: \"t\"\n")]) else { return };
+        assert!(rejected(&v, "missing id"), "{v}");
+    }
+
+    #[test]
+    fn rejects_non_integer_or_quoted_id() {
+        for bad in ["id: \"3\"\n", "id: 0\n", "id: -2\n", "id: 3.5\n", "id: abc\n"] {
+            let Some(v) = run(Some("9"), &[("data/abc/meta.yaml", bad)]) else { return };
+            assert!(rejected(&v, "positive integer"), "{bad}: {v}");
+        }
+    }
+
+    #[test]
+    fn rejects_id_at_or_above_next_id() {
+        let Some(v) = run(Some("3"), &[("data/abc/meta.yaml", META)]) else { return };
+        assert!(rejected(&v, "not below catalog/next_id"), "{v}");
+    }
+
+    #[test]
+    fn accepts_id_when_same_commit_raises_next_id() {
+        let Some(v) = run(
+            Some("2"),
+            &[("data/abc/meta.yaml", META), ("catalog/next_id", "4\n")],
+        ) else {
+            return;
+        };
+        assert_eq!(v, serde_json::json!(true), "{v}");
+    }
+
+    #[test]
+    fn rejects_duplicate_ids_inside_one_commit() {
+        let Some(v) = run(
+            Some("9"),
+            &[("data/a/meta.yaml", META), ("data/b/meta.yaml", META)],
+        ) else {
+            return;
+        };
+        assert!(rejected(&v, "more than one track"), "{v}");
+    }
+
+    #[test]
+    fn rejects_missing_next_id_file() {
+        let Some(v) = run(None, &[("data/abc/meta.yaml", META)]) else { return };
+        assert!(rejected(&v, "next_id is missing"), "{v}");
+    }
+
+    #[test]
+    fn rejects_bad_next_id() {
+        let Some(v) = run(Some("9"), &[("catalog/next_id", "nope\n")]) else { return };
+        assert!(rejected(&v, "next_id must hold"), "{v}");
+    }
+}

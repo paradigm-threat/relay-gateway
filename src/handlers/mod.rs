@@ -7,6 +7,7 @@ pub mod hits;
 pub mod ipfs;
 pub mod mcp;
 pub mod mcp_os;
+pub mod mcp_taste;
 pub mod mesh_sync;
 pub mod node_api;
 pub mod query;

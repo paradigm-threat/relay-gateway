@@ -261,6 +261,147 @@ pub fn write_file_to_repo(
     Ok((commit_oid.to_string(), branch.to_string()))
 }
 
+/// One path edit in a multi-file commit: `content: None` deletes the path.
+#[derive(Debug, Clone)]
+pub struct FileChange {
+    pub path: String,
+    pub content: Option<Vec<u8>>,
+}
+
+type TreeEdit = (Vec<String>, Option<Oid>);
+
+/// Apply edits under `base`; returns the new tree oid and whether it ended up empty.
+fn apply_tree_edits(
+    repo: &Repository,
+    base: Option<&git2::Tree>,
+    edits: &[TreeEdit],
+) -> anyhow::Result<(Oid, bool)> {
+    let mut tb = repo.treebuilder(base)?;
+    let mut groups: std::collections::BTreeMap<String, Vec<TreeEdit>> = Default::default();
+    for (comps, blob) in edits {
+        if comps.len() == 1 {
+            match blob {
+                Some(oid) => {
+                    tb.insert(&comps[0], *oid, 0o100644)?;
+                }
+                None => {
+                    let _ = tb.remove(&comps[0]);
+                }
+            }
+        } else {
+            groups
+                .entry(comps[0].clone())
+                .or_default()
+                .push((comps[1..].to_vec(), *blob));
+        }
+    }
+    for (head, sub_edits) in groups {
+        let sub_base = base
+            .and_then(|t| t.get_name(&head))
+            .filter(|e| e.kind() == Some(ObjectType::Tree))
+            .and_then(|e| repo.find_tree(e.id()).ok());
+        let (oid, empty) = apply_tree_edits(repo, sub_base.as_ref(), &sub_edits)?;
+        if empty {
+            let _ = tb.remove(&head);
+        } else {
+            tb.insert(&head, oid, 0o040000)?;
+        }
+    }
+    let empty = tb.len() == 0;
+    Ok((tb.write()?, empty))
+}
+
+fn safe_commit_path(path: &str) -> anyhow::Result<Vec<String>> {
+    let comps: Vec<String> = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    if comps.is_empty() || comps.iter().any(|c| c == ".." || c == "." || c.contains('\0')) {
+        anyhow::bail!("invalid path: {path}");
+    }
+    Ok(comps)
+}
+
+/// Commit many file edits as ONE commit on `branch`, running the repo's pre-commit hook on the
+/// changed files, then post-receive and SearchStore indexing. Used by MCP write tools.
+pub fn write_files_to_repo(
+    state: &AppState,
+    repo_name: &str,
+    branch: &str,
+    changes: &[FileChange],
+    message: &str,
+) -> Result<(String, String)> {
+    if changes.is_empty() {
+        anyhow::bail!("no changes to commit");
+    }
+    let repo = git::open_repo_for_state(state, repo_name)
+        .ok_or_else(|| anyhow::anyhow!("Repository not found"))?;
+    enforce_publish_origin_fence(repo.path(), state.node_fqdn.as_deref())
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let refname = format!("refs/heads/{}", branch);
+    let sig = Signature::now("relay", "relay@local")?;
+    let parent = repo
+        .find_reference(&refname)
+        .map_err(|_| anyhow::anyhow!("branch {branch} not found; push .relay.yaml via git first"))?
+        .peel_to_commit()?;
+    enforce_unsigned_http_allowed(
+        &repo.path().to_path_buf(),
+        branch,
+        Some(&parent.id().to_string()),
+    )
+    .map_err(|e| anyhow::anyhow!(e))?;
+
+    let mut edits: Vec<TreeEdit> = Vec::new();
+    let mut files = std::collections::HashMap::new();
+    for c in changes {
+        let comps = safe_commit_path(&c.path)?;
+        let blob = match &c.content {
+            Some(bytes) => {
+                files.insert(c.path.clone(), base64::encode(bytes));
+                Some(repo.blob(bytes)?)
+            }
+            None => None,
+        };
+        edits.push((comps, blob));
+    }
+    let base_tree = parent.tree()?;
+    let (tree_oid, _) = apply_tree_edits(&repo, Some(&base_tree), &edits)?;
+    let new_tree = repo.find_tree(tree_oid)?;
+    if new_tree.id() == base_tree.id() {
+        anyhow::bail!("no changes: tree is identical to the current tip");
+    }
+    let commit_oid = repo.commit(None, &sig, &sig, message, &new_tree, &[&parent])?;
+
+    let ctx = git::HookContext {
+        repo_path: repo.path().to_path_buf(),
+        old_commit: parent.id().to_string(),
+        new_commit: commit_oid.to_string(),
+        refname: refname.clone(),
+        branch: branch.to_string(),
+        files,
+        is_verified: true,
+    };
+    match git::execute_repo_hook(&ctx, "pre-commit") {
+        Ok(false) => anyhow::bail!("pre-commit hook rejected the change"),
+        Err(e) => anyhow::bail!("pre-commit hook error: {}", e),
+        Ok(true) => {}
+    }
+    match repo.find_reference(&refname) {
+        Ok(mut r) => {
+            r.set_target(commit_oid, message)?;
+        }
+        Err(_) => {
+            repo.reference(&refname, commit_oid, true, message)?;
+        }
+    }
+    let _ = git::execute_repo_hook(&ctx, "post-receive");
+    git::ensure_indexed_with_retries(&ctx, 3).map_err(|e| {
+        RepoEditError::Other(anyhow::anyhow!("SearchStore index failed after write: {e}"))
+    })?;
+    Ok((commit_oid.to_string(), branch.to_string()))
+}
+
 pub fn delete_file_in_repo(
     state: &AppState,
     repo_name: &str,

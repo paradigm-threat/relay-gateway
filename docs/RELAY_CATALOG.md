@@ -224,3 +224,7 @@ No binaries in Git for `hosted`; pointers only.
 - [PARADIGM_PARK_LOCAL.md](./PARADIGM_PARK_LOCAL.md) — local park SSR / tip hardening
 - [RELAY_BRANCH_POLICY_OPERATOR.md](./RELAY_BRANCH_POLICY_OPERATOR.md) — `.relay.yaml` checks
 - [RELAY_TRUST_AND_BOOTSTRAP.md](./RELAY_TRUST_AND_BOOTSTRAP.md) — anchors and trust root
+
+## Write-enabled thin repos
+
+Repos that take gateway writes (`clevos-music-taste` taste batches, `add_track` on `clevos-music` and `clevos-ocremix`; see [`RELAY_MCP.md`](./RELAY_MCP.md)) need `git.branchRules` in the tip's `.relay.yaml` that cover the publish branch with `allowUnsigned: true`. Without it the gateway refuses the HTTP write ("missing or invalid .relay.yaml" / "no git.branchRules"). Pair it with network policy on `git push`, and a content hook that validates every commit.
