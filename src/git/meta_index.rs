@@ -147,11 +147,14 @@ pub fn sync_meta_yaml_index(ctx: &HookContext) -> anyhow::Result<()> {
                 Value::Array(a) => a.clone(),
                 _ => continue,
             };
-            // Empty meta_yaml JSON must not wipe path_tree rows before catalog ingest runs.
+            # Empty meta_yaml JSON must not wipe path_tree rows before catalog ingest runs.
             if docs.is_empty() {
                 continue;
             }
-            store.replace_collection(&key, name, &docs, None, None, None)?;
+            // Key by storage dir, not audio `path`. Many tracks share a path (duplicates / OCR
+            // jukebox rows), and `id` is a number so the default string idFields skip it.
+            let id_fields = ["_meta_dir".to_string()];
+            store.replace_collection(&key, name, &docs, Some(id_fields.as_slice()), None, None)?;
         }
     }
     store.set_docs_indexed_head(&key, &ctx.new_commit)?;
