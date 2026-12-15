@@ -147,7 +147,7 @@ pub fn sync_meta_yaml_index(ctx: &HookContext) -> anyhow::Result<()> {
                 Value::Array(a) => a.clone(),
                 _ => continue,
             };
-            # Empty meta_yaml JSON must not wipe path_tree rows before catalog ingest runs.
+            // Empty meta_yaml JSON must not wipe path_tree rows before catalog ingest runs.
             if docs.is_empty() {
                 continue;
             }
