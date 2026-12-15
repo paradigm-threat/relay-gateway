@@ -213,6 +213,21 @@ impl ksni::Tray for ClevosTray {
                     );
                     continue;
                 }
+                if matches!(
+                    action.as_str(),
+                    "music_prev" | "music_toggle" | "music_next" | "music_open"
+                ) {
+                    let act = action.clone();
+                    items.push(
+                        StandardItem {
+                            label: it.label.clone(),
+                            activate: Box::new(move |_| music_tray_action(&act)),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                    continue;
+                }
                 if action.is_empty()
                     || it.r#type.eq_ignore_ascii_case("label")
                     || !it.enabled
@@ -227,6 +242,7 @@ impl ksni::Tray for ClevosTray {
                     );
                     continue;
                 }
+                // Default: open (or any other open-like action with a URL).
                 let url = if it.url.starts_with("http://") || it.url.starts_with("https://") {
                     it.url.clone()
                 } else if it.url.is_empty() {
@@ -447,6 +463,78 @@ fn request_quit() {
     std::process::exit(0);
 }
 
+/// Fleet tray music controls → MPRIS (`playerctl`) for `clevertree-music`, else start the app.
+fn music_tray_action(action: &str) {
+    tracing::info!(%action, "tray music action");
+    match action {
+        "music_open" => {
+            ensure_clevertree_music();
+        }
+        "music_prev" | "music_toggle" | "music_next" => {
+            let cmd = match action {
+                "music_prev" => "previous",
+                "music_next" => "next",
+                _ => "play-pause",
+            };
+            if !playerctl_music(cmd) {
+                ensure_clevertree_music();
+                // Give MPRIS a moment after cold start, then retry once for toggle/play.
+                if matches!(action, "music_toggle" | "music_next" | "music_prev") {
+                    std::thread::spawn({
+                        let cmd = cmd.to_string();
+                        move || {
+                            std::thread::sleep(Duration::from_millis(800));
+                            let _ = playerctl_music(&cmd);
+                        }
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn playerctl_music(cmd: &str) -> bool {
+    // Prefer the Clevertree music player when several MPRIS clients exist.
+    let players = Command::new("playerctl")
+        .args(["-l"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let target = players
+        .lines()
+        .map(str::trim)
+        .find(|p| {
+            let l = p.to_ascii_lowercase();
+            l.contains("clevertree") || l.contains("music-desktop")
+        })
+        .map(|s| s.to_string());
+    let mut c = Command::new("playerctl");
+    if let Some(p) = target.as_deref() {
+        c.args(["-p", p, cmd]);
+    } else {
+        c.arg(cmd);
+    }
+    match c.status() {
+        Ok(s) if s.success() => true,
+        _ => false,
+    }
+}
+
+fn ensure_clevertree_music() {
+    for bin in ["clevertree-music", "music-desktop"] {
+        if Command::new(bin).spawn().is_ok() {
+            tracing::info!(%bin, "started music desktop");
+            return;
+        }
+    }
+    // Desktop entry fallback.
+    let _ = Command::new("gtk-launch").arg("clevertree-music").spawn();
+    let _ = Command::new("xdg-open").arg("clevertree://component/ct-music").spawn();
+}
+
 fn resolve_hook() -> PathBuf {
     if let Ok(p) = std::env::var("CLEVOS_TRAY_MENU_HOOK") {
         let pb = PathBuf::from(p);
@@ -612,7 +700,13 @@ fn menu_acceptable(doc: &MenuDoc) -> bool {
         return false;
     }
     doc.items.iter().any(|i| {
-        i.action.eq_ignore_ascii_case("open") || i.action.eq_ignore_ascii_case("quit")
+        let a = i.action.to_ascii_lowercase();
+        a == "open"
+            || a == "quit"
+            || a == "music_prev"
+            || a == "music_toggle"
+            || a == "music_next"
+            || a == "music_open"
     })
 }
 
@@ -898,5 +992,25 @@ mod tests {
             shell_deep_link("https://clevos.app/inbox/?box=clevertree.net", false),
             "https://clevos.app/?open=inbox&box=clevertree.net"
         );
+    }
+
+    #[test]
+    fn menu_doc_accepts_music_actions() {
+        let raw = r#"{
+          "tooltip": "ClevOS",
+          "items": [
+            {"label": "Previous", "action": "music_prev"},
+            {"label": "Play/Pause", "action": "music_toggle"},
+            {"label": "Next", "action": "music_next"},
+            {"label": "Open Music", "action": "music_open"},
+            {"label": "Quit", "action": "quit"}
+          ]
+        }"#;
+        let doc: MenuDoc = serde_json::from_str(raw).unwrap();
+        assert!(menu_acceptable(&doc));
+        assert!(doc
+            .items
+            .iter()
+            .any(|i| i.action.eq_ignore_ascii_case("music_toggle")));
     }
 }
