@@ -771,10 +771,19 @@ install_binaries() {
   [[ -f "$INSTALL/bin/relay-ipfs-pin-catalog" ]] && chmod +x "$INSTALL/bin/relay-ipfs-pin-catalog"
   rm -f "$INSTALL/bin/relay-server"
   chown -R relay:relay "$INSTALL"
+  restore_chat_owner
   lock_relay_env_permissions
   for h in pre-receive post-receive post-update update; do
     ln -sf "$INSTALL/bin/relay-hook-handler" "$INSTALL/hooks/$h"
   done
+}
+
+# The chat stack (Ergo, chat-edge) runs as relay-chat with /opt/relay/chat as its only
+# writable path; the blanket `chown -R relay` over $INSTALL must not take that away.
+restore_chat_owner() {
+  if id relay-chat >/dev/null 2>&1 && [[ -d "$INSTALL/chat" ]]; then
+    chown -R relay-chat:relay-chat "$INSTALL/chat"
+  fi
 }
 
 write_gitconfig_hooks() {
@@ -1831,6 +1840,7 @@ do_repair() {
   lt_en="$(jq -r '.features.libretranslate_api.enabled // false' "$FEATURES_JSON" 2>/dev/null || echo false)"
   mail_en="$(jq -r '.features.inbound_mail.enabled // false' "$FEATURES_JSON" 2>/dev/null || echo false)"
   chown -R relay:relay "$INSTALL"
+  restore_chat_owner
   install_binaries
   write_gitconfig_hooks
   write_systemd_core
