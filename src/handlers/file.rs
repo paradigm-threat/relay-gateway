@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use axum::{
     extract::{Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use tracing::{error, info, warn};
@@ -55,11 +55,11 @@ pub async fn handle_get_file(
                 if let Some(resp) = crate::git::web_assets::try_pinned_web_asset(&state, &decoded) {
                     return resp;
                 }
-                if let Some(resp) = try_static(&state, &decoded).await {
+                if let Some(resp) = try_static_conditional(&state, &decoded, &headers).await {
                     return resp;
                 }
             }
-        } else if let Some(resp) = try_static(&state, &decoded).await {
+        } else if let Some(resp) = try_static_conditional(&state, &decoded, &headers).await {
             // No Host→repo: disk static only (no catalog capture).
             return resp;
         }
@@ -67,7 +67,7 @@ pub async fn handle_get_file(
 
     let repo_name: String;
     if repo_name_opt.is_none() {
-        if let Some(resp) = try_static(&state, &decoded).await {
+        if let Some(resp) = try_static_conditional(&state, &decoded, &headers).await {
             return resp;
         }
         if let Some(resp) = node_repo_door_hint(&state, &headers, &decoded) {
@@ -173,7 +173,7 @@ pub async fn handle_get_file(
             if hook_resp.status() != StatusCode::NOT_FOUND {
                 return hook_resp;
             }
-            if let Some(resp) = try_static(&state, &decoded).await {
+            if let Some(resp) = try_static_conditional(&state, &decoded, &headers).await {
                 return resp;
             }
             return hook_resp;
@@ -183,6 +183,19 @@ pub async fn handle_get_file(
 
 #[cfg(test)]
 mod static_path_tests {
+    use super::static_cache_control;
+
+    #[test]
+    fn hashed_chunks_are_immutable_and_stable_names_revalidate() {
+        let forever = "public, max-age=31536000, immutable";
+        assert_eq!(static_cache_control("assets/relay-runtime-web-NVMTR43Q.js"), forever);
+        assert_eq!(static_cache_control("/assets/chunk-5Y3KDDJ2.js"), forever);
+        assert_eq!(static_cache_control("assets/embed.js"), "no-cache");
+        assert_eq!(static_cache_control("assets/embed.css"), "no-cache");
+        assert_eq!(static_cache_control("wasm/relay_runtime_pkg/relay_runtime_bg.wasm"), "no-cache");
+        assert_eq!(static_cache_control("assets/clevos-home-main.js"), "no-cache");
+    }
+
     use super::is_relay_runtime_static_path;
 
     #[test]
@@ -369,11 +382,63 @@ fn node_repo_door_hint(
     )
 }
 
+/// Content-hashed build outputs (esbuild `name-ABCD1234.js`) never change under a name, so they
+/// cache forever. Stable names (`embed.js`, WASM glue, `index.html`) change on every deploy and
+/// must revalidate, or a browser mixes an old entry with chunks a new deploy no longer has.
+fn static_cache_control(rel: &str) -> &'static str {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+    let hashed = stem.rsplit_once('-').is_some_and(|(_, h)| {
+        h.len() == 8 && h.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    });
+    if hashed {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
+}
+
+fn static_etag(meta: &std::fs::Metadata) -> String {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("W/\"{:x}-{:x}\"", meta.len(), mtime)
+}
+
 /// Try to serve a file from static paths
 pub async fn try_static(state: &AppState, rel: &str) -> Option<Response> {
+    try_static_conditional(state, rel, &HeaderMap::new()).await
+}
+
+/// [`try_static`] that answers `304 Not Modified` when `If-None-Match` matches the file's ETag.
+pub async fn try_static_conditional(
+    state: &AppState,
+    rel: &str,
+    req_headers: &HeaderMap,
+) -> Option<Response> {
     for base in &state.static_paths {
         let candidate = base.join(rel.trim_start_matches('/'));
         if candidate.is_file() {
+            let etag = std::fs::metadata(&candidate).ok().map(|m| static_etag(&m));
+            let cache = axum::http::HeaderValue::from_static(static_cache_control(rel));
+            if let Some(ref tag) = etag {
+                let matched = req_headers
+                    .get(axum::http::header::IF_NONE_MATCH)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.split(',').any(|t| t.trim() == tag || t.trim() == "*"));
+                if matched {
+                    let mut resp = StatusCode::NOT_MODIFIED.into_response();
+                    let headers = resp.headers_mut();
+                    headers.insert(axum::http::header::CACHE_CONTROL, cache);
+                    if let Ok(v) = axum::http::HeaderValue::from_str(tag) {
+                        headers.insert(axum::http::header::ETAG, v);
+                    }
+                    return Some(resp);
+                }
+            }
             match tokio::fs::read(&candidate).await {
                 Ok(bytes) => {
                     let ct = mime_guess::from_path(&candidate)
@@ -383,10 +448,10 @@ pub async fn try_static(state: &AppState, rel: &str) -> Option<Response> {
                     let mut resp =
                         (StatusCode::OK, [("Content-Type", ct.clone())], bytes).into_response();
                     let headers = resp.headers_mut();
-                    headers.insert(
-                        axum::http::header::CACHE_CONTROL,
-                        axum::http::HeaderValue::from_static("public, max-age=3600"),
-                    );
+                    headers.insert(axum::http::header::CACHE_CONTROL, cache);
+                    if let Some(v) = etag.and_then(|t| axum::http::HeaderValue::from_str(&t).ok()) {
+                        headers.insert(axum::http::header::ETAG, v);
+                    }
                     headers.insert(
                         axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
                         axum::http::HeaderValue::from_static("*"),

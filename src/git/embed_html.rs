@@ -466,7 +466,7 @@ pub fn embed_html_document_with_assets_and_seo_extras(
 /// the embed module script (SSR-static). No `</script>` may appear inside, nor the literal
 /// embed script file name ([`strip_embed_js_scripts`] searches for it).
 const BOOT_GUARD_SCRIPT: &str = r#"(function(){var W=window,D=document,G={errors:[],failed:[]},MS=25000,shown=null;W.__relayBootGuard=G;
-W.addEventListener('error',function(e){var t=e&&e.target;if(t&&t!==W&&(t.tagName==='SCRIPT'||t.tagName==='LINK')){G.failed.push(String(t.src||t.href||t.tagName));return}
+W.addEventListener('error',function(e){var t=e&&e.target;if(t&&t!==W&&t.tagName){if(t.tagName==='SCRIPT'||t.tagName==='LINK')G.failed.push(String(t.src||t.href||t.tagName));return}
 if(G.errors.length<20)G.errors.push(String(e&&e.message||'error')+(e&&e.filename?' at '+e.filename+':'+e.lineno+':'+e.colno:''))},true);
 W.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;if(G.errors.length<20)G.errors.push('Unhandled promise rejection: '+String(r&&r.message||r))});
 function line(p,t,c){var d=D.createElement('div');d.textContent=t;if(c)d.style.cssText=c;p.appendChild(d)}

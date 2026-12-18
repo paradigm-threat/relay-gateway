@@ -705,9 +705,23 @@ install_binaries() {
   _copy_bin_if_needed "$src/relay-hook-handler" "$INSTALL/bin/relay-hook-handler"
   _copy_bin_if_needed "$src/relay-git-proxy" "$INSTALL/bin/relay-git-proxy"
   if [[ -d "$src/www" ]]; then
+    # Keep recent content-hashed chunks from the previous deploy: a browser still holding the
+    # old embed.js imports them by name until it revalidates. Everything else is replaced;
+    # kept chunks age out after 7 days.
+    local keep=""
+    if [[ -d "$INSTALL/www/assets" ]]; then
+      keep="$(mktemp -d)"
+      find "$INSTALL/www/assets" -maxdepth 1 -type f -mtime -7 -regextype posix-extended \
+        -regex '.*-[A-Z0-9]{8}\.(js|css)(\.map)?' -exec cp -a {} "$keep/" \; 2>/dev/null || true
+    fi
     rm -rf "$INSTALL/www"
     mkdir -p "$INSTALL/www"
     cp -a "$src/www/." "$INSTALL/www/"
+    if [[ -n "$keep" ]]; then
+      mkdir -p "$INSTALL/www/assets"
+      cp -an "$keep/." "$INSTALL/www/assets/" 2>/dev/null || true
+      rm -rf "$keep"
+    fi
   fi
   mkdir -p "$INSTALL/state"
   if [[ -f "$src/deploy-manifest.json" ]]; then
