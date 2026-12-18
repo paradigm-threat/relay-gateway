@@ -421,16 +421,23 @@ pub fn embed_html_document_with_assets_and_seo_extras(
     // SSR-static (omit_embed_js): mark hydrated so park CSS does not wait on CleverScript.
     let omit_embed = extras.omit_embed_js && !extras.csr_placeholder;
     let hydrated_attr = if omit_embed { "1" } else { "0" };
-    let embed_scripts = if omit_embed {
-        format!(
-            r#"  <script type="application/json" id="relay-embed-config">{json}</script>
+    let (embed_scripts, boot_guard) = if omit_embed {
+        (
+            format!(
+                r#"  <script type="application/json" id="relay-embed-config">{json}</script>
 "#
+            ),
+            String::new(),
         )
     } else {
-        format!(
-            r#"  <script type="application/json" id="relay-embed-config">{json}</script>
+        (
+            format!(
+                r#"  <script type="application/json" id="relay-embed-config">{json}</script>
   <script type="module" src="{assets}/embed.js"></script>
+  <noscript><p style="font:16px system-ui,sans-serif;margin:2rem">This site needs JavaScript to run.</p></noscript>
 "#
+            ),
+            format!("\n  <script>{BOOT_GUARD_SCRIPT}</script>"),
         )
     };
     format!(
@@ -442,7 +449,7 @@ pub fn embed_html_document_with_assets_and_seo_extras(
   <meta name="color-scheme" content="light dark"/>
   <title>{title_repo}</title>{seo_tags}
   <link rel="stylesheet" href="{assets}/embed.css"/>
-  <style>html,body,#root{{margin:0;height:100%;}}{placeholder_style}</style>{theme_style}
+  <style>html,body,#root{{margin:0;height:100%;}}{placeholder_style}</style>{theme_style}{boot_guard}
 </head>
 <body>
   <div id="root"{root_attrs}>{root_inner}</div>
@@ -450,6 +457,36 @@ pub fn embed_html_document_with_assets_and_seo_extras(
 </html>"#,
     )
 }
+
+/// Last-resort boot guard, inlined so it runs even when every asset fails. It records
+/// script/stylesheet load failures and uncaught errors; if `#root` has not reached the
+/// runtime's `live` phase after `BOOT_GUARD_MS` and the runtime has not drawn its own
+/// `relay-hook-error` panel, it writes one (same look) saying what failed and where.
+/// It removes its panel if boot later reaches `live`, and stays idle on pages without
+/// the embed module script (SSR-static). No `</script>` may appear inside, nor the literal
+/// embed script file name ([`strip_embed_js_scripts`] searches for it).
+const BOOT_GUARD_SCRIPT: &str = r#"(function(){var W=window,D=document,G={errors:[],failed:[]},MS=25000,shown=null;W.__relayBootGuard=G;
+W.addEventListener('error',function(e){var t=e&&e.target;if(t&&t!==W&&(t.tagName==='SCRIPT'||t.tagName==='LINK')){G.failed.push(String(t.src||t.href||t.tagName));return}
+if(G.errors.length<20)G.errors.push(String(e&&e.message||'error')+(e&&e.filename?' at '+e.filename+':'+e.lineno+':'+e.colno:''))},true);
+W.addEventListener('unhandledrejection',function(e){var r=e&&e.reason;if(G.errors.length<20)G.errors.push('Unhandled promise rejection: '+String(r&&r.message||r))});
+function line(p,t,c){var d=D.createElement('div');d.textContent=t;if(c)d.style.cssText=c;p.appendChild(d)}
+function check(){var root=D.getElementById('root');if(!root||!D.querySelector('script[type="module"][src*="/embed"]'))return true;
+var ph=root.getAttribute('data-relay-boot-phase');if(ph==='live'){if(shown){shown.remove();shown=null}return true}
+if(shown||root.querySelector('.relay-hook-error'))return false;
+var p=D.createElement('div');p.className='relay-hook-error';p.setAttribute('role','alert');p.setAttribute('data-relay-boot-guard','1');
+p.style.cssText='font:13px/1.5 ui-monospace,monospace;color:#ffb4b4;background:#2a0f0f;border:1px solid #7f1d1d;border-radius:6px;padding:10px 12px;margin:8px;white-space:pre-wrap;overflow-wrap:anywhere;text-align:left;position:relative;z-index:2147483000';
+line(p,'This page could not start','font-weight:bold;color:#fecaca;margin-bottom:4px');
+var s=D.querySelector('script[type="module"][src*="/embed"]');
+if(!ph)line(p,'The app runtime ('+(s&&s.src)+') never started after '+MS/1000+'s.');
+else line(p,'Startup stopped at phase "'+ph+'": '+(root.getAttribute('data-relay-boot-message')||'(no message)')+(root.getAttribute('data-relay-boot-progress')?' ('+root.getAttribute('data-relay-boot-progress')+')':''));
+var dt=root.getAttribute('data-relay-boot-detail');if(dt)line(p,dt);
+for(var i=0;i<G.failed.length;i++)line(p,'Failed to load: '+G.failed[i]);
+for(var j=0;j<G.errors.length;j++)line(p,'Error: '+G.errors[j]);
+if(!G.failed.length&&!G.errors.length)line(p,'No error was reported: a script may still be downloading, or was blocked by the network, a proxy or an extension.');
+line(p,'page '+location.href+' · at '+new Date().toISOString()+' · '+navigator.userAgent,'margin-top:6px;color:#f87171;opacity:.8;font-size:12px');
+var b=D.createElement('button');b.type='button';b.textContent='Reload';b.style.cssText='margin-top:8px;font:inherit;cursor:pointer';b.onclick=function(){location.reload()};p.appendChild(b);
+root.insertBefore(p,root.firstChild);shown=p;if(W.console)console.error('[relay boot guard] '+p.innerText);return false}
+setTimeout(function tick(){if(!check())setTimeout(tick,3000)},MS)})();"#;
 
 /// Tip `.relay/client.json`: `{"hydrate": false}` disables CleverScript embed on successful SSR.
 /// Missing / invalid file → hydrate enabled (legacy default).
@@ -1572,6 +1609,14 @@ mod tests {
         );
         assert!(csr.contains("embed.js"), "{csr}");
         assert!(!csr.contains("data-relay-ssr="), "{csr}");
+        assert!(csr.contains("data-relay-boot-guard"), "hydrating shells carry the boot guard: {csr}");
+        assert!(csr.contains("<noscript>"), "{csr}");
+        assert!(!ssr.contains("data-relay-boot-guard"), "SSR-static pages have no runtime to guard: {ssr}");
+        let guard_at = csr.find("data-relay-boot-guard").unwrap();
+        assert!(guard_at < csr.find("</head>").unwrap(), "guard runs before the embed module");
+        assert!(!BOOT_GUARD_SCRIPT.contains("</script"), "guard must not close its own tag");
+        assert!(!BOOT_GUARD_SCRIPT.contains("embed.js"), "strip_embed_js_scripts keys on that name");
+        assert!(strip_embed_js_scripts(&csr).contains("data-relay-boot-guard"), "stripping keeps the (idle) guard");
     }
 
     #[test]
