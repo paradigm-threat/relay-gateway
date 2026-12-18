@@ -1,11 +1,13 @@
 pub mod authorized_repos;
 pub mod catalog_policy;
+pub mod clevos_auth;
 pub mod cli;
 pub mod config;
 pub mod dispatch;
 pub mod git;
 pub mod handlers;
 pub mod http_stats;
+pub mod permissions;
 pub mod inference_cache;
 pub mod si_console_state;
 pub mod si_curation_worker;

@@ -23,8 +23,8 @@ struct Inner {
     seen: HashSet<String>,
     /// True after the first successful poll seeds (or loads) the seen set.
     seeded: bool,
-    /// Learned nick for the allowlisted account (from inbound DMs).
-    operator_nick: Option<String>,
+    /// Learned nick per IRC SASL account (from inbound DMs).
+    account_nicks: HashMap<String, String>,
 }
 
 fn state() -> &'static Mutex<Inner> {
@@ -34,7 +34,7 @@ fn state() -> &'static Mutex<Inner> {
             short_to_full: HashMap::new(),
             seen: HashSet::new(),
             seeded: false,
-            operator_nick: None,
+            account_nicks: HashMap::new(),
         };
         if let Some((seen, seeded)) = load_seen() {
             inner.seen = seen;
@@ -51,7 +51,13 @@ fn env_truthy(key: &str) -> bool {
 }
 
 pub fn enabled() -> bool {
-    env_truthy("RELAY_OPS_MAIL_IRC") && operator_account().is_some()
+    if !env_truthy("RELAY_OPS_MAIL_IRC") {
+        return false;
+    }
+    operator_account().is_some()
+        || !relay_server::permissions::Permissions::load_default()
+            .all_accounts()
+            .is_empty()
 }
 
 fn operator_account() -> Option<String> {
@@ -61,35 +67,30 @@ fn operator_account() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// PRIVMSG target for notifies. Prefer learned nick, then env nick, then account name.
-/// Call only when the mail_irc state mutex is **not** already held (or use `notify_target_locked`).
-fn notify_target() -> Option<String> {
-    let account = operator_account()?;
-    let learned = state()
-        .lock()
-        .ok()
-        .and_then(|g| g.operator_nick.clone())
-        .filter(|s| !s.is_empty());
-    Some(notify_target_from(learned, &account))
-}
-
 fn notify_target_from(learned_nick: Option<String>, account: &str) -> String {
     if let Some(n) = learned_nick.filter(|s| !s.is_empty()) {
         return n;
     }
-    std::env::var("RELAY_OPS_MAIL_IRC_NICK")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| account.to_string())
+    if operator_account().as_deref() == Some(account) {
+        if let Ok(nick) = std::env::var("RELAY_OPS_MAIL_IRC_NICK") {
+            let trimmed = nick.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    account.to_string()
 }
 
 fn authorized(account: &str) -> bool {
-    let Some(want) = operator_account() else {
-        return false;
-    };
     let got = account.trim().to_ascii_lowercase();
-    !got.is_empty() && got == want
+    if got.is_empty() {
+        return false;
+    }
+    if relay_server::permissions::Permissions::load_default().has_account(&got) {
+        return true;
+    }
+    operator_account().as_deref() == Some(got.as_str())
 }
 
 fn seen_path() -> PathBuf {
@@ -298,11 +299,34 @@ fn chunk_body(prefix: &str, body: &str) -> Vec<String> {
 /// authorized account; `None` if not a mail command (or feature disabled). Unauthorized
 /// `!mail` is ignored silently.
 pub async fn handle_dm(app: &App, account: &str, nick: &str, text: &str) -> Option<Vec<String>> {
+    let text = text.trim();
+    let lower = text.to_ascii_lowercase();
+
+    // Support `!auth approve <code>` for IRC DM 2FA fallback regardless of mail_irc toggle.
+    if lower.starts_with("!auth") {
+        let args = text.split_whitespace().collect::<Vec<_>>();
+        if args.get(1).map(|s| s.eq_ignore_ascii_case("approve")).unwrap_or(false) {
+            let code = args.get(2).copied().unwrap_or("");
+            use relay_server::clevos_auth::IrcApproval;
+            let outcome = relay_server::clevos_auth::AuthStore::global()
+                .lock()
+                .map(|mut s| s.approve_irc_challenge(code, account))
+                .unwrap_or(IrcApproval::Unknown);
+            return match outcome {
+                IrcApproval::Approved => Some(vec![format!("AUTH approved code {code} for {account}")]),
+                IrcApproval::Rejected => Some(vec![
+                    "AUTH rejected: code expired or issued for a different account".into(),
+                ]),
+                // Another relay-ops on this IRC account may own the code; stay quiet.
+                IrcApproval::Unknown => Some(Vec::new()),
+            };
+        }
+        return None;
+    }
+
     if !enabled() {
         return None;
     }
-    let text = text.trim();
-    let lower = text.to_ascii_lowercase();
     if !lower.starts_with("!mail") {
         return None;
     }
@@ -310,8 +334,9 @@ pub async fn handle_dm(app: &App, account: &str, nick: &str, text: &str) -> Opti
         debug!(%nick, account = %account, "mail_irc: ignoring !mail from non-allowlisted account");
         return Some(Vec::new());
     }
+    let acct_key = account.trim().to_ascii_lowercase();
     if let Ok(mut g) = state().lock() {
-        g.operator_nick = Some(nick.to_string());
+        g.account_nicks.insert(acct_key.clone(), nick.to_string());
     }
 
     let args = text.split_whitespace().collect::<Vec<_>>();
@@ -319,15 +344,15 @@ pub async fn handle_dm(app: &App, account: &str, nick: &str, text: &str) -> Opti
     let sub = args.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
     let replies = match sub.as_str() {
         "" | "help" | "?" => help_text(),
-        "list" => cmd_list(app, args.get(2).copied()).await,
-        "latest" => cmd_latest(app, args.get(2).copied()).await,
+        "list" => cmd_list(app, &acct_key, args.get(2).copied()).await,
+        "latest" => cmd_latest(app, &acct_key, args.get(2).copied()).await,
         "read" => {
             let id = args.get(2).copied().unwrap_or("");
-            cmd_read(app, id).await
+            cmd_read(app, &acct_key, id).await
         }
         "mark" => {
             let id = args.get(2).copied().unwrap_or("");
-            cmd_mark(app, id).await
+            cmd_mark(app, &acct_key, id).await
         }
         "markall" | "mark-all" | "mark_all" => cmd_markall(app).await,
         _ => vec![format!("MAIL unknown subcommand; try !mail help")],
@@ -354,10 +379,17 @@ where
     .map_err(|e| format!("join: {e}"))?
 }
 
-async fn cmd_list(app: &App, box_filter: Option<&str>) -> Vec<String> {
+async fn cmd_list(app: &App, account: &str, box_filter: Option<&str>) -> Vec<String> {
     let box_owned = box_filter.map(|s| s.to_string());
+    let acct_owned = account.to_string();
     match with_list(app, move |items, _g| {
-        let filtered = filter_box(items, box_owned.as_deref());
+        let reg = relay_server::permissions::Permissions::load_default();
+        let scoped: Vec<MailListItem> = items
+            .iter()
+            .filter(|m| reg.message_visible_to(&acct_owned, &m.to, ""))
+            .cloned()
+            .collect();
+        let filtered = filter_box(&scoped, box_owned.as_deref());
         let mut sorted = filtered;
         sorted.sort_by(|a, b| {
             b.mtime
@@ -381,10 +413,17 @@ async fn cmd_list(app: &App, box_filter: Option<&str>) -> Vec<String> {
     }
 }
 
-async fn cmd_latest(app: &App, box_filter: Option<&str>) -> Vec<String> {
+async fn cmd_latest(app: &App, account: &str, box_filter: Option<&str>) -> Vec<String> {
     let box_owned = box_filter.map(|s| s.to_string());
+    let acct_owned = account.to_string();
     let pick = with_list(app, move |items, _g| {
-        let filtered = filter_box(items, box_owned.as_deref());
+        let reg = relay_server::permissions::Permissions::load_default();
+        let scoped: Vec<MailListItem> = items
+            .iter()
+            .filter(|m| reg.message_visible_to(&acct_owned, &m.to, ""))
+            .cloned()
+            .collect();
+        let filtered = filter_box(&scoped, box_owned.as_deref());
         let unread = filtered.iter().copied().filter(|m| m.unread).collect::<Vec<_>>();
         let pool = if unread.is_empty() { filtered } else { unread };
         let best = pool.into_iter().max_by(|a, b| {
@@ -396,13 +435,13 @@ async fn cmd_latest(app: &App, box_filter: Option<&str>) -> Vec<String> {
     })
     .await;
     match pick {
-        Ok(Some(id)) => cmd_read(app, &id).await,
+        Ok(Some(id)) => cmd_read(app, account, &id).await,
         Ok(None) => vec!["MAIL latest: (empty)".into()],
         Err(e) => vec![format!("MAIL latest error: {e}")],
     }
 }
 
-async fn cmd_read(app: &App, token: &str) -> Vec<String> {
+async fn cmd_read(app: &App, account: &str, token: &str) -> Vec<String> {
     if token.is_empty() {
         return vec!["MAIL read needs <id>".into()];
     }
@@ -426,15 +465,16 @@ async fn cmd_read(app: &App, token: &str) -> Vec<String> {
         })
         .await;
         match again {
-            Ok(id) => return fetch_and_format(app, &cfg, &fleet, &id).await,
+            Ok(id) => return fetch_and_format(app, account, &cfg, &fleet, &id).await,
             Err(e) => return vec![format!("MAIL read error: {e}")],
         }
     };
-    fetch_and_format(app, &cfg, &fleet, &id).await
+    fetch_and_format(app, account, &cfg, &fleet, &id).await
 }
 
 async fn fetch_and_format(
     app: &App,
+    account: &str,
     cfg: &crate::config::OpsConfig,
     fleet: &crate::topology::FleetFile,
     id: &str,
@@ -448,6 +488,10 @@ async fn fetch_and_format(
         Ok(Err(e)) => return vec![format!("MAIL read error: {e:#}")],
         Err(e) => return vec![format!("MAIL read error: {e}")],
     };
+    let reg = relay_server::permissions::Permissions::load_default();
+    if !reg.message_visible_to(account, &msg.to, "") {
+        return vec!["MAIL read error: inbox access denied".into()];
+    }
     // Opening via get marks read in helper — refresh tray.
     crate::serve::push_tray_inbox_public(app);
     format_message(&msg)
@@ -467,13 +511,21 @@ fn format_message(msg: &MailMessage) -> Vec<String> {
     out
 }
 
-async fn cmd_mark(app: &App, token: &str) -> Vec<String> {
+async fn cmd_mark(app: &App, account: &str, token: &str) -> Vec<String> {
     if token.is_empty() {
         return vec!["MAIL mark needs <id>".into()];
     }
     let token = token.to_string();
-    let id = match with_list(app, move |_items, g| {
-        resolve_id(&token, g).ok_or_else(|| format!("unknown id {token}"))
+    let acct_owned = account.to_string();
+    let id = match with_list(app, move |items, g| {
+        let id = resolve_id(&token, g).ok_or_else(|| format!("unknown id {token}"))?;
+        let reg = relay_server::permissions::Permissions::load_default();
+        if let Some(m) = items.iter().find(|m| m.id == id) {
+            if !reg.can_mutate(&acct_owned, &m.to, "") {
+                return Err("inbox access denied".into());
+            }
+        }
+        Ok(id)
     })
     .await
     {
@@ -513,20 +565,18 @@ async fn cmd_markall(app: &App) -> Vec<String> {
     }
 }
 
-/// Diff inbox against the seen set and DM the operator about newly appeared messages.
+/// Diff inbox against the seen set and DM each owning `irc_account` about newly appeared messages.
 pub fn on_inbox_poll(app: &App, items: &[MailListItem]) {
     if !enabled() {
         return;
     }
-    let Some(account) = operator_account() else {
-        return;
-    };
+    let reg = relay_server::permissions::Permissions::load_default();
+    let default_acct = operator_account();
 
-    // Prepare notify lines without holding the mutex across IRC sends (and without
-    // re-entering the mutex via notify_target — that deadlocked the first seed).
+    // Prepare notify lines without holding the mutex across IRC sends.
     enum Pending {
-        Digest { target: String, text: String },
-        Fresh { target: String, lines: Vec<String> },
+        Digests(Vec<(String, String)>),
+        Fresh(Vec<(String, String)>),
         None,
     }
     let pending = {
@@ -534,7 +584,6 @@ pub fn on_inbox_poll(app: &App, items: &[MailListItem]) {
             return;
         };
         rebuild_short_map(items, &mut g);
-        let target = notify_target_from(g.operator_nick.clone(), &account);
 
         if !g.seeded {
             for m in items {
@@ -542,16 +591,31 @@ pub fn on_inbox_poll(app: &App, items: &[MailListItem]) {
             }
             g.seeded = true;
             save_seen(&g.seen);
-            let unread = items.iter().filter(|m| m.unread).count();
-            let boxes = {
-                let (_, _, b) = mail::summarize_inbox(items);
-                b.len()
+            let mut digests = Vec::new();
+            let accounts = reg.all_accounts();
+            let target_accounts: Vec<String> = if !accounts.is_empty() {
+                accounts
+            } else if let Some(a) = default_acct.clone() {
+                vec![a]
+            } else {
+                Vec::new()
             };
-            info!(unread, boxes, "mail_irc: seeded seen set (no flood)");
-            Pending::Digest {
-                target,
-                text: format!("MAIL: {unread} unread across {boxes} boxes"),
+            for acct in target_accounts {
+                let scoped: Vec<MailListItem> = items
+                    .iter()
+                    .filter(|m| reg.message_visible_to(&acct, &m.to, ""))
+                    .cloned()
+                    .collect();
+                let unread = scoped.iter().filter(|m| m.unread).count();
+                let (_, _, b) = mail::summarize_inbox(&scoped);
+                let target = notify_target_from(g.account_nicks.get(&acct).cloned(), &acct);
+                digests.push((
+                    target,
+                    format!("MAIL: {unread} unread across {} boxes", b.len()),
+                ));
             }
+            info!(accounts = digests.len(), "mail_irc: seeded seen set (no flood)");
+            Pending::Digests(digests)
         } else {
             let mut fresh: Vec<&MailListItem> = items
                 .iter()
@@ -565,28 +629,44 @@ pub fn on_inbox_poll(app: &App, items: &[MailListItem]) {
                         .partial_cmp(&b.mtime)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 });
-                let mut lines = Vec::new();
+                let mut deliveries = Vec::new();
                 for m in &fresh {
                     g.seen.insert(m.id.clone());
-                    lines.push(format_notify(m));
+                    let line = format_notify(m);
+                    let mut matched = reg.accounts_for_message(&m.to, "");
+                    if matched.is_empty() {
+                        if let Some(ref a) = default_acct {
+                            matched.push((a.clone(), true));
+                        }
+                    }
+                    for (acct, should_notify) in matched {
+                        if !should_notify {
+                            continue;
+                        }
+                        let target =
+                            notify_target_from(g.account_nicks.get(&acct).cloned(), &acct);
+                        deliveries.push((target, line.clone()));
+                    }
                 }
                 save_seen(&g.seen);
-                Pending::Fresh { target, lines }
+                Pending::Fresh(deliveries)
             }
         }
     };
 
     match pending {
         Pending::None => {}
-        Pending::Digest { target, text } => {
-            if let Err(e) = app.mesh_log.send_privmsg(&target, &text) {
-                debug!("mail_irc: digest send deferred: {e}");
+        Pending::Digests(digests) => {
+            for (target, text) in digests {
+                if let Err(e) = app.mesh_log.send_privmsg(&target, &text) {
+                    debug!("mail_irc: digest send deferred: {e}");
+                }
             }
             // Seed digest may include unread count — refresh tray/badge immediately.
             crate::serve::push_tray_inbox_public(app);
         }
-        Pending::Fresh { target, lines } => {
-            for line in lines {
+        Pending::Fresh(deliveries) => {
+            for (target, line) in deliveries {
                 if let Err(e) = app.mesh_log.send_privmsg(&target, &line) {
                     warn!("mail_irc: notify failed: {e}");
                 } else {

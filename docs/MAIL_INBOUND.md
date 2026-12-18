@@ -89,6 +89,31 @@ Config: [`ops/fleet.json`](../ops/fleet.json) `mail.host` / `mail.maildir`, or e
 
 APIs: `GET /api/mail/list`, `GET /api/mail/message?id=…` (**opening marks read**: Maildir `new/` → `cur/`), `POST /api/mail/mark-read` `{"id":"…"}` (idempotent; also applied automatically when a message is opened in the Inbox UI), `POST /api/mail/mark-read-all` (moves every `new/` message to `cur/`; Inbox **Mark all read**).
 
+### Inbox assignments (`catalog/permissions.json`)
+
+Who may read which mail is GitOps-managed in **relay-master** [`catalog/permissions.json`](../../relay-master/catalog/permissions.json) — the single permissions file for all users (Fleet grants, MCP role, inboxes). Inbox specs no longer live in `catalog/repos/*.json`.
+
+```json
+"users": {
+  "clevertree": {
+    "grants": ["fleet.read", "fleet.manage"],
+    "mcp_role": "admin",
+    "inboxes": [{ "catch_all": true, "domains": ["*"], "notify_irc_dm": true }]
+  }
+}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `catch_all` + `domains` | Every recipient at those domains; `["*"]` = any domain; omitted = all parked domains from `catalog/repos/*.json` |
+| `addresses` | Specific recipients (`press@clevertree.net`) |
+| `notify_irc_dm` | Push `MAIL new …` DMs to this IRC account (default `true`) |
+| `readonly` | May list/read but not mark read |
+
+`relay-master/scripts/sync-relay-catalog.sh` validates the file (schema, duplicate accounts / addresses) before publishing. relay-ops and the chat host locate it via `RELAY_PERMISSIONS_PATH`, else `RELAY_MASTER_DIR/catalog/permissions.json`, else `/opt/relay/relay-master` or `~/dev/relay/relay-master`.
+
+Mail APIs filter by the signed-in ClevOS account (`clevos_session` cookie / Bearer). Without a session they fall back to `RELAY_OPS_MAIL_IRC_ACCOUNT` (default `clevertree`) unless `RELAY_OPS_MAIL_REQUIRE_AUTH=1`.
+
 ### IRC DM (realtime, laptop `relay-ops`)
 
 When local **relay-ops** is up (tray / user systemd) and joined to Ergo as account `relay-ops`, it can push **new-mail metadata** and accept **inbox commands** over a private query to your SASL account — not `#relay` / `#logs`.
@@ -106,7 +131,7 @@ RELAY_OPS_MAIL_IRC_ACCOUNT=clevertree   # SASL account that may receive/notify +
 | Notify | One line per *newly seen* Maildir id (dedup in `~/.local/state/relay-ops/mail-irc-seen.json`). First poll seeds without flooding; optional digest `MAIL: N unread across B boxes`. |
 | Format | `MAIL new [clevertree.net] from=… subj=… id=d7335ada` (`id` = short hash; map lives in relay-ops) |
 | Commands (DM only) | `!mail help` · `!mail list [box]` · `!mail latest [box]` · `!mail read <id>` · `!mail mark <id>` · `!mail markall` |
-| Auth | Server-stamped `account` tag must match `RELAY_OPS_MAIL_IRC_ACCOUNT`. Nick spoofing is ignored. Channel `!mail` is never honored. |
+| Auth | Server-stamped `account` tag must be a user with `inboxes` in `catalog/permissions.json`; each account only sees and is notified about its own assigned mail. Nick spoofing is ignored. Channel `!mail` is never honored. |
 | Privacy | Metadata on notify; body only via explicit `!mail read` (capped ~1.5–2KB). Never mirrored into `#logs`. |
 | Offline | If the laptop is off, Maildir still fills; Fleet UI / next connect catch up. |
 | Tray / badge | Fresh IRC notify also refreshes the tray blue-dot + Inbox nav badge in the same cycle; poll backstop ~20s when `RELAY_OPS_MAIL_IRC=1`. |

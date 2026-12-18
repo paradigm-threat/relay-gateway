@@ -2789,6 +2789,7 @@ dependencies = [
  "regex",
  "relay-runtime",
  "reqwest 0.12.28",
+ "ring",
  "rusqlite",
  "rustls",
  "rustls-pemfile",

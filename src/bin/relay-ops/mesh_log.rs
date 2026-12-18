@@ -25,6 +25,23 @@ use crate::serve::App;
 const RING: usize = 600;
 const HISTORY: usize = 300;
 
+/// `modes` for `channel` from `relay-master/catalog/irc-channels.json`, applied only when
+/// `RELAY_OPS_APPLY_CHANNEL_MODES=1`. Moderated `+m` silences unvoiced accounts, so every
+/// mesh node account needs an Ergo AMODE `+v` (or higher) on the channel first.
+fn catalog_channel_modes(channel: &str) -> Option<String> {
+    let on = std::env::var("RELAY_OPS_APPLY_CHANNEL_MODES")
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false);
+    if !on {
+        return None;
+    }
+    let perms = relay_server::permissions::default_permissions_path()?;
+    let path = perms.parent()?.join("irc-channels.json");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let modes = v.get("channels")?.get(channel)?.get("modes")?.as_str()?.trim();
+    (!modes.is_empty()).then(|| modes.to_string())
+}
+
 trait IrcIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> IrcIo for T {}
 
@@ -392,7 +409,7 @@ pub fn spawn(app: App, log: Arc<MeshLog>, mut out_rx: mpsc::UnboundedReceiver<St
     });
 }
 
-fn ops_irc_endpoint(app: &App) -> (String, u16) {
+pub(crate) fn ops_irc_endpoint(app: &App) -> (String, u16) {
     let host = std::env::var("RELAY_OPS_IRC_HOST")
         .ok()
         .map(|s| s.trim().to_string())
@@ -539,6 +556,10 @@ async fn run_session(
                             joined = true;
                             log.set_connected(true, None);
                             info!("mesh_log: joined {}", log.channel);
+                            if let Some(modes) = catalog_channel_modes(&log.channel) {
+                                send(&mut wr, &format!("MODE {} {modes}", log.channel)).await?;
+                                info!(%modes, "mesh_log: applied catalog channel modes");
+                            }
                             if acked.contains("draft/chathistory") || acked.contains("chathistory") {
                                 send(&mut wr, &format!("CHATHISTORY LATEST {} * {HISTORY}", log.channel)).await?;
                             }

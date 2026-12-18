@@ -16,6 +16,7 @@ mod probe;
 mod recommend;
 mod scenarios;
 mod serve;
+mod services;
 mod ssh;
 mod topology;
 #[cfg(unix)]
@@ -685,6 +686,7 @@ async fn cmd_serve(cfg: &OpsConfig, bind: Option<String>) -> Result<()> {
             #[cfg(unix)]
             last_tray: None,
             inbox_unread: 0,
+            services: Vec::new(),
         })),
         jobs: jobs::Jobs::default(),
         #[cfg(unix)]

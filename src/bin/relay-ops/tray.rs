@@ -6,6 +6,8 @@ use std::sync::OnceLock;
 pub struct OpsTray {
     pub ui_url: String,
     pub unhealthy: usize,
+    /// Services from `services::collect` that failed their probe.
+    pub services_down: usize,
     /// Unread messages in the fleet Maildir inbox (any count → blue tray dot).
     pub inbox_unread: usize,
     pub inbox_total: usize,
@@ -28,6 +30,7 @@ impl OpsTray {
         Self {
             ui_url,
             unhealthy: 0,
+            services_down: 0,
             inbox_unread: 0,
             inbox_total: 0,
             inbox_boxes: Vec::new(),
@@ -44,7 +47,7 @@ impl OpsTray {
     }
 
     fn error_dot(&self) -> bool {
-        self.unhealthy > 0
+        self.unhealthy > 0 || self.services_down > 0
     }
 
     fn inbox_dot(&self) -> bool {
@@ -409,6 +412,7 @@ pub type TrayInboxBox = crate::mail::InboxBox;
 #[derive(Clone, Debug, Default)]
 pub struct TrayView {
     pub unhealthy: usize,
+    pub services_down: usize,
     pub inbox_unread: usize,
     pub inbox_total: usize,
     pub inbox_boxes: Vec<TrayInboxBox>,
@@ -560,6 +564,7 @@ pub fn spawn_with_updates(ui_url: String) -> tokio::sync::mpsc::UnboundedSender<
             handle
                 .update(|t| {
                     t.unhealthy = view.unhealthy;
+                    t.services_down = view.services_down;
                     t.inbox_unread = view.inbox_unread;
                     t.inbox_total = view.inbox_total;
                     t.inbox_boxes = view.inbox_boxes.clone();

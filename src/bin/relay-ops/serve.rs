@@ -37,6 +37,7 @@ pub struct Inner {
     #[cfg(unix)]
     pub last_tray: Option<crate::tray::TrayView>,
     pub inbox_unread: usize,
+    pub services: Vec<crate::services::ServiceStatus>,
 }
 
 #[derive(Serialize)]
@@ -61,6 +62,10 @@ struct Snapshot {
     warnings: Vec<String>,
     /// Unified `#relay` fleet log + derived per-repo mesh state.
     mesh_log: crate::mesh_log::MeshLogSnapshot,
+    /// Ergo IRC, chat API, MCP, relay-gateway per node, MX :25.
+    services: Vec<crate::services::ServiceStatus>,
+    /// `ok` | `error` — clients that cannot reach relay-ops show `offline`.
+    fleet_status: &'static str,
 }
 
 #[derive(Serialize)]
@@ -155,6 +160,15 @@ pub async fn refresh_inner(app: &App) {
                     }
                 }
             }
+            let mail_host = crate::mail::MailTarget::resolve(&cfg, &fleet).host;
+            let services = crate::services::collect(
+                crate::mesh_log::ops_irc_endpoint(app),
+                &app.mesh_log.snapshot(0),
+                &mail_host,
+                &nodes,
+            )
+            .await;
+            let services_down = services.iter().filter(|s| !s.ok).count();
             let unhealthy = crate::probe::attention_nodes(&nodes);
             let nlen = nodes.len();
             let down = crate::probe::down_nodes(&nodes);
@@ -191,6 +205,7 @@ pub async fn refresh_inner(app: &App) {
                     summary = format!("{summary}\n{inbox_unread} unread in Inbox");
                 }
                 crate::tray::TrayView {
+                    services_down,
                     unhealthy,
                     inbox_unread,
                     inbox_total,
@@ -215,6 +230,7 @@ pub async fn refresh_inner(app: &App) {
             g.ingress = ingress;
             g.live_peers = live_peers;
             g.inbox_unread = inbox_unread;
+            g.services = services;
             #[cfg(unix)]
             {
                 g.last_tray = Some(tray_view.clone());
@@ -366,13 +382,7 @@ pub async fn serve(app: App, bind: &str) -> anyhow::Result<()> {
             refresh_inbox_badge(&mail_bg).await;
         }
     });
-    let router = Router::new()
-        .route("/", get(ui_retired))
-        .route("/chat-embed.html", get(chat_embed_retired))
-        .route("/icon.png", get(icon_png))
-        .route("/favicon.png", get(favicon_png))
-        .route("/favicon.ico", get(favicon_png))
-        .route("/api/snapshot", get(snapshot))
+    let fleet_write = Router::new()
         .route("/api/refresh", post(refresh))
         .route("/api/irc/resync", post(irc_resync))
         .route("/api/irc/log", post(irc_log))
@@ -381,6 +391,15 @@ pub async fn serve(app: App, bind: &str) -> anyhow::Result<()> {
         .route("/api/repair", post(repair_job))
         .route("/api/job", post(job))
         .route("/api/known-hosts-reset", post(known_hosts))
+        .route_layer(axum::middleware::from_fn(require_fleet_manage));
+    let router = Router::new()
+        .route("/", get(ui_retired))
+        .route("/chat-embed.html", get(chat_embed_retired))
+        .route("/icon.png", get(icon_png))
+        .route("/favicon.png", get(favicon_png))
+        .route("/favicon.ico", get(favicon_png))
+        .route("/api/snapshot", get(snapshot))
+        .merge(fleet_write)
         .route("/api/git/refs", get(git_refs))
         .route("/api/git/tree", get(git_tree))
         .route("/api/git/file", get(git_file))
@@ -388,13 +407,84 @@ pub async fn serve(app: App, bind: &str) -> anyhow::Result<()> {
         .route("/api/mail/message", get(mail_message))
         .route("/api/mail/mark-read", post(mail_mark_read))
         .route("/api/mail/mark-read-all", post(mail_mark_read_all))
+        .route("/api/auth/me", get(auth_me))
+        .route("/api/auth/token", post(auth_token))
+        .route("/api/auth/logout", post(auth_logout))
+        .route("/api/auth/webauthn/register/start", post(auth_webauthn_register_start))
+        .route("/api/auth/webauthn/register/finish", post(auth_webauthn_register_finish))
+        .route("/api/auth/webauthn/login/start", post(auth_webauthn_login_start))
+        .route("/api/auth/webauthn/login/finish", post(auth_webauthn_login_finish))
+        .route("/api/auth/totp/enroll", post(auth_totp_enroll))
+        .route("/api/auth/totp/verify", post(auth_totp_verify))
+        .route("/api/auth/irc-challenge/start", post(auth_irc_challenge_start))
+        .route("/api/auth/irc-challenge/poll", post(auth_irc_challenge_poll))
+        .route("/api/auth/oauth/authorize", post(auth_oauth_authorize))
+        .route("/api/auth/oauth/token", post(auth_oauth_token))
         .route("/api/mcp-tools", get(mcp_tools))
         .route("/api/mcp-auth", get(mcp_auth_proxy))
+        .layer(clevos_cors())
         .with_state(app.clone());
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!("relay-ops API http://{bind} (Fleet HTML retired — use ClevOS + IRC #relay)");
     axum::serve(listener, router).await?;
     Ok(())
+}
+
+/// Credentialed CORS for ClevOS shells (SSO cookie + Fleet writes from the browser).
+/// Origins: `clevos.app`, `*.clevos.app`, loopback, plus `RELAY_OPS_CORS_ORIGINS` (comma list).
+fn clevos_cors() -> tower_http::cors::CorsLayer {
+    use axum::http::{header, HeaderValue, Method};
+    use tower_http::cors::{AllowOrigin, CorsLayer};
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin: &HeaderValue, _| {
+            origin
+                .to_str()
+                .map(relay_server::clevos_auth::origin_allowed)
+                .unwrap_or(false)
+        }))
+        .allow_credentials(true)
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION, header::ACCEPT])
+}
+
+/// Fleet mutation requires a ClevOS session whose account holds `fleet.manage` in
+/// `catalog/permissions.json`, or the chat-host MCP service token (`X-Relay-Ops-Service`),
+/// which forwards only after its own `fleet.manage` check.
+async fn require_fleet_manage(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let headers = req.headers();
+    let service_ok = std::env::var("RELAY_OPS_SERVICE_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .zip(headers.get("x-relay-ops-service").and_then(|v| v.to_str().ok()))
+        .map(|(want, got)| want == got.trim())
+        .unwrap_or(false);
+    if service_ok {
+        return next.run(req).await;
+    }
+    let Some(sess) = relay_server::clevos_auth::session_from_headers(headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "authentication_required",
+                "hint": "Sign in with a ClevOS account granted fleet.manage",
+            })),
+        )
+            .into_response();
+    };
+    let perms = relay_server::permissions::Permissions::load_default();
+    if !perms.has_grant(&sess.irc_account, relay_server::permissions::GRANT_FLEET_MANAGE) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "fleet_manage_required",
+                "irc_account": sess.irc_account,
+                "hint": "Grant fleet.manage in relay-master/catalog/permissions.json",
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 /// Fleet HTML UI retired — ClevOS desktop + IRC `#relay` are the operator surfaces.
@@ -602,6 +692,15 @@ async fn snapshot(State(app): State<App>) -> Json<Snapshot> {
         credit,
         warnings,
         mesh_log: app.mesh_log.snapshot(400),
+        fleet_status: if g.last_error.is_none()
+            && crate::probe::attention_nodes(&g.nodes) == 0
+            && crate::services::overall(&g.services) == "ok"
+        {
+            "ok"
+        } else {
+            "error"
+        },
+        services: g.services.clone(),
     })
 }
 
@@ -1175,20 +1274,59 @@ struct MailIdQ {
     id: String,
 }
 
-async fn mail_list(State(app): State<App>) -> Response {
+fn resolve_mail_account(headers: &axum::http::HeaderMap) -> Result<String, Response> {
+    if let Some(sess) = relay_server::clevos_auth::session_from_headers(headers) {
+        return Ok(sess.irc_account);
+    }
+    // Browsers always send Origin on CORS requests: web pages must sign in. Local tools
+    // (tray hook, colocated chat host) send none and keep the loopback fallback.
+    let from_browser = headers.contains_key(axum::http::header::ORIGIN);
+    let require_auth = from_browser
+        || std::env::var("RELAY_OPS_MAIL_REQUIRE_AUTH")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+    if require_auth {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "authentication_required"})),
+        )
+            .into_response());
+    }
+    // Local loopback convenience fallback (still strictly scoped by permissions.json).
+    let fallback = std::env::var("RELAY_OPS_MAIL_IRC_ACCOUNT")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "clevertree".to_string());
+    Ok(fallback)
+}
+
+async fn mail_list(State(app): State<App>, headers: axum::http::HeaderMap) -> Response {
+    let irc_account = match resolve_mail_account(&headers) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let inbox_reg = relay_server::permissions::Permissions::load_default();
     let (cfg, fleet) = {
         let g = app.inner.lock().await;
         (app.cfg.clone(), g.fleet.clone())
     };
     let target = crate::mail::MailTarget::resolve(&cfg, &fleet);
     match tokio::task::spawn_blocking(move || crate::mail::list_messages(&cfg, &fleet)).await {
-        Ok(Ok(items)) => Json(serde_json::json!({
-            "host": target.host,
-            "maildir": target.maildir,
-            "mx": target.host,
-            "messages": items,
-        }))
-        .into_response(),
+        Ok(Ok(items)) => {
+            let filtered: Vec<_> = items
+                .into_iter()
+                .filter(|m| inbox_reg.message_visible_to(&irc_account, &m.to, ""))
+                .collect();
+            Json(serde_json::json!({
+                "host": target.host,
+                "maildir": target.maildir,
+                "mx": target.host,
+                "irc_account": irc_account,
+                "messages": filtered,
+            }))
+            .into_response()
+        }
         Ok(Err(e)) => (
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({"error": format!("{e:#}")})),
@@ -1202,7 +1340,16 @@ async fn mail_list(State(app): State<App>) -> Response {
     }
 }
 
-async fn mail_message(State(app): State<App>, Query(q): Query<MailIdQ>) -> Response {
+async fn mail_message(
+    State(app): State<App>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<MailIdQ>,
+) -> Response {
+    let irc_account = match resolve_mail_account(&headers) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let inbox_reg = relay_server::permissions::Permissions::load_default();
     let (cfg, fleet) = {
         let g = app.inner.lock().await;
         (app.cfg.clone(), g.fleet.clone())
@@ -1210,6 +1357,13 @@ async fn mail_message(State(app): State<App>, Query(q): Query<MailIdQ>) -> Respo
     let id = q.id;
     match tokio::task::spawn_blocking(move || crate::mail::get_message(&cfg, &fleet, &id)).await {
         Ok(Ok(msg)) => {
+            if !inbox_reg.message_visible_to(&irc_account, &msg.to, "") {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({"error": "inbox_access_denied"})),
+                )
+                    .into_response();
+            }
             // Opening marks unread → cur/; refresh tray blue dot.
             let app2 = app.clone();
             tokio::spawn(async move {
@@ -1233,7 +1387,16 @@ async fn mail_message(State(app): State<App>, Query(q): Query<MailIdQ>) -> Respo
     }
 }
 
-async fn mail_mark_read(State(app): State<App>, Json(body): Json<MailIdQ>) -> Response {
+async fn mail_mark_read(
+    State(app): State<App>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<MailIdQ>,
+) -> Response {
+    let irc_account = match resolve_mail_account(&headers) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let inbox_reg = relay_server::permissions::Permissions::load_default();
     let (cfg, fleet) = {
         let g = app.inner.lock().await;
         (app.cfg.clone(), g.fleet.clone())
@@ -1241,6 +1404,13 @@ async fn mail_mark_read(State(app): State<App>, Json(body): Json<MailIdQ>) -> Re
     let id = body.id;
     match tokio::task::spawn_blocking(move || crate::mail::mark_read(&cfg, &fleet, &id)).await {
         Ok(Ok(item)) => {
+            if !inbox_reg.can_mutate(&irc_account, &item.to, "") {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({"error": "inbox_access_denied"})),
+                )
+                    .into_response();
+            }
             // Re-count so the tray blue dot clears when the last unread is opened.
             let app2 = app.clone();
             tokio::spawn(async move {
@@ -1264,7 +1434,19 @@ async fn mail_mark_read(State(app): State<App>, Json(body): Json<MailIdQ>) -> Re
     }
 }
 
-async fn mail_mark_read_all(State(app): State<App>) -> Response {
+async fn mail_mark_read_all(State(app): State<App>, headers: axum::http::HeaderMap) -> Response {
+    let irc_account = match resolve_mail_account(&headers) {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let inbox_reg = relay_server::permissions::Permissions::load_default();
+    if !inbox_reg.has_account(&irc_account) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "no_assigned_inboxes"})),
+        )
+            .into_response();
+    }
     let (cfg, fleet) = {
         let g = app.inner.lock().await;
         (app.cfg.clone(), g.fleet.clone())
@@ -1284,5 +1466,335 @@ async fn mail_mark_read_all(State(app): State<App>) -> Response {
             Json(serde_json::json!({"error": format!("{e:#}")})),
         )
             .into_response(),
+    }
+}
+
+// --- ClevOS Shared Auth & SSO Endpoints ---
+
+#[derive(Deserialize)]
+struct AuthAccountBody {
+    irc_account: String,
+}
+
+#[derive(Deserialize)]
+struct WebAuthnRegisterFinishBody {
+    challenge: String,
+    credential_id: String,
+    public_key_b64: String,
+    alg: i64,
+    client_data_json: String,
+    #[serde(default)]
+    transports: Vec<String>,
+    #[serde(default)]
+    label: String,
+}
+
+#[derive(Deserialize)]
+struct WebAuthnLoginFinishBody {
+    challenge: String,
+    credential_id: String,
+    client_data_json: String,
+    authenticator_data: String,
+    signature: String,
+}
+
+#[derive(Deserialize)]
+struct TotpVerifyBody {
+    irc_account: String,
+    code: String,
+}
+
+#[derive(Deserialize)]
+struct IrcChallengePollBody {
+    code: String,
+}
+
+#[derive(Deserialize)]
+struct OAuthAuthorizeBody {
+    code_challenge: String,
+    redirect_uri: String,
+}
+
+#[derive(Deserialize)]
+struct OAuthTokenBody {
+    code: String,
+    code_verifier: String,
+}
+
+fn respond_with_session(irc_account: &str, token: &str) -> Response {
+    let cookie = relay_server::clevos_auth::build_session_cookie(token, 60 * 60 * 24 * 30);
+    let mut resp = Json(serde_json::json!({
+        "ok": true,
+        "irc_account": irc_account,
+        "access_token": token,
+    }))
+    .into_response();
+    if let Ok(hv) = axum::http::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(axum::http::header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn auth_me(headers: axum::http::HeaderMap) -> Response {
+    let perms = relay_server::permissions::Permissions::load_default();
+    let Some(sess) = relay_server::clevos_auth::session_from_headers(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "authenticated": false,
+                "grants": perms.grants_for(""),
+            })),
+        )
+            .into_response();
+    };
+    let inboxes: Vec<_> = perms
+        .rules_for_account(&sess.irc_account)
+        .into_iter()
+        .cloned()
+        .collect();
+    Json(serde_json::json!({
+        "authenticated": true,
+        "irc_account": sess.irc_account,
+        "roles": sess.roles,
+        "grants": perms.grants_for(&sess.irc_account),
+        "inboxes": inboxes,
+        "expires_at": sess.expires_at,
+    }))
+    .into_response()
+}
+
+async fn auth_token(headers: axum::http::HeaderMap) -> Response {
+    let Some(sess) = relay_server::clevos_auth::session_from_headers(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthenticated"})),
+        )
+            .into_response();
+    };
+    let Ok(store) = relay_server::clevos_auth::AuthStore::global().lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let access_token = store.sign_session(&sess.irc_account, 900);
+    Json(serde_json::json!({
+        "ok": true,
+        "irc_account": sess.irc_account,
+        "access_token": access_token,
+        "expires_in": 900,
+    }))
+    .into_response()
+}
+
+async fn auth_logout() -> Response {
+    let cookie = relay_server::clevos_auth::build_session_cookie("", 0);
+    let mut resp = Json(serde_json::json!({"ok": true})).into_response();
+    if let Ok(hv) = axum::http::HeaderValue::from_str(&cookie) {
+        resp.headers_mut().append(axum::http::header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+fn auth_required() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({"error": "unauthenticated", "hint": "Sign in first (IRC approval)"})),
+    )
+        .into_response()
+}
+
+/// Adding a passkey requires an existing session; the account comes from that session.
+async fn auth_webauthn_register_start(headers: axum::http::HeaderMap) -> Response {
+    let Some(sess) = relay_server::clevos_auth::session_from_headers(&headers) else {
+        return auth_required();
+    };
+    let Ok(mut store) = relay_server::clevos_auth::AuthStore::global().lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let ch = store.start_webauthn(&sess.irc_account, "register");
+    Json(serde_json::json!({
+        "challenge": ch.challenge_b64,
+        "irc_account": ch.irc_account,
+        "exclude_credentials": store.credential_ids(&sess.irc_account),
+        "expires_at": ch.expires_at,
+    }))
+    .into_response()
+}
+
+async fn auth_webauthn_register_finish(
+    headers: axum::http::HeaderMap,
+    Json(body): Json<WebAuthnRegisterFinishBody>,
+) -> Response {
+    let Some(sess) = relay_server::clevos_auth::session_from_headers(&headers) else {
+        return auth_required();
+    };
+    let Ok(mut store) = relay_server::clevos_auth::AuthStore::global().lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match store.finish_webauthn_register(
+        &sess.irc_account,
+        &body.challenge,
+        body.credential_id,
+        &body.public_key_b64,
+        body.alg,
+        &body.client_data_json,
+        body.transports,
+        body.label,
+    ) {
+        Ok(acct) => Json(serde_json::json!({"ok": true, "irc_account": acct})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
+async fn auth_webauthn_login_start(Json(body): Json<AuthAccountBody>) -> Response {
+    let Ok(mut store) = relay_server::clevos_auth::AuthStore::global().lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let ids = store.credential_ids(&body.irc_account);
+    if ids.is_empty() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "no_passkeys", "hint": "Sign in with IRC approval, then add a passkey"})),
+        )
+            .into_response();
+    }
+    let ch = store.start_webauthn(&body.irc_account, "login");
+    Json(serde_json::json!({
+        "challenge": ch.challenge_b64,
+        "irc_account": ch.irc_account,
+        "allow_credentials": ids,
+        "expires_at": ch.expires_at,
+    }))
+    .into_response()
+}
+
+async fn auth_webauthn_login_finish(Json(body): Json<WebAuthnLoginFinishBody>) -> Response {
+    let Ok(mut store) = relay_server::clevos_auth::AuthStore::global().lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match store.finish_webauthn_login(
+        &body.challenge,
+        &body.credential_id,
+        &body.client_data_json,
+        &body.authenticator_data,
+        &body.signature,
+    ) {
+        Ok(acct) => {
+            let tok = store.sign_session(&acct, 60 * 60 * 24 * 30);
+            respond_with_session(&acct, &tok)
+        }
+        Err(e) => (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": e}))).into_response(),
+    }
+}
+
+/// (Re)enrolling TOTP requires an existing session; the account comes from that session.
+async fn auth_totp_enroll(headers: axum::http::HeaderMap) -> Response {
+    let Some(sess) = relay_server::clevos_auth::session_from_headers(&headers) else {
+        return auth_required();
+    };
+    let Ok(mut store) = relay_server::clevos_auth::AuthStore::global().lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let acct = sess.irc_account.clone();
+    let (secret_b32, recovery_codes) = store.enroll_totp(&acct);
+    let otpauth_uri = format!(
+        "otpauth://totp/ClevOS:{acct}?secret={secret_b32}&issuer=ClevOS&algorithm=SHA1&digits=6&period=30"
+    );
+    Json(serde_json::json!({
+        "ok": true,
+        "irc_account": acct,
+        "secret_b32": secret_b32,
+        "otpauth_uri": otpauth_uri,
+        "recovery_codes": recovery_codes,
+    }))
+    .into_response()
+}
+
+async fn auth_totp_verify(Json(body): Json<TotpVerifyBody>) -> Response {
+    let Ok(mut store) = relay_server::clevos_auth::AuthStore::global().lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if store.verify_totp_or_recovery(&body.irc_account, &body.code) {
+        let acct = body.irc_account.trim().to_ascii_lowercase();
+        let tok = store.sign_session(&acct, 60 * 60 * 24 * 30);
+        respond_with_session(&acct, &tok)
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "invalid_totp_code"})),
+        )
+            .into_response()
+    }
+}
+
+async fn auth_irc_challenge_start(Json(body): Json<AuthAccountBody>) -> Response {
+    let Ok(mut store) = relay_server::clevos_auth::AuthStore::global().lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let ch = store.start_irc_challenge(&body.irc_account);
+    Json(serde_json::json!({
+        "ok": true,
+        "code": ch.code,
+        "irc_account": ch.irc_account,
+        "instruction": format!("DM relay-ops on IRC: !auth approve {}", ch.code),
+        "expires_at": ch.expires_at,
+    }))
+    .into_response()
+}
+
+async fn auth_irc_challenge_poll(Json(body): Json<IrcChallengePollBody>) -> Response {
+    let Ok(mut store) = relay_server::clevos_auth::AuthStore::global().lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if let Some(acct) = store.consume_approved_irc_challenge(&body.code) {
+        let tok = store.sign_session(&acct, 60 * 60 * 24 * 30);
+        respond_with_session(&acct, &tok)
+    } else {
+        (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({"approved": false})),
+        )
+            .into_response()
+    }
+}
+
+async fn auth_oauth_authorize(
+    headers: axum::http::HeaderMap,
+    Json(body): Json<OAuthAuthorizeBody>,
+) -> Response {
+    let Some(sess) = relay_server::clevos_auth::session_from_headers(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "unauthenticated"})),
+        )
+            .into_response();
+    };
+    let Ok(mut store) = relay_server::clevos_auth::AuthStore::global().lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let code = store.issue_pkce_code(&sess.irc_account, body.code_challenge, body.redirect_uri);
+    Json(serde_json::json!({
+        "ok": true,
+        "code": code,
+    }))
+    .into_response()
+}
+
+async fn auth_oauth_token(Json(body): Json<OAuthTokenBody>) -> Response {
+    let Ok(mut store) = relay_server::clevos_auth::AuthStore::global().lock() else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match store.exchange_pkce_code(&body.code, &body.code_verifier) {
+        Ok(acct) => {
+            let access_token = store.sign_session(&acct, 900);
+            let refresh_token = store.sign_session(&acct, 60 * 60 * 24 * 30);
+            Json(serde_json::json!({
+                "ok": true,
+                "irc_account": acct,
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "expires_in": 900,
+            }))
+            .into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e}))).into_response(),
     }
 }

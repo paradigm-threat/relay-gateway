@@ -23,10 +23,38 @@ pub struct MenuDoc {
     pub tooltip: String,
     #[serde(default)]
     pub attention: bool,
+    /// `offline` | `ok` | `error` from the hook; empty for older hooks (falls back to `attention`).
+    #[serde(default)]
+    pub fleet_status: String,
+    #[serde(default)]
+    pub fleet_problems: Vec<String>,
     #[serde(default)]
     pub inbox_unread: usize,
     #[serde(default)]
+    pub refreshed_at: String,
+    #[serde(default)]
     pub items: Vec<MenuItemDoc>,
+}
+
+/// Bottom-right status dot: grey offline, green reachable, red reachable with errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetDot {
+    None,
+    Offline,
+    Ok,
+    Error,
+}
+
+impl MenuDoc {
+    pub fn fleet_dot(&self) -> FleetDot {
+        match self.fleet_status.as_str() {
+            "offline" => FleetDot::Offline,
+            "ok" => FleetDot::Ok,
+            "error" => FleetDot::Error,
+            _ if self.attention && self.inbox_unread == 0 => FleetDot::Error,
+            _ => FleetDot::None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -73,7 +101,7 @@ pub struct ClevosTray {
 
 impl ClevosTray {
     fn new(shell_url: String, cache: Cache) -> Self {
-        let (icon_path, attention_icon_path) = ensure_clevos_icon_files(false, false);
+        let (icon_path, attention_icon_path) = ensure_clevos_icon_files(FleetDot::None, false);
         Self {
             shell_url,
             cache,
@@ -109,7 +137,7 @@ impl ksni::Tray for ClevosTray {
 
     fn status(&self) -> ksni::Status {
         let d = self.cache.get();
-        if d.attention || d.inbox_unread > 0 {
+        if matches!(d.fleet_dot(), FleetDot::Error | FleetDot::Offline) || d.inbox_unread > 0 {
             ksni::Status::NeedsAttention
         } else {
             ksni::Status::Active
@@ -126,7 +154,7 @@ impl ksni::Tray for ClevosTray {
 
     fn icon_pixmap(&self) -> Vec<Icon> {
         let d = self.cache.get();
-        clevos_pixmaps(d.attention && d.inbox_unread == 0, d.inbox_unread > 0)
+        clevos_pixmaps(d.fleet_dot(), d.inbox_unread > 0)
     }
 
     fn attention_icon_pixmap(&self) -> Vec<Icon> {
@@ -784,17 +812,92 @@ pub async fn run(shell_url: String) -> anyhow::Result<()> {
         }
     };
     // Periodically nudge icon/tooltip from cache (menu reads live — no network).
+    let mut notifier = FleetNotifier::default();
+    let mut last_icon: Option<(FleetDot, bool)> = None;
+    let mut icons = (String::new(), String::new());
+    let mut last_refresh = String::new();
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let doc = cache.get();
-        let (icon, attention) =
-            ensure_clevos_icon_files(doc.attention && doc.inbox_unread == 0, doc.inbox_unread > 0);
+        notifier.observe(&doc);
+        let key = (doc.fleet_dot(), doc.inbox_unread > 0);
+        let icon_changed = last_icon != Some(key);
+        if !icon_changed && doc.refreshed_at == last_refresh {
+            continue;
+        }
+        last_refresh = doc.refreshed_at.clone();
+        if icon_changed {
+            last_icon = Some(key);
+            icons = ensure_clevos_icon_files(key.0, key.1);
+        }
+        let (icon, attention) = icons.clone();
         handle
             .update(|t| {
                 t.icon_path = icon.clone();
                 t.attention_icon_path = attention.clone();
             })
             .await;
+    }
+}
+
+/// Desktop notifications on fleet state transitions, so Fleet need not be open.
+/// A new state must hold for two consecutive hook refreshes before it notifies,
+/// and the same state never re-notifies within `NOTIFY_REPEAT`.
+#[derive(Default)]
+struct FleetNotifier {
+    last_refresh: String,
+    pending: Option<(FleetDot, u8)>,
+    announced: Option<FleetDot>,
+    last_sent: Option<(FleetDot, Instant)>,
+}
+
+const NOTIFY_REPEAT: Duration = Duration::from_secs(30 * 60);
+
+impl FleetNotifier {
+    fn observe(&mut self, doc: &MenuDoc) {
+        if doc.refreshed_at.is_empty() || doc.refreshed_at == self.last_refresh {
+            return;
+        }
+        self.last_refresh = doc.refreshed_at.clone();
+        let dot = doc.fleet_dot();
+        if dot == FleetDot::None {
+            return;
+        }
+        let seen = match self.pending {
+            Some((d, n)) if d == dot => n.saturating_add(1),
+            _ => 1,
+        };
+        self.pending = Some((dot, seen));
+        if seen < 2 || self.announced == Some(dot) {
+            return;
+        }
+        let previous = self.announced.replace(dot);
+        let recently = matches!(self.last_sent, Some((d, t)) if d == dot && t.elapsed() < NOTIFY_REPEAT);
+        if recently {
+            return;
+        }
+        let (summary, urgency) = match dot {
+            FleetDot::Error => ("ClevOS fleet: errors", "critical"),
+            FleetDot::Offline => ("ClevOS fleet: offline", "normal"),
+            FleetDot::Ok if matches!(previous, Some(FleetDot::Error | FleetDot::Offline)) => {
+                ("ClevOS fleet: recovered", "low")
+            }
+            _ => return,
+        };
+        let body = if doc.fleet_problems.is_empty() {
+            doc.tooltip.clone()
+        } else {
+            doc.fleet_problems.join("\n")
+        };
+        self.last_sent = Some((dot, Instant::now()));
+        if cfg!(test) {
+            return;
+        }
+        let _ = Command::new("notify-send")
+            .args(["-a", "ClevOS", "-i", "clevos", "-u", urgency, summary, &body])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
     }
 }
 
@@ -849,7 +952,7 @@ fn crop_to_opaque(img: &image::RgbaImage) -> image::RgbaImage {
     image::imageops::crop_imm(img, x0, y0, x1 - x0, y1 - y0).to_image()
 }
 
-fn scaled_clevos(n: u32, error: bool, inbox: bool) -> image::RgbaImage {
+fn scaled_clevos(n: u32, fleet: FleetDot, inbox: bool) -> image::RgbaImage {
     let src = source_clevos_rgba();
     let (w, h) = src.dimensions();
     // Fill almost the full tray slot (was 7/8 of an already-padded mark → tiny).
@@ -865,8 +968,11 @@ fn scaled_clevos(n: u32, error: bool, inbox: bool) -> image::RgbaImage {
     if inbox {
         overlay_dot(&mut img, true, [64, 140, 255, 255]);
     }
-    if error {
-        overlay_dot(&mut img, false, [220, 40, 40, 255]);
+    match fleet {
+        FleetDot::None => {}
+        FleetDot::Offline => overlay_dot(&mut img, false, [140, 140, 140, 255]),
+        FleetDot::Ok => overlay_dot(&mut img, false, [46, 190, 90, 255]),
+        FleetDot::Error => overlay_dot(&mut img, false, [220, 40, 40, 255]),
     }
     img
 }
@@ -888,8 +994,8 @@ fn overlay_dot(img: &mut image::RgbaImage, top_right: bool, rgba: [u8; 4]) {
     }
 }
 
-fn pixmap_size(n: u32, error: bool, inbox: bool) -> Icon {
-    let img = scaled_clevos(n, error, inbox);
+fn pixmap_size(n: u32, fleet: FleetDot, inbox: bool) -> Icon {
+    let img = scaled_clevos(n, fleet, inbox);
     let mut data = vec![0u8; (n * n * 4) as usize];
     for y in 0..n {
         for x in 0..n {
@@ -908,14 +1014,14 @@ fn pixmap_size(n: u32, error: bool, inbox: bool) -> Icon {
     }
 }
 
-fn clevos_pixmaps(error: bool, inbox: bool) -> Vec<Icon> {
+fn clevos_pixmaps(fleet: FleetDot, inbox: bool) -> Vec<Icon> {
     TRAY_SIZES
         .iter()
-        .map(|&n| pixmap_size(n, error, inbox))
+        .map(|&n| pixmap_size(n, fleet, inbox))
         .collect()
 }
 
-fn ensure_clevos_icon_files(error: bool, inbox: bool) -> (String, String) {
+fn ensure_clevos_icon_files(fleet: FleetDot, inbox: bool) -> (String, String) {
     let Some(dir) = clevos_icon_dir() else {
         return (String::new(), String::new());
     };
@@ -923,14 +1029,14 @@ fn ensure_clevos_icon_files(error: bool, inbox: bool) -> (String, String) {
     let normal = dir.join("tray.png");
     let attention = dir.join("tray-attention.png");
     // Path-based IconName hosts: use a large, cropped glyph PNG.
-    let _ = scaled_clevos(128, error, inbox).save(&normal);
-    let _ = scaled_clevos(128, error, inbox).save(&attention);
+    let _ = scaled_clevos(128, fleet, inbox).save(&normal);
+    let _ = scaled_clevos(128, fleet, inbox).save(&attention);
     // Also publish theme name `clevos` for hosts that prefer icon_name.
     if let Some(home) = dirs::home_dir() {
         for size in [22u32, 24, 32, 48, 64, 128, 256] {
             let idir = home.join(format!(".local/share/icons/hicolor/{size}x{size}/apps"));
             let _ = std::fs::create_dir_all(&idir);
-            let _ = scaled_clevos(size, false, false).save(idir.join("clevos.png"));
+            let _ = scaled_clevos(size, FleetDot::None, false).save(idir.join("clevos.png"));
         }
         let _ = Command::new("gtk-update-icon-cache")
             .args(["-f", "-t"])
@@ -992,6 +1098,35 @@ mod tests {
             shell_deep_link("https://clevos.app/inbox/?box=clevertree.net", false),
             "https://clevos.app/?open=inbox&box=clevertree.net"
         );
+    }
+
+    #[test]
+    fn fleet_dot_from_status() {
+        let mut doc = MenuDoc::default();
+        assert_eq!(doc.fleet_dot(), FleetDot::None);
+        doc.attention = true;
+        assert_eq!(doc.fleet_dot(), FleetDot::Error);
+        doc.fleet_status = "ok".into();
+        assert_eq!(doc.fleet_dot(), FleetDot::Ok);
+        doc.fleet_status = "offline".into();
+        assert_eq!(doc.fleet_dot(), FleetDot::Offline);
+    }
+
+    #[test]
+    fn notifier_waits_for_two_refreshes() {
+        let mut n = FleetNotifier::default();
+        let mut doc = MenuDoc {
+            fleet_status: "error".into(),
+            refreshed_at: "t1".into(),
+            ..Default::default()
+        };
+        n.observe(&doc);
+        assert_eq!(n.announced, None);
+        n.observe(&doc);
+        assert_eq!(n.announced, None, "same refresh must not count twice");
+        doc.refreshed_at = "t2".into();
+        n.observe(&doc);
+        assert_eq!(n.announced, Some(FleetDot::Error));
     }
 
     #[test]
