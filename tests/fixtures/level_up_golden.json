@@ -1,0 +1,26 @@
+{
+  "schema": "quizgate.level_up_golden.v1",
+  "note": "Shared by data-plane levelUpPolicy.mjs, Java LevelUpPolicy and relay-gateway user_analysis.rs. Copy to relay-gateway/tests/fixtures/level_up_golden.json when it changes.",
+  "cases": [
+    {"name": "per-question strong", "counts": {"asked": 12, "right": 10, "wrong": 2, "skipped": 0, "first_try": 9, "missed": 1},
+     "expect": {"eligible": true, "accuracy_basis": "first_try_per_question", "accuracy_pct": 90, "reasons": ["level_up_thresholds_met"]}},
+    {"name": "per-question weak accuracy", "counts": {"asked": 12, "right": 8, "wrong": 9, "skipped": 0, "first_try": 5, "missed": 5},
+     "expect": {"eligible": false, "accuracy_basis": "first_try_per_question", "accuracy_pct": 50, "reasons": ["below_min_accuracy"]}},
+    {"name": "wrong taps do not lower per-question accuracy", "counts": {"asked": 10, "right": 8, "wrong": 30, "skipped": 0, "first_try": 7, "missed": 1},
+     "expect": {"eligible": true, "accuracy_basis": "first_try_per_question", "accuracy_pct": 88, "reasons": ["level_up_thresholds_met"]}},
+    {"name": "too few correct", "counts": {"asked": 4, "right": 4, "wrong": 0, "skipped": 0, "first_try": 4, "missed": 0},
+     "expect": {"eligible": false, "accuracy_basis": "first_try_per_question", "accuracy_pct": 100, "reasons": ["below_min_correct"]}},
+    {"name": "legacy taps basis", "counts": {"asked": 10, "right": 8, "wrong": 2, "skipped": 0},
+     "expect": {"eligible": true, "accuracy_basis": "right_over_taps", "accuracy_pct": 80, "reasons": ["level_up_thresholds_met"]}},
+    {"name": "skips exceed answered", "counts": {"asked": 20, "right": 6, "wrong": 0, "skipped": 9, "first_try": 6, "missed": 0},
+     "expect": {"eligible": false, "accuracy_basis": "first_try_per_question", "accuracy_pct": 100, "reasons": ["skips_exceed_answered"]}},
+    {"name": "no data", "counts": {},
+     "expect": {"eligible": false, "accuracy_basis": "right_over_taps", "accuracy_pct": 0, "reasons": ["below_min_correct", "no_answered_samples", "no_asks"]}},
+    {"name": "custom thresholds", "counts": {"asked": 8, "right": 3, "wrong": 0, "skipped": 4, "first_try": 3, "missed": 0},
+     "settings": {"level_up_min_accuracy_pct": 90, "level_up_min_correct": 3, "level_up_max_skip_pct": 50},
+     "expect": {"eligible": true, "accuracy_basis": "first_try_per_question", "accuracy_pct": 100, "reasons": ["level_up_thresholds_met"]}},
+    {"name": "skip rate cap", "counts": {"asked": 8, "right": 5, "wrong": 0, "skipped": 4, "first_try": 5, "missed": 0},
+     "settings": {"level_up_max_skip_pct": 25},
+     "expect": {"eligible": false, "accuracy_basis": "first_try_per_question", "accuracy_pct": 100, "reasons": ["skip_rate_too_high"]}}
+  ]
+}

@@ -6,6 +6,7 @@ use crate::git::query::{execute_search_limited, execute_search_outcome};
 use crate::git::repo::{read_file_from_repo, read_relay_config};
 use crate::git::sqlite_index;
 use crate::handlers::mcp_taste::{self, McpCaller, ToolFailure};
+use crate::handlers::mcp_user_batch::{self, UserBatchConfig};
 use crate::git::{get_branch_commit_info, open_repo};
 use crate::types::AppState;
 use crate::DEFAULT_BRANCH;
@@ -131,7 +132,8 @@ pub struct McpToolDef {
     #[serde(default)]
     pub aliases: Vec<String>,
     /// `query` | `git_read` | `json_match` | `events_lookup` | `research_status`
-    /// | `taste_read` | `taste_write` | `music_add_track` (the last two write to git).
+    /// | `taste_read` | `taste_write` | `music_add_track` | `user_batch` | `user_read`
+    /// (`taste_write`, `music_add_track` and `user_batch` write to git).
     #[serde(default)]
     pub via: Option<String>,
     /// Operation name for `taste_read` / `taste_write` tools.
@@ -144,6 +146,9 @@ pub struct McpToolDef {
     /// Optional JSON Schema object override for `tools/list`.
     #[serde(default, rename = "inputSchema")]
     pub input_schema: Option<Value>,
+    /// Config for `user_batch` / `user_read` tools (see docs/USER_BATCH.md).
+    #[serde(default, rename = "userBatch")]
+    pub user_batch: Option<UserBatchConfig>,
 }
 
 fn load_manifest(repo_path: &std::path::PathBuf, branch: &str) -> McpManifest {
@@ -198,7 +203,7 @@ fn resolve_tool<'a>(manifest: &'a McpManifest, name: &'a str) -> Option<(&'a str
 }
 
 fn is_write_via(via: &str) -> bool {
-    matches!(via, "taste_write" | "music_add_track")
+    matches!(via, "taste_write" | "music_add_track" | "user_batch")
 }
 
 fn feedback_entry_schema() -> Value {
@@ -354,6 +359,8 @@ fn tools_list_payload(manifest: &McpManifest) -> Value {
         let schema = def.input_schema.clone().unwrap_or_else(|| {
             if matches!(via, "taste_read" | "taste_write" | "music_add_track") {
                 schema_for_op(via, def.op.as_deref().unwrap_or(name))
+            } else if matches!(via, "user_batch" | "user_read") {
+                mcp_user_batch::schema_for(via, &def.user_batch.clone().unwrap_or_default())
             } else {
                 schema_for_via(via)
             }
@@ -519,11 +526,14 @@ fn call_tool(
     };
     let via = def.via.as_deref().unwrap_or("query");
 
-    if matches!(via, "taste_read" | "taste_write" | "music_add_track") {
+    if matches!(via, "taste_read" | "taste_write" | "music_add_track" | "user_batch" | "user_read") {
         let op = def.op.as_deref().unwrap_or(canonical);
+        let ub_cfg = def.user_batch.clone().unwrap_or_default();
         let outcome = match via {
             "taste_read" => mcp_taste::taste_read(state, repo_name, branch, op, arguments, caller),
             "taste_write" => mcp_taste::taste_write(state, repo_name, branch, op, arguments, caller),
+            "user_batch" => mcp_user_batch::user_batch(state, repo_name, branch, canonical, &ub_cfg, arguments, caller),
+            "user_read" => mcp_user_batch::user_read(state, repo_name, branch, &ub_cfg, arguments, caller),
             _ => mcp_taste::music_add_track(state, repo_name, branch, arguments, caller),
         };
         return match outcome {
@@ -1109,5 +1119,19 @@ mod tests {
         assert_eq!(hint("list_taste"), Some(json!(true)));
         let set = tools.iter().find(|t| t["name"] == "set_feedback").unwrap();
         assert_eq!(set["inputSchema"]["required"][0], "ref");
+    }
+
+    #[test]
+    fn user_batch_tools_list_and_read_only_hints() {
+        let manifest: McpManifest = serde_yaml::from_str(
+            "tools:\n  batch_stats:\n    via: user_batch\n    userBatch:\n      user: uuid\n      collections:\n        days:\n          path: \"users/{user}/days/{id}.json\"\n          id: day\n  get_user:\n    via: user_read\n    userBatch:\n      files:\n        profile: \"users/{user}/profile.json\"\n",
+        )
+        .unwrap();
+        let list = tools_list_payload(&manifest);
+        let tools = list["tools"].as_array().unwrap();
+        let get = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap().clone();
+        assert_eq!(get("batch_stats")["annotations"]["readOnlyHint"], false);
+        assert_eq!(get("get_user")["annotations"]["readOnlyHint"], true);
+        assert_eq!(get("batch_stats")["inputSchema"]["properties"]["days"]["type"], "array");
     }
 }

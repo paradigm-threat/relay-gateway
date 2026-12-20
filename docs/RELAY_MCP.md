@@ -105,3 +105,7 @@ curl -sS 'http://127.0.0.1:8080/api/mcp/paradigm-threat-files?health=1'
 ```
 
 See also [`QUERY_CLEVERSCRIPT.md`](./QUERY_CLEVERSCRIPT.md), [`SERVER_HOOKS.md`](./SERVER_HOOKS.md).
+
+## Per-user batch tools
+
+`via: user_batch` / `via: user_read` generalize the taste write path for other repos (QuizGate day stats). See [`USER_BATCH.md`](USER_BATCH.md) for the manifest, limiter / 429 contract and client queue rules.

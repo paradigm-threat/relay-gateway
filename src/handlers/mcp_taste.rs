@@ -21,6 +21,8 @@ use std::path::PathBuf;
 pub struct McpCaller {
     pub user: String,
     pub authorized: bool,
+    /// Bearer token as presented (per-repo `user_batch` tools check it against their own env var).
+    pub bearer: String,
 }
 
 impl McpCaller {
@@ -28,6 +30,7 @@ impl McpCaller {
         Self {
             user: taste::DEFAULT_USER.to_string(),
             authorized: false,
+            bearer: String::new(),
         }
     }
 
@@ -46,11 +49,15 @@ impl McpCaller {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| taste::DEFAULT_USER.to_string());
-        Self { user, authorized }
+        Self {
+            user,
+            authorized,
+            bearer: presented.to_string(),
+        }
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -531,7 +538,7 @@ mod tests {
     }
 
     fn authorized(user: &str) -> McpCaller {
-        McpCaller { user: user.into(), authorized: true }
+        McpCaller { user: user.into(), authorized: true, bearer: "t".into() }
     }
 
     #[test]

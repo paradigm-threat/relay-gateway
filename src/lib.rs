@@ -12,6 +12,7 @@ pub mod inference_cache;
 pub mod si_console_state;
 pub mod si_curation_worker;
 pub mod taste;
+pub mod user_analysis;
 pub mod irc_bus;
 pub mod irc_mesh;
 pub mod mesh_events;
