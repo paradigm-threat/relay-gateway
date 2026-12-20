@@ -833,7 +833,7 @@ collections:
         tb.insert(".relay.yaml", repo.blob(&relay).unwrap(), 0o100644).unwrap();
         let mut hooks = repo.treebuilder(None).unwrap();
         let mut server = repo.treebuilder(None).unwrap();
-        for f in ["validation.cs", "mcp.cs", "get.cs"] {
+        for f in ["pre-commit.cs", "pre-receive.cs", "get.cs"] {
             let bytes = std::fs::read(dir.join("hooks/server").join(f)).unwrap();
             server.insert(f, repo.blob(&bytes).unwrap(), 0o100644).unwrap();
         }
