@@ -72,7 +72,7 @@ Accepted tips must leave SearchStore current:
 
 Manual warm remains an escape hatch only.
 
-## Current Linode credit fleet (2026-11-26)
+## Current Linode credit fleet (resized 2026-12-20)
 
 See [`ops/CREDIT_BURN.md`](../ops/CREDIT_BURN.md) + [`ops/credit_burn.json`](../ops/credit_burn.json): pub1 8 GB us-iad + mesh1/mesh2 4 GB.
 

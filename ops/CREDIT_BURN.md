@@ -1,24 +1,32 @@
 # SUPPORT10060 credit burn calendar
 
-Promo: **SUPPORT10060** — **$100.00** remaining, expires **2027-02-01T04:59:59Z**.  
-Provisioned **2026-11-26** (no Nanodes). Machine-readable: [`credit_burn.json`](./credit_burn.json) (Fleet UI runway banner).
+Promo: **SUPPORT10060** - **$100.00** original, **$83.72** available on 2026-12-21, expires **2027-02-01T04:59:59Z**.
+Account: Linode user `clevertree` (Clevertree LLC). Provisioned **2026-11-26**. Machine-readable: [`credit_burn.json`](./credit_burn.json) (Fleet UI runway banner).
 
-## Fleet
+## Fleet (resized 2026-12-20)
 
 | Label | Role | Region | Type | $/mo | $/hr | IPv4 | Linode ID |
 |-------|------|--------|------|------|------|------|-----------|
-| pub1 | publisher + fleet A + bake | us-iad | g6-standard-4 (8 GB) | 48 | 0.072 | 172.234.148.70 | 111983927 |
-| mesh1 | mesh | us-ord | g6-standard-2 (4 GB) | 24 | 0.036 | 172.237.134.22 | 111983931 |
-| mesh2 | mesh | sg-sin-2 | g6-standard-2 (4 GB) | 24 | 0.036 | 172.236.146.220 | 111983933 |
-| **Total** | | | | **96** | **0.144** | | |
+| pub1 | publisher + fleet A + bake | us-iad | g6-standard-2 (4 GB) | 24 | 0.036 | 172.234.148.70 | 111983927 |
+| mesh1 | mesh | us-ord | g6-nanode-1 (1 GB) | 5 | 0.0075 | 172.237.134.22 | 111983931 |
+| mesh2 | mesh | sg-sin-2 | g6-nanode-1 (1 GB) | 5 | 0.0075 | 172.236.146.220 | 111983933 |
+| **Total** | | | | **34** | **0.051** | | |
 
-Full 3-node runway: `$100 / $0.144 ≈ 29 days` from provision (~**2026-12-25** scale-down window).
+Backups are enabled on **pub1 only** (+$5/mo, enabled 2026-12-21): it holds state that is not in git (Maildir inbox, `clevos-auth.secret`, gateway key, `devices.json`, `music-hosts.json`). Nanodes hold only re-derivable data, so they have no backups.
+
+## Runway
+
+- Observed accrual in December: about $26 for 21 days (about $38/mo with the earlier larger sizes mixed in; expect about $34/mo from now on).
+- The promo credit covers December and January. About $10-15 is expected to be left unused at expiry.
+- From **2027-02-01** invoices are charged to the default card, about **$39/mo** (fleet $34 + pub1 backups $5), plus any tax.
+- Transfer is not a cost driver: 115 GB used of a 6,079 GB pool (2026-12-21).
+- **No scale-down is planned.** The earlier plan (8 GB + 4 GB + 4 GB at $96/mo, destroy the meshes around day 29) was dropped when the fleet was resized. The runbook below is kept for the case where the meshes are removed later.
 
 ## Calendar
 
-1. **Day 0–29:** run all three; exercise mesh tip sync + SearchStore warm.
-2. **~Day 29** (balance ≈ $0–5): destroy **mesh1** and **mesh2**. Keep **pub1** only if residual credit or paid continue; else power off before card charges.
-3. Do **not** enable backups / NodeBalancers / Object Storage on this credit unless intentional.
+1. **Now - 2027-01-31:** run the fleet as is. Check `linode-cli account view` (balance, `balance_uninvoiced`) at the start of each month.
+2. **~2027-01-28** (`scale_down_due` in the Fleet UI): decide whether to keep three nodes on the card ($39/mo) or drop to pub1 only.
+3. Do **not** enable NodeBalancers / Object Storage / volumes unless intentional. Backups stay on pub1 only.
 
 ## DNS / topology
 

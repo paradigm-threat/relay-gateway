@@ -4,10 +4,10 @@
   "creditUsd": 100,
   "expiresAt": "2027-02-01T04:59:59Z",
   "provisionedAt": "2026-11-26",
-  "hourlyUsd": 0.144,
-  "fullFleetDaysApprox": 29,
-  "scaleDownTargetDay": 29,
-  "notes": "Destroy mesh1+mesh2 near day 29; shrink RELAY_MASTER_PEER_LIST on pub1 BEFORE destroy or publish mesh-wait fails.",
+  "hourlyUsd": 0.051,
+  "fullFleetDaysApprox": 67,
+  "scaleDownTargetDay": 67,
+  "notes": "Fleet was resized on 2026-12-20 to pub1 4 GB + mesh1/mesh2 Nanodes (about $34/mo, backups on pub1 +$5). Credit lasts to expiry (2027-02-01); no scale-down planned. From Feb 1 the card is charged. If peers are ever removed, shrink RELAY_MASTER_PEER_LIST on pub1 BEFORE destroying meshes or publish mesh-wait fails.",
   "nodes": [
     {
       "label": "pub1",
@@ -16,7 +16,7 @@
       "linodeId": 111983927,
       "ipv4": "172.234.148.70",
       "region": "us-iad",
-      "plan": "g6-standard-4",
+      "plan": "g6-standard-2",
       "keepAfterScaleDown": true
     },
     {
@@ -26,8 +26,8 @@
       "linodeId": 111983931,
       "ipv4": "172.237.134.22",
       "region": "us-ord",
-      "plan": "g6-standard-2",
-      "keepAfterScaleDown": false
+      "plan": "g6-nanode-1",
+      "keepAfterScaleDown": true
     },
     {
       "label": "mesh2",
@@ -36,8 +36,8 @@
       "linodeId": 111983933,
       "ipv4": "172.236.146.220",
       "region": "sg-sin-2",
-      "plan": "g6-standard-2",
-      "keepAfterScaleDown": false
+      "plan": "g6-nanode-1",
+      "keepAfterScaleDown": true
     }
   ]
 }
