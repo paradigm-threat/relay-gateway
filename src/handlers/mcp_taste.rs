@@ -124,7 +124,12 @@ impl McpCaller {
                 .build()
                 .ok()
         }) else { return };
-        let Ok(response) = client.post("http://127.0.0.1:8790/mcp/internal/gateway-grant")
+        let issuer = if std::env::var("RELAY_MUSIC_STAGING").as_deref() == Ok("1") {
+            "http://127.0.0.1:8795/mcp/internal/gateway-grant"
+        } else {
+            "http://127.0.0.1:8790/mcp/internal/gateway-grant"
+        };
+        let Ok(response) = client.post(issuer)
             .header("X-Relay-Grant-Key", key)
             .json(&json!({"token": token, "repo": repo}))
             .send().await else { return };

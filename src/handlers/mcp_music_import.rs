@@ -35,11 +35,15 @@ const TICKET_SECS: u64 = 600;
 const STAGED_SECS: u64 = 86_400;
 static CONTROL: Mutex<()> = Mutex::new(());
 
+enum MediaStorage {
+    Remote { url: reqwest::Url, key: String },
+    StagingDisk(PathBuf),
+}
+
 struct Config {
     staging: PathBuf,
-    storage: reqwest::Url,
+    storage: MediaStorage,
     cdn: reqwest::Url,
-    key: String,
 }
 
 fn https_setting(name: &str) -> Option<reqwest::Url> {
@@ -58,20 +62,37 @@ impl Config {
     fn load() -> Option<Self> {
         use std::os::unix::fs::PermissionsExt;
         let staging = PathBuf::from(std::env::var("RELAY_MUSIC_IMPORT_STAGING").ok()?);
-        let key = std::env::var("RELAY_MUSIC_IMPORT_STORAGE_KEY").ok()?;
         let metadata = fs::symlink_metadata(&staging).ok()?;
         if !staging.is_absolute()
             || !metadata.is_dir()
             || metadata.permissions().mode() & 0o077 != 0
-            || key.is_empty()
         {
             return None;
         }
+        let cdn = https_setting("RELAY_MUSIC_IMPORT_CDN_URL")?;
+        let storage = if std::env::var("RELAY_MUSIC_STAGING").as_deref() == Ok("1") {
+            let path = PathBuf::from(std::env::var("RELAY_MUSIC_IMPORT_LOCAL_MEDIA_DIR").ok()?);
+            if cdn.as_str() != "https://music-stage.pub1.relaygateway.net/media/"
+                || !path.is_absolute()
+                || !fs::symlink_metadata(&path).ok()?.is_dir()
+            {
+                return None;
+            }
+            MediaStorage::StagingDisk(path)
+        } else {
+            let key = std::env::var("RELAY_MUSIC_IMPORT_STORAGE_KEY").ok()?;
+            if key.is_empty() {
+                return None;
+            }
+            MediaStorage::Remote {
+                url: https_setting("RELAY_MUSIC_IMPORT_STORAGE_URL")?,
+                key,
+            }
+        };
         Some(Self {
             staging,
-            key,
-            storage: https_setting("RELAY_MUSIC_IMPORT_STORAGE_URL")?,
-            cdn: https_setting("RELAY_MUSIC_IMPORT_CDN_URL")?,
+            storage,
+            cdn,
         })
     }
 }
@@ -439,6 +460,51 @@ fn publish_status(
     }))
 }
 
+fn publish_media(config: &Config, client: &reqwest::blocking::Client, stage: &Stage) -> Result<()> {
+    let source = stage.audio_path(&config.staging);
+    let path = stage.media_path()?;
+    match &config.storage {
+        MediaStorage::Remote { url, key } => {
+            let audio = fs::File::open(source)?;
+            let pushed = client
+                .put(url.join(&path)?)
+                .header("AccessKey", key)
+                .header(header::CONTENT_TYPE, &stage.audio.content_type)
+                .header(header::CONTENT_LENGTH, stage.audio.size)
+                .body(reqwest::blocking::Body::sized(audio, stage.audio.size))
+                .send()?;
+            ensure!(
+                pushed.status().is_success(),
+                "media storage did not accept this upload"
+            );
+        }
+        MediaStorage::StagingDisk(root) => {
+            use std::os::unix::fs::OpenOptionsExt;
+            let target = root.join(path);
+            let temp = config
+                .staging
+                .join(format!("{}.publish", hex::encode(random_bytes(16))));
+            let result = (|| -> Result<()> {
+                let mut input = fs::File::open(source)?;
+                let mut output = fs::OpenOptions::new()
+                    .mode(0o644)
+                    .write(true)
+                    .create_new(true)
+                    .open(&temp)?;
+                std::io::copy(&mut input, &mut output)?;
+                output.sync_all()?;
+                fs::rename(&temp, target)?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(&temp);
+            }
+            result?;
+        }
+    }
+    Ok(())
+}
+
 fn finalize(
     state: &AppState,
     config: &Config,
@@ -448,19 +514,8 @@ fn finalize(
 ) -> Result<Value> {
     let audio_path = stage.audio_path(&config.staging);
     if catalog_id(state, stage).is_none() {
-        let audio = fs::File::open(&audio_path)?;
+        publish_media(config, client, stage)?;
         let path = stage.media_path()?;
-        let pushed = client
-            .put(config.storage.join(&path)?)
-            .header("AccessKey", &config.key)
-            .header(header::CONTENT_TYPE, &stage.audio.content_type)
-            .header(header::CONTENT_LENGTH, stage.audio.size)
-            .body(reqwest::blocking::Body::sized(audio, stage.audio.size))
-            .send()?;
-        ensure!(
-            pushed.status().is_success(),
-            "media storage did not accept this upload"
-        );
         let args = json!({
             "key":format!("import-{}", stage.audio.sha256), "title":stage.metadata.title,
             "artist":stage.metadata.artist, "album":stage.metadata.album, "album_artist":stage.metadata.album_artist,
@@ -554,9 +609,8 @@ mod tests {
         };
         let config = Config {
             staging: temp.path().to_owned(),
-            storage: "https://storage.example.test/zone/".parse().unwrap(),
+            storage: MediaStorage::StagingDisk(temp.path().to_owned()),
             cdn: "https://cdn.example.test/".parse().unwrap(),
-            key: "fixture".into(),
         };
         let id = "01234567-89ab-4def-8123-456789abcdef";
         let mut args = json!({
