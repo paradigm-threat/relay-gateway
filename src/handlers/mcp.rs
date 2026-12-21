@@ -371,7 +371,7 @@ fn tools_list_payload(manifest: &McpManifest) -> Value {
                 schema_for_via(via)
             }
         });
-        let read_only = if via == "music_control" { mcp_music::read_only(def.op.as_deref().unwrap_or(name)) } else { !is_write_via(via) };
+        let read_only = if via == "music_import" { matches!(name.as_str(), "music_import_sources" | "music_import_status") } else if via == "music_control" { mcp_music::read_only(def.op.as_deref().unwrap_or(name)) } else { !is_write_via(via) };
         let mut names = vec![name.clone()];
         names.extend(def.aliases.clone());
         for n in names {
@@ -531,6 +531,25 @@ fn call_tool(
         return json_tool_error(format!("unknown tool: {tool_name}"));
     };
     let via = def.via.as_deref().unwrap_or("query");
+
+    if via == "music_import" {
+        if !caller.gateway_grant.as_ref().is_some_and(|grant| grant.allows(repo_name, branch, canonical, via, canonical))
+            || caller.require_role(repo_name, crate::access::RepoRole::Write).is_err()
+        {
+            return json!({
+                "isError": true, "structuredContent": {"error":"authorization_required"},
+                "content":[{"type":"text","text":"Music import approval is required."}]
+            });
+        }
+        return super::run_off_accept(|| match super::mcp_music_import::call(state, canonical, arguments, caller) {
+            Ok(data) => json_tool_result(data),
+            Err(_) if canonical == "music_import_batch" || canonical == "music_import_status" => json!({
+                "isError":true, "structuredContent":{"error":"temporarily_unavailable"},
+                "content":[{"type":"text","text":"Music import temporarily unavailable."}]
+            }),
+            Err(_) => json_tool_error("Music import could not be prepared. Check the source and track details."),
+        });
+    }
 
     if let Some(grant) = &caller.gateway_grant {
         let op = def.op.as_deref().unwrap_or(canonical);
@@ -1066,7 +1085,28 @@ async fn post_mcp_as(
         );
     };
 
-    let manifest = load_manifest(&repo_full, branch);
+    let mut manifest = load_manifest(&repo_full, branch);
+    if super::mcp_music_import::enabled(&repo, branch) {
+        for (tool, required) in [
+            ("music_import_sources", json!([])),
+            ("music_import_prepare", json!(["source_id","import_id","metadata","audio"])),
+            ("music_import_batch", json!(["source_id","items"])),
+            ("music_import_status", json!(["source_id","import_ids"])),
+        ] {
+            manifest.tools.insert(tool.into(), McpToolDef {
+                via: Some("music_import".into()),
+                input_schema: Some(json!({"type":"object","required":required,"properties":{
+                    "source_id":{"const":"clevos-music"},
+                    "import_id":{"type":"string","format":"uuid"},
+                    "metadata":{"type":"object","required":["title","artist","album"]},
+                    "audio":{"type":"object","required":["content_type","size","sha256","duration_ms"]},
+                    "items":{"type":"array","minItems":1,"maxItems":10},
+                    "import_ids":{"type":"array","minItems":1,"maxItems":10}
+                }})),
+                ..Default::default()
+            });
+        }
+    }
     caller.attach_gateway_grant(&repo).await;
 
     if let Value::Array(batch) = &body {

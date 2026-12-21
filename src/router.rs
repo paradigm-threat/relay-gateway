@@ -105,6 +105,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/music/hosts", post(handlers::device_pair::post_music_hosts))
         .route("/api/devices", get(handlers::device_pair::get_devices))
         .route("/api/devices/revoke", post(handlers::device_pair::post_devices_revoke))
+        .route("/api/music-import/upload", put(handlers::mcp_music_import::upload))
         .route(
             "/api/mcp/:repo",
             get(handlers::mcp::get_mcp)

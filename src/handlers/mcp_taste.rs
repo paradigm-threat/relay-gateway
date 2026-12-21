@@ -42,14 +42,24 @@ pub struct GatewayGrant {
     account: String,
     repo: String,
     branch: String,
+    #[serde(default)]
     tool: String,
+    #[serde(default)]
+    tools: Vec<String>,
     scope: String,
 }
 
 impl GatewayGrant {
     pub fn allows(&self, repo: &str, branch: &str, tool: &str, handler: &str, op: &str) -> bool {
-        self.active && self.repo == repo && self.branch == branch && self.tool == tool
-            && matches!(
+        if !self.active || self.repo != repo || self.branch != branch {
+            return false;
+        }
+        if self.scope == "music.import.write" {
+            return repo == super::mcp_music_import::REPO && branch == super::mcp_music_import::BRANCH
+                && handler == "music_import" && op == tool && super::mcp_music_import::TOOLS.contains(&tool)
+                && self.tools.iter().any(|allowed| allowed == tool);
+        }
+        self.tool == tool && matches!(
                 (self.scope.as_str(), handler, op),
                 ("music.ratings.write", "taste_write", "batch_feedback")
                     | ("music.index.write", "music_add_track", "add_track")
@@ -582,6 +592,14 @@ pub fn music_add_track(state: &AppState, repo: &str, branch: &str, args: &Value,
             lines.push(format!("{k}: {}", meta_quote(v)));
         }
     }
+    if !get("album_artist").is_empty() {
+        lines.push(format!("album_artist: {}", meta_quote(get("album_artist"))));
+    }
+    for field in ["disc", "track", "year"] {
+        if let Some(value) = obj.get(field).and_then(Value::as_u64) {
+            lines.push(format!("{field}: {value}"));
+        }
+    }
     let meta = lines.join("\n") + "\n";
     let changes = vec![
         FileChange { path: meta_path.clone(), content: Some(meta.into_bytes()) },
@@ -629,6 +647,19 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("authorization", "Bearer ".parse().unwrap());
         assert!(!McpCaller::from_headers(&h).authorized, "empty token must never authorize");
+    }
+
+    #[test]
+    fn music_import_grant_cannot_write_to_other_repos_or_use_add_track() {
+        let grant = GatewayGrant {
+            active: true, account: "owner".into(), repo: "clevos-music".into(), branch: "main".into(),
+            tool: String::new(), tools: vec!["music_import_batch".into(), "add_track".into()],
+            scope: "music.import.write".into(),
+        };
+        assert!(grant.allows("clevos-music", "main", "music_import_batch", "music_import", "music_import_batch"));
+        assert!(!grant.allows("clevos-music-taste", "main", "music_import_batch", "music_import", "music_import_batch"));
+        assert!(!grant.allows("clevos-music", "side", "music_import_batch", "music_import", "music_import_batch"));
+        assert!(!grant.allows("clevos-music", "main", "add_track", "music_add_track", "add_track"));
     }
 
     #[test]
@@ -737,7 +768,7 @@ mod tests {
         let mut caller = McpCaller { user: "untrusted-header".into(), ..McpCaller::anonymous() };
         caller.apply_gateway_grant(name, GatewayGrant {
             active: true, account: "fixture".into(), repo: name.into(), branch: "main".into(),
-            tool: "batch_feedback".into(), scope: "music.ratings.write".into(),
+            tool: "batch_feedback".into(), tools: vec![], scope: "music.ratings.write".into(),
         });
         let scope = caller.gateway_grant.as_ref().unwrap();
         assert!(scope.allows(name, "main", "batch_feedback", "taste_write", "batch_feedback"));
