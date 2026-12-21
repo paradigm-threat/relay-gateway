@@ -99,10 +99,16 @@ pub fn build_router(state: AppState) -> Router {
             "/api/si-cache/channel-history",
             get(handlers::si_cache::get_si_cache_channel_history),
         )
+        .route("/api/pair/start", post(handlers::device_pair::post_pair_start))
+        .route("/api/pair/status", post(handlers::device_pair::post_pair_status))
+        .route("/api/pair/approve", post(handlers::device_pair::post_pair_approve))
+        .route("/api/music/hosts", post(handlers::device_pair::post_music_hosts))
+        .route("/api/devices", get(handlers::device_pair::get_devices))
+        .route("/api/devices/revoke", post(handlers::device_pair::post_devices_revoke))
         .route(
             "/api/mcp/:repo",
             get(handlers::mcp::get_mcp)
-                .post(handlers::mcp::post_mcp)
+                .post(handlers::mcp::post_mcp_raw)
                 .delete(handlers::mcp::delete_mcp),
         )
         .route(

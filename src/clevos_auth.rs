@@ -97,7 +97,7 @@ pub struct AuthStore {
     pkce_codes: HashMap<String, PkceAuthCode>,
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -182,7 +182,7 @@ fn check_client_data(raw: &[u8], want_type: &str, challenge_b64: &str) -> Result
     Ok(origin)
 }
 
-fn default_state_path() -> PathBuf {
+pub(crate) fn default_state_path() -> PathBuf {
     let system = PathBuf::from("/opt/relay/state");
     if system.is_dir() {
         return system.join("clevos-auth.json");
@@ -215,7 +215,7 @@ fn load_or_create_secret(state_path: &std::path::Path) -> Vec<u8> {
     secret.into_bytes()
 }
 
-fn write_private(path: &std::path::Path, data: &[u8]) {
+pub(crate) fn write_private(path: &std::path::Path, data: &[u8]) {
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -264,7 +264,7 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     res
 }
 
-fn random_bytes(len: usize) -> Vec<u8> {
+pub(crate) fn random_bytes(len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; len];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         use std::io::Read;

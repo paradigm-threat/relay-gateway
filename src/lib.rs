@@ -1,8 +1,11 @@
+pub mod access;
 pub mod authorized_repos;
 pub mod catalog_policy;
 pub mod clevos_auth;
 pub mod cli;
 pub mod config;
+pub mod device_auth;
+pub mod music_hosts;
 pub mod dispatch;
 pub mod git;
 pub mod handlers;

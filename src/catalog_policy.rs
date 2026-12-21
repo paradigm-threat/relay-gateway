@@ -217,6 +217,10 @@ pub struct CatalogRepoRecord {
     /// (e.g. `hooks/client/default-get.jsx`) that can grow auto-indexing later.
     #[serde(default, rename = "defaultClientHook", alias = "default_client_hook")]
     pub default_client_hook: Option<String>,
+    /// Who may read, write and control this repo (see [`crate::access`]). Absent = no named owners:
+    /// public read, writes only through signed commits as before.
+    #[serde(default)]
+    pub access: Option<crate::access::AccessSpec>,
 }
 
 fn default_publish_branch() -> String {
@@ -466,6 +470,7 @@ pub fn load_catalog_index(catalog_path: &Path) -> anyhow::Result<CatalogIndex> {
             .with_context(|| format!("ssrCache in {}", path.display()))?;
         validate_client_hook_paths(&rec)
             .with_context(|| format!("clientHook in {}", path.display()))?;
+        validate_access_record(&rec).with_context(|| format!("access in {}", path.display()))?;
         let slug = rec.repo.clone();
         repos.insert(slug, rec);
     }
@@ -486,6 +491,17 @@ fn read_catalog_index_meta(catalog_path: &Path) -> CatalogIndexMeta {
 }
 
 /// Reject `..` / empty paths on per-repo hook fields.
+/// The `access` block, when present, must name owners and valid accounts (see [`crate::access`]).
+pub fn validate_access_record(rec: &CatalogRepoRecord) -> anyhow::Result<()> {
+    if let Some(a) = &rec.access {
+        let errs = a.validate();
+        if !errs.is_empty() {
+            anyhow::bail!("{}: {}", rec.repo, errs.join("; "));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_client_hook_paths(rec: &CatalogRepoRecord) -> anyhow::Result<()> {
     for (label, raw) in [
         ("clientHook", rec.client_hook.as_deref()),
@@ -923,6 +939,7 @@ mod tests {
             ssr_cache: None,
             client_hook: None,
             default_client_hook: None,
+            access: None,
         };
         assert_eq!(rec.verify_key_lines().len(), 2);
         assert_eq!(rec.authorize_key_lines().len(), 1);
@@ -955,6 +972,7 @@ mod tests {
                 Some(UNIVERSAL_CLIENT_HOOK_REL.into())
             },
             default_client_hook: None,
+            access: None,
         }
     }
 

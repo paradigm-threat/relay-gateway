@@ -869,6 +869,7 @@ mod tests {
             ssr_cache: None,
             client_hook: None,
             default_client_hook: None,
+            access: None,
         }
     }
 

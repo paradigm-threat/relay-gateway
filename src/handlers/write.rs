@@ -332,6 +332,19 @@ pub fn write_files_to_repo(
     changes: &[FileChange],
     message: &str,
 ) -> Result<(String, String)> {
+    write_files_to_repo_as(state, repo_name, branch, changes, message, None)
+}
+
+/// Like [`write_files_to_repo`], with the commit authored by the authenticated `account` (the committer stays
+/// `relay`). `None` keeps the legacy `relay` author.
+pub fn write_files_to_repo_as(
+    state: &AppState,
+    repo_name: &str,
+    branch: &str,
+    changes: &[FileChange],
+    message: &str,
+    account: Option<&str>,
+) -> Result<(String, String)> {
     if changes.is_empty() {
         anyhow::bail!("no changes to commit");
     }
@@ -341,6 +354,10 @@ pub fn write_files_to_repo(
         .map_err(|e| anyhow::anyhow!(e))?;
     let refname = format!("refs/heads/{}", branch);
     let sig = Signature::now("relay", "relay@local")?;
+    let author = match account {
+        Some(a) => Signature::now(a, &format!("{a}@irc.clevos"))?,
+        None => sig.clone(),
+    };
     let parent = repo
         .find_reference(&refname)
         .map_err(|_| anyhow::anyhow!("branch {branch} not found; push .relay.yaml via git first"))?
@@ -371,7 +388,7 @@ pub fn write_files_to_repo(
     if new_tree.id() == base_tree.id() {
         anyhow::bail!("no changes: tree is identical to the current tip");
     }
-    let commit_oid = repo.commit(None, &sig, &sig, message, &new_tree, &[&parent])?;
+    let commit_oid = repo.commit(None, &author, &sig, message, &new_tree, &[&parent])?;
 
     let ctx = git::HookContext {
         repo_path: repo.path().to_path_buf(),

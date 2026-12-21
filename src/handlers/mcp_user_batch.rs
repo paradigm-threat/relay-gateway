@@ -4,7 +4,7 @@
 
 use crate::git::repo::read_file_from_repo;
 use crate::handlers::mcp_taste::{constant_time_eq, GitStore, McpCaller, ToolFailure};
-use crate::handlers::write::{write_files_to_repo, FileChange};
+use crate::handlers::write::{write_files_to_repo, write_files_to_repo_as, FileChange};
 use crate::taste::{iso_utc, now_secs, CommitLimiter, TasteStore, TASTE_WRITE_LOCK};
 use crate::types::AppState;
 use regex::Regex;
@@ -382,6 +382,10 @@ fn run_analyzer(
 // ------------------------------------------------------------------ auth + limits
 
 fn require_write(cfg: &UserBatchConfig, caller: &McpCaller) -> Result<(), ToolFailure> {
+    // A paired device acts as its account; the per-repo token stays as the legacy fallback.
+    if caller.account.is_some() {
+        return Ok(());
+    }
     let env = cfg.token_env.as_deref().unwrap_or("RELAY_MCP_WRITE_TOKEN");
     let token = std::env::var(env).unwrap_or_default();
     if token.is_empty() {
@@ -489,7 +493,7 @@ pub fn user_batch(
             content: content.clone().map(String::into_bytes),
         })
         .collect();
-    let (commit, branch) = write_files_to_repo(state, repo, &branch, &changes, &plan.message)?;
+    let (commit, branch) = write_files_to_repo_as(state, repo, &branch, &changes, &plan.message, caller.account.as_deref())?;
     if interval > 0 {
         limiter.record(&limiter_key, &user, now).map_err(|e| {
             ToolFailure::Other(anyhow::anyhow!("commit {commit} written but limiter state failed: {e}"))
@@ -747,7 +751,7 @@ collections:
     }
 
     fn caller(user: &str, bearer: &str) -> McpCaller {
-        McpCaller { user: user.into(), authorized: false, bearer: bearer.into() }
+        McpCaller { user: user.into(), authorized: false, bearer: bearer.into(), ..McpCaller::anonymous() }
     }
 
     #[test]

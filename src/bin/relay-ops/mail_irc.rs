@@ -324,6 +324,43 @@ pub async fn handle_dm(app: &App, account: &str, nick: &str, text: &str) -> Opti
         return None;
     }
 
+    // `pair <code>` (or `!pair <code>`): approve a device that is waiting to pair. The authenticated SASL account
+    // of this DM is the identity the device is bound to. `devices` / `unpair <key_id>` manage them.
+    {
+        let words = lower.trim_start_matches('!').split_whitespace().collect::<Vec<_>>();
+        match words.as_slice() {
+            ["pair", code] => {
+                use relay_server::device_auth::{DeviceStore, PairApproval};
+                let outcome = DeviceStore::global().lock().map(|mut s| s.approve_pair(code, account)).unwrap_or(PairApproval::Unknown);
+                return Some(match outcome {
+                    PairApproval::Approved { key_id, name } => vec![format!("PAIR approved {name:?} (key {key_id}) for {account}")],
+                    PairApproval::Expired => vec!["PAIR code expired; start pairing again on the device".into()],
+                    PairApproval::TooMany => vec!["PAIR refused: too many devices; `unpair <key>` one first".into()],
+                    PairApproval::Unknown => vec!["PAIR unknown or already used code".into()],
+                });
+            }
+            ["devices"] => {
+                let list = relay_server::device_auth::DeviceStore::global().lock().map(|s| s.list(Some(account))).unwrap_or_default();
+                if list.is_empty() {
+                    return Some(vec![format!("DEVICES none paired for {account}")]);
+                }
+                return Some(list.iter().map(|d| format!("DEVICE {} {:?}", d.key_id, d.name)).collect());
+            }
+            ["unpair", key] => {
+                let admin = relay_server::permissions::Permissions::load_default().has_grant(&account.to_ascii_lowercase(), relay_server::permissions::GRANT_FLEET_MANAGE);
+                let ok = relay_server::device_auth::DeviceStore::global().lock().map(|mut s| s.revoke(key, account, admin)).unwrap_or(false);
+                return Some(vec![if ok { format!("UNPAIR revoked {key}") } else { format!("UNPAIR no device {key} of yours") }]);
+            }
+            _ => {}
+        }
+    }
+
+    // `!music <cmd>` (or the bare `!next`, `!jump 3`, ...): the same `music_*` tools MCP clients call, from an
+    // admin's authenticated DM. Owner role in clevos-music is checked by the tool itself. Replies are one line.
+    if let Some(lines) = music_dm(account, &lower) {
+        return Some(lines);
+    }
+
     if !enabled() {
         return None;
     }
@@ -718,4 +755,54 @@ mod tests {
         assert!(parts[0].starts_with("MAIL body:"));
         assert!(parts.iter().all(|p| p.len() <= PRIVMSG_CHUNK + 20));
     }
+}
+
+/// Parse `!music ...` / `!next` style DMs into a `music_*` tool call and render its acknowledgement.
+/// `None` when the text is not a music command. `@name` anywhere picks a player.
+fn music_dm(account: &str, lower: &str) -> Option<Vec<String>> {
+    use relay_server::handlers::mcp_music;
+    use relay_server::handlers::mcp_taste::McpCaller;
+    let body = lower.strip_prefix('!')?;
+    let body = body.strip_prefix("music").map(str::trim_start).unwrap_or(body);
+    let mut words: Vec<&str> = body.split_whitespace().collect();
+    let device = words.iter().position(|w| w.starts_with('@')).map(|i| words.remove(i)[1..].to_string());
+    let (cmd, rest) = words.split_first()?;
+    let mut args = serde_json::json!({});
+    if let Some(d) = device {
+        args["device"] = d.into();
+    }
+    let num = |s: Option<&&str>| s.and_then(|v| v.parse::<u64>().ok());
+    let op = match *cmd {
+        "hosts" | "players" | "list" => "music_hosts",
+        "status" | "now" => "music_status",
+        "next" | "skip" => "music_next",
+        "prev" | "back" => "music_prev",
+        "pause" => "music_pause",
+        "resume" => "music_resume",
+        "availability" | "avail" => "music_availability",
+        "fetch" => "music_fetch",
+        "jump" => {
+            // Humans count from 1; the contract is 0 based.
+            args["idx"] = num(rest.first())?.checked_sub(1)?.into();
+            "music_jump"
+        }
+        "seek" => {
+            args["pos_ms"] = (num(rest.first())? * 1000).into();
+            "music_seek"
+        }
+        "play" => {
+            args["playlist_id"] = rest.join(" ").into();
+            "music_play"
+        }
+        _ => return None,
+    };
+    let mut caller = McpCaller::anonymous();
+    caller.user = account.to_string();
+    caller.account = Some(account.to_string());
+    let out = match mcp_music::call("clevos-music", op, &args, &caller) {
+        Ok(v) => v,
+        Err(relay_server::handlers::mcp_taste::ToolFailure::Other(e)) => return Some(vec![format!("MUSIC {e}")]),
+        Err(_) => return Some(vec!["MUSIC rate limited".into()]),
+    };
+    Some(mcp_music::irc_lines(op, &out))
 }

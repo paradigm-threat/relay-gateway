@@ -7,7 +7,7 @@
 //! commit, so a client sends its whole batch at once.
 
 use crate::git::repo::read_file_from_repo;
-use crate::handlers::write::{write_files_to_repo, FileChange};
+use crate::handlers::write::{write_files_to_repo_as, FileChange};
 use crate::taste::{
     self, build_filter_context, iso_utc, list_feedback, list_playlists, normalize_op, now_secs, plan_update,
     read_profile, run_filter_rules, CommitLimiter, FilterOptions, TasteStore, TASTE_WRITE_LOCK,
@@ -23,6 +23,13 @@ pub struct McpCaller {
     pub authorized: bool,
     /// Bearer token as presented (per-repo `user_batch` tools check it against their own env var).
     pub bearer: String,
+    /// Authenticated account, from a verified `Relay-Sig` device request. Replaces the self-asserted
+    /// `X-Relay-User`: when set, `user` is this account.
+    pub account: Option<String>,
+    /// keyId of the device that signed the request.
+    pub key_id: Option<String>,
+    /// Why a presented `Relay-Sig` was refused (surfaced in the write-denied message).
+    pub auth_error: Option<String>,
 }
 
 impl McpCaller {
@@ -31,6 +38,71 @@ impl McpCaller {
             user: taste::DEFAULT_USER.to_string(),
             authorized: false,
             bearer: String::new(),
+            account: None,
+            key_id: None,
+            auth_error: None,
+        }
+    }
+
+    /// Resolve the caller of a request: a verified `Relay-Sig` (device paired to an account) wins; otherwise the
+    /// legacy shared-token path of [`Self::from_headers`] applies. `body` is the raw request body the device signed.
+    pub fn from_request(headers: &axum::http::HeaderMap, method: &str, path: &str, body: &[u8]) -> Self {
+        let mut caller = Self::from_headers(headers);
+        let auth = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+        if !auth.map(|a| a.trim_start().starts_with(crate::device_auth::SCHEME)).unwrap_or(false) {
+            return caller;
+        }
+        let now = crate::clevos_auth::now_secs() as i64;
+        let verdict = crate::device_auth::DeviceStore::global()
+            .lock()
+            .map(|mut s| s.authenticate(auth, method, path, body, now))
+            .unwrap_or(Err(crate::device_auth::AuthFail::Malformed));
+        match verdict {
+            Ok(id) => {
+                caller.user = id.account.clone();
+                caller.account = Some(id.account);
+                caller.key_id = Some(id.key_id);
+                caller.authorized = false;
+            }
+            Err(e) => caller.auth_error = Some(e.to_string()),
+        }
+        caller
+    }
+
+    fn denied(&self) -> ToolFailure {
+        match &self.auth_error {
+            Some(e) => other(format!("write access denied: {e}")),
+            None => other("write access denied: pair this device and send Authorization: Relay-Sig (or the legacy write token)"),
+        }
+    }
+
+    fn legacy_token_ok(&self) -> bool {
+        self.authorized && !std::env::var("RELAY_MCP_WRITE_TOKEN").unwrap_or_default().is_empty()
+    }
+
+    /// Own-data writes (taste, user batches): any paired account, acting as itself; or the legacy token.
+    pub fn require_account(&self) -> Result<(), ToolFailure> {
+        if self.account.is_some() || self.legacy_token_ok() {
+            Ok(())
+        } else {
+            Err(self.denied())
+        }
+    }
+
+    /// Repo writes: the account needs at least `need` in the repo's `access` block (fleet.manage is owner
+    /// everywhere). The legacy token still passes until it is retired.
+    pub fn require_role(&self, repo: &str, need: crate::access::RepoRole) -> Result<(), ToolFailure> {
+        match &self.account {
+            Some(acct) => {
+                let have = crate::access::repo_role(repo, Some(acct));
+                if have >= need {
+                    Ok(())
+                } else {
+                    Err(other(format!("write access denied: account {acct} is {have:?} in {repo}, needs {need:?}")))
+                }
+            }
+            None if self.legacy_token_ok() => Ok(()),
+            None => Err(self.denied()),
         }
     }
 
@@ -53,6 +125,9 @@ impl McpCaller {
             user,
             authorized,
             bearer: presented.to_string(),
+            account: None,
+            key_id: None,
+            auth_error: None,
         }
     }
 }
@@ -123,17 +198,7 @@ impl TasteStore for GitStore {
 }
 
 fn require_write(caller: &McpCaller) -> Result<(), ToolFailure> {
-    if std::env::var("RELAY_MCP_WRITE_TOKEN").unwrap_or_default().is_empty() {
-        return Err(other(
-            "writes are disabled on this gateway (set RELAY_MCP_WRITE_TOKEN to enable MCP writes)",
-        ));
-    }
-    if !caller.authorized {
-        return Err(other(
-            "write access denied: send Authorization: Bearer <write token>",
-        ));
-    }
-    Ok(())
+    caller.require_account()
 }
 
 fn arg_user(args: &Value, caller: &McpCaller) -> Result<String, ToolFailure> {
@@ -142,6 +207,11 @@ fn arg_user(args: &Value, caller: &McpCaller) -> Result<String, ToolFailure> {
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .unwrap_or_else(|| caller.user.clone());
+    if let Some(acct) = &caller.account {
+        if !user.eq_ignore_ascii_case(acct) {
+            return Err(other(format!("a paired device writes as its account ({acct}); user {user:?} is not allowed")));
+        }
+    }
     if !taste::valid_key(&user, 40) {
         return Err(other(format!("bad user key {user:?}")));
     }
@@ -277,7 +347,7 @@ pub fn taste_write(state: &AppState, repo: &str, branch: &str, op: &str, args: &
             content: content.clone().map(String::into_bytes),
         })
         .collect();
-    let (commit, branch) = write_files_to_repo(state, repo, branch, &changes, &plan.message)?;
+    let (commit, branch) = write_files_to_repo_as(state, repo, branch, &changes, &plan.message, caller.account.as_deref())?;
     limiter
         .record(repo, &caller.user, now)
         .map_err(|e| ToolFailure::Other(anyhow::anyhow!("commit {commit} written but limiter state failed: {e}")))?;
@@ -314,7 +384,7 @@ fn digits(s: &str) -> Option<u64> {
 /// `catalog/next_id` go into the same commit. Repos with `catalog/id_source` take the site number
 /// (e.g. `ocr_id: OCR00776` -> 776) when it is free; otherwise the next id is allocated.
 pub fn music_add_track(state: &AppState, repo: &str, branch: &str, args: &Value, caller: &McpCaller) -> ToolResult {
-    require_write(caller)?;
+    caller.require_role(repo, crate::access::RepoRole::Write)?;
     let obj = args.as_object().ok_or_else(|| other("arguments must be an object"))?;
     let get = |k: &str| obj.get(k).and_then(|v| v.as_str()).map(str::trim).unwrap_or("");
     let title = get("title");
@@ -401,7 +471,7 @@ pub fn music_add_track(state: &AppState, repo: &str, branch: &str, args: &Value,
         FileChange { path: "catalog/next_id".into(), content: Some(format!("{new_next}\n").into_bytes()) },
     ];
     let message = format!("feat(catalog): add {repo}:{id} {title}");
-    let (commit, branch) = write_files_to_repo(state, repo, branch, &changes, &message)?;
+    let (commit, branch) = write_files_to_repo_as(state, repo, branch, &changes, &message, caller.account.as_deref())?;
     Ok(json!({
         "commit": commit,
         "branch": branch,
@@ -538,7 +608,7 @@ mod tests {
     }
 
     fn authorized(user: &str) -> McpCaller {
-        McpCaller { user: user.into(), authorized: true, bearer: "t".into() }
+        McpCaller { user: user.into(), authorized: true, bearer: "t".into(), ..McpCaller::anonymous() }
     }
 
     #[test]
@@ -647,5 +717,49 @@ mod tests {
         let plain = music_add_track(&state, "clevos-ocremix", "main", &json!({"title": "Plain", "key": "plain"}), &authorized("house")).unwrap();
         assert_eq!(plain["id"], 777);
         std::env::remove_var("RELAY_MCP_WRITE_TOKEN");
+    }
+
+    #[test]
+    #[serial]
+    fn a_signed_device_request_acts_as_its_account_and_roles_gate_repo_writes() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("CLEVOS_DEVICES_STATE_PATH", dir.path().join("devices.json"));
+        std::env::remove_var("RELAY_MCP_WRITE_TOKEN");
+        let kp = Ed25519KeyPair::from_seed_unchecked(&[9u8; 32]).unwrap();
+        let pk = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, kp.public_key().as_ref());
+        let mut store = crate::device_auth::DeviceStore::open(dir.path().join("devices.json"));
+        let (code, _) = store.start_pair(&pk, "test phone").unwrap();
+        assert!(matches!(store.approve_pair(&code, "Alice"), crate::device_auth::PairApproval::Approved { .. }));
+        let key_id = store.list(Some("alice"))[0].key_id.clone();
+
+        let body = br#"{"jsonrpc":"2.0"}"#;
+        let ts = crate::clevos_auth::now_secs() as i64;
+        let sign = |nonce: &str, path: &str| {
+            let sig = kp.sign(crate::device_auth::canonical("POST", path, body, ts, nonce).as_bytes());
+            format!(r#"Relay-Sig keyId="{key_id}", ts="{ts}", nonce="{nonce}", sig="{}""#, base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, sig.as_ref()))
+        };
+        let mut h = HeaderMap::new();
+        h.insert("authorization", sign("n1", "/api/mcp/clevos-music").parse().unwrap());
+        h.insert("x-relay-user", "mallory".parse().unwrap());
+        let c = McpCaller::from_request(&h, "POST", "/api/mcp/clevos-music", body);
+        assert_eq!(c.account.as_deref(), Some("alice"));
+        assert_eq!(c.user, "alice", "the header cannot choose the user");
+        assert!(c.require_account().is_ok());
+        assert!(arg_user(&json!({"user": "mallory"}), &c).is_err(), "cannot write as someone else");
+        assert!(arg_user(&json!({}), &c).is_ok());
+
+        // The same signature on another path, or replayed, is refused and grants nothing.
+        let other_path = McpCaller::from_request(&h, "POST", "/api/mcp/other", body);
+        assert!(other_path.account.is_none() && other_path.require_account().is_err());
+        let replay = McpCaller::from_request(&h, "POST", "/api/mcp/clevos-music", body);
+        assert!(replay.account.is_none() && replay.auth_error.is_some());
+
+        // Repo writes need a role: alice is only a reader of an unlisted repo.
+        let alice = McpCaller { account: Some("alice".into()), ..McpCaller::anonymous() };
+        assert!(alice.require_role("no-such-repo", crate::access::RepoRole::Write).is_err());
+        let anon = McpCaller::anonymous();
+        assert!(anon.require_role("clevos-music", crate::access::RepoRole::Write).is_err());
+        std::env::remove_var("CLEVOS_DEVICES_STATE_PATH");
     }
 }

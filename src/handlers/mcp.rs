@@ -5,6 +5,7 @@ use crate::git::index_policy;
 use crate::git::query::{execute_search_limited, execute_search_outcome};
 use crate::git::repo::{read_file_from_repo, read_relay_config};
 use crate::git::sqlite_index;
+use crate::handlers::mcp_music;
 use crate::handlers::mcp_taste::{self, McpCaller, ToolFailure};
 use crate::handlers::mcp_user_batch::{self, UserBatchConfig};
 use crate::git::{get_branch_commit_info, open_repo};
@@ -357,7 +358,9 @@ fn tools_list_payload(manifest: &McpManifest) -> Value {
     for (name, def) in &manifest.tools {
         let via = def.via.as_deref().unwrap_or("query");
         let schema = def.input_schema.clone().unwrap_or_else(|| {
-            if matches!(via, "taste_read" | "taste_write" | "music_add_track") {
+            if via == "music_control" {
+                mcp_music::schema_for(def.op.as_deref().unwrap_or(name))
+            } else if matches!(via, "taste_read" | "taste_write" | "music_add_track") {
                 schema_for_op(via, def.op.as_deref().unwrap_or(name))
             } else if matches!(via, "user_batch" | "user_read") {
                 mcp_user_batch::schema_for(via, &def.user_batch.clone().unwrap_or_default())
@@ -365,7 +368,7 @@ fn tools_list_payload(manifest: &McpManifest) -> Value {
                 schema_for_via(via)
             }
         });
-        let read_only = !is_write_via(via);
+        let read_only = if via == "music_control" { mcp_music::read_only(def.op.as_deref().unwrap_or(name)) } else { !is_write_via(via) };
         let mut names = vec![name.clone()];
         names.extend(def.aliases.clone());
         for n in names {
@@ -525,6 +528,15 @@ fn call_tool(
         return json_tool_error(format!("unknown tool: {tool_name}"));
     };
     let via = def.via.as_deref().unwrap_or("query");
+
+    if via == "music_control" {
+        let op = def.op.as_deref().unwrap_or(canonical);
+        return match mcp_music::call(repo_name, op, arguments, caller) {
+            Ok(data) => json_tool_result(data),
+            Err(ToolFailure::Other(e)) => json_tool_error(e.to_string()),
+            Err(ToolFailure::RateLimited { .. }) => json_tool_error("rate limited".to_string()),
+        };
+    }
 
     if matches!(via, "taste_read" | "taste_write" | "music_add_track" | "user_batch" | "user_read") {
         let op = def.op.as_deref().unwrap_or(canonical);
@@ -984,12 +996,36 @@ pub async fn delete_mcp(
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// POST /api/mcp/:repo — MCP JSON-RPC (stateless).
+/// POST /api/mcp/:repo — MCP JSON-RPC (stateless). The router uses this form so a device's `Relay-Sig`
+/// can cover the exact body bytes; it identifies the caller, then runs the same handler as [`post_mcp`].
+pub async fn post_mcp_raw(
+    State(state): State<AppState>,
+    AxPath(repo): AxPath<String>,
+    headers: axum::http::HeaderMap,
+    raw: axum::body::Bytes,
+) -> Response {
+    let caller = McpCaller::from_request(&headers, "POST", &format!("/api/mcp/{repo}"), &raw);
+    let body = if raw.is_empty() { None } else { serde_json::from_slice::<Value>(&raw).ok().map(Json) };
+    post_mcp_as(state, repo, headers, body, caller).await
+}
+
+/// POST /api/mcp/:repo — MCP JSON-RPC (stateless), legacy token callers only.
 pub async fn post_mcp(
     State(state): State<AppState>,
     AxPath(repo): AxPath<String>,
     headers: axum::http::HeaderMap,
     body: Option<Json<Value>>,
+) -> Response {
+    let caller = McpCaller::from_headers(&headers);
+    post_mcp_as(state, repo, headers, body, caller).await
+}
+
+async fn post_mcp_as(
+    state: AppState,
+    repo: String,
+    headers: axum::http::HeaderMap,
+    body: Option<Json<Value>>,
+    caller: McpCaller,
 ) -> Response {
     if !crate::helpers::host_is_node_ops_api(state.node_fqdn.as_deref(), &headers) {
         return StatusCode::NOT_FOUND.into_response();
@@ -1021,7 +1057,6 @@ pub async fn post_mcp(
     };
 
     let manifest = load_manifest(&repo_full, branch);
-    let caller = McpCaller::from_headers(&headers);
 
     if let Value::Array(batch) = &body {
         let out: Vec<Value> = batch
