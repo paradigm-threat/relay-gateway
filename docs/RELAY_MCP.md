@@ -109,3 +109,11 @@ See also [`QUERY_CLEVERSCRIPT.md`](./QUERY_CLEVERSCRIPT.md), [`SERVER_HOOKS.md`]
 ## Per-user batch tools
 
 `via: user_batch` / `via: user_read` generalize the taste write path for other repos (QuizGate day stats). See [`USER_BATCH.md`](USER_BATCH.md) for the manifest, limiter / 429 contract and client queue rules.
+
+### Passkey-approved Music writes
+
+Chat Host issues personal Music grants from the Relay Master service directory. The ratings grant uses `batch_feedback` on `clevos-music-taste`. The catalog grant uses `add_track` on `clevos-music` and still requires the authenticated account to have repo write access. These grants are separate from browser device credentials and legacy shared write tokens.
+
+Deploy Chat Host and Gateway on the same publisher and set their matching private `RELAY_GATEWAY_GRANT_KEY` environment variable after both builds are ready. Gateway validates the presented token using the local Chat Host, then enforces the token’s repo, branch, and exact operation alongside existing repo policy. Peer replication uses the usual publisher/mesh path.
+
+Clients using the ratings grant must pass a stable `batch_id` made of Unix seconds, a dot, and 32 lowercase hexadecimal digits. Generate it once when creating an outbox batch. Retry with the same payload and ID. The identifier is valid for 48 hours, allowing up to 60 seconds of clock skew for creation. A replay returns the original commit ID and `duplicate: true`. Gateway stores the receipt as a commit trailer, so retrying after the ref was updated cannot publish a second commit for that batch. Legacy clients may continue using the existing wire format.

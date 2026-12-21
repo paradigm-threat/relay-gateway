@@ -13,7 +13,9 @@ use crate::taste::{
     read_profile, run_filter_rules, CommitLimiter, FilterOptions, TasteStore, TASTE_WRITE_LOCK,
 };
 use crate::types::AppState;
+use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 /// Who is calling an MCP tool (resolved from HTTP headers in `post_mcp`).
@@ -30,6 +32,29 @@ pub struct McpCaller {
     pub key_id: Option<String>,
     /// Why a presented `Relay-Sig` was refused (surfaced in the write-denied message).
     pub auth_error: Option<String>,
+    pub gateway_grant: Option<GatewayGrant>,
+}
+
+/// Narrow access returned by the colocated passkey authority.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GatewayGrant {
+    active: bool,
+    account: String,
+    repo: String,
+    branch: String,
+    tool: String,
+    scope: String,
+}
+
+impl GatewayGrant {
+    pub fn allows(&self, repo: &str, branch: &str, tool: &str, handler: &str, op: &str) -> bool {
+        self.active && self.repo == repo && self.branch == branch && self.tool == tool
+            && matches!(
+                (self.scope.as_str(), handler, op),
+                ("music.ratings.write", "taste_write", "batch_feedback")
+                    | ("music.index.write", "music_add_track", "add_track")
+            )
+    }
 }
 
 impl McpCaller {
@@ -41,6 +66,7 @@ impl McpCaller {
             account: None,
             key_id: None,
             auth_error: None,
+            gateway_grant: None,
         }
     }
 
@@ -67,6 +93,46 @@ impl McpCaller {
             Err(e) => caller.auth_error = Some(e.to_string()),
         }
         caller
+    }
+
+    pub async fn attach_gateway_grant(&mut self, repo: &str) {
+        if self.account.is_some() || !self.bearer.starts_with("ctmcp_") {
+            return;
+        }
+        let token = std::mem::take(&mut self.bearer);
+        self.authorized = false;
+        let Ok(key) = std::env::var("RELAY_GATEWAY_GRANT_KEY") else { return };
+        if key.is_empty() {
+            return;
+        }
+        static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+        let Some(client) = CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(3))
+                .build()
+                .ok()
+        }) else { return };
+        let Ok(response) = client.post("http://127.0.0.1:8790/mcp/internal/gateway-grant")
+            .header("X-Relay-Grant-Key", key)
+            .json(&json!({"token": token, "repo": repo}))
+            .send().await else { return };
+        if !response.status().is_success() {
+            return;
+        }
+        let Ok(grant) = response.json::<GatewayGrant>().await else { return };
+        self.apply_gateway_grant(repo, grant);
+    }
+
+    fn apply_gateway_grant(&mut self, repo: &str, grant: GatewayGrant) {
+        if grant.active && grant.repo == repo && taste::valid_key(&grant.account, 40) {
+            self.user = grant.account.clone();
+            self.account = Some(grant.account.clone());
+            self.authorized = false;
+            self.bearer.clear();
+            self.gateway_grant = Some(grant);
+        }
     }
 
     fn denied(&self) -> ToolFailure {
@@ -128,6 +194,7 @@ impl McpCaller {
             account: None,
             key_id: None,
             auth_error: None,
+            gateway_grant: None,
         }
     }
 }
@@ -325,8 +392,48 @@ pub fn taste_read(state: &AppState, repo: &str, branch: &str, op: &str, args: &V
     }
 }
 
+/// New grants use a timestamped stable ID. Receipt trailers are committed atomically with the batch.
+fn scoped_batch_receipt(user: &str, args: &Value, now: u64) -> Result<(u64, String, String), ToolFailure> {
+    let id = args.get("batch_id").and_then(Value::as_str).unwrap_or_default();
+    let Some((epoch, nonce)) = id.split_once('.') else { return Err(other("batch_id must be unix-seconds followed by a dot and 32 lowercase hex characters")) };
+    let issued = epoch.parse::<u64>().map_err(|_| other("invalid batch_id timestamp"))?;
+    if issued.to_string() != epoch || issued > now.saturating_add(60) || now.saturating_sub(issued) > 172800
+        || nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(other("invalid or expired batch_id"));
+    }
+    let prefix = format!("Relay-Music-Batch: {user}/{id} ");
+    let digest = format!("{:x}", Sha256::digest(args.to_string().as_bytes()));
+    Ok((issued.saturating_sub(60), prefix, digest))
+}
+
+fn find_batch_receipt(
+    repo: &std::path::Path, branch: &str, since: u64, prefix: &str, digest: &str,
+) -> Result<Option<String>, ToolFailure> {
+    let repo = git2::Repository::open_bare(repo).map_err(|e| other(e.to_string()))?;
+    let mut commit = repo.find_reference(&format!("refs/heads/{branch}"))
+        .and_then(|r| r.peel_to_commit()).map_err(|e| other(e.to_string()))?;
+    for _ in 0..4096 {
+        if commit.time().seconds() < since as i64 {
+            return Ok(None);
+        }
+        if let Some(previous) = commit.message().and_then(|m| m.lines().find_map(|line| line.strip_prefix(prefix))) {
+            return if previous == digest { Ok(Some(commit.id().to_string())) }
+                else { Err(other("batch_id was already used with different ratings")) };
+        }
+        if commit.parent_count() == 0 {
+            return Ok(None);
+        }
+        commit = commit.parent(0).map_err(|e| other(e.to_string()))?;
+    }
+    Err(other("batch history is temporarily too large to check safely"))
+}
+
 pub fn taste_write(state: &AppState, repo: &str, branch: &str, op: &str, args: &Value, caller: &McpCaller) -> ToolResult {
     require_write(caller)?;
+    if caller.gateway_grant.is_some() {
+        arg_user(args, caller)?;
+    }
     let update = normalize_op(op, args)?;
     let store = GitStore {
         repo_full: state.repo_path.join(format!("{repo}.git")),
@@ -335,6 +442,15 @@ pub fn taste_write(state: &AppState, repo: &str, branch: &str, op: &str, args: &
     let limiter = CommitLimiter::for_repos_root(&state.repo_path);
     let _guard = TASTE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_secs();
+    let receipt = if caller.gateway_grant.is_some() {
+        let (since, prefix, digest) = scoped_batch_receipt(&caller.user, args, now)?;
+        if let Some(commit) = find_batch_receipt(&store.repo_full, branch, since, &prefix, &digest)? {
+            return Ok(json!({"commit":commit, "branch":branch, "user":caller.user, "duplicate":true}));
+        }
+        Some(format!("{prefix}{digest}"))
+    } else {
+        None
+    };
     if let Err(retry_after_secs) = limiter.check(repo, &caller.user, now) {
         return Err(ToolFailure::RateLimited { retry_after_secs });
     }
@@ -347,7 +463,8 @@ pub fn taste_write(state: &AppState, repo: &str, branch: &str, op: &str, args: &
             content: content.clone().map(String::into_bytes),
         })
         .collect();
-    let (commit, branch) = write_files_to_repo_as(state, repo, branch, &changes, &plan.message, caller.account.as_deref())?;
+    let message = receipt.map(|r| format!("{}\n\n{r}", plan.message)).unwrap_or(plan.message);
+    let (commit, branch) = write_files_to_repo_as(state, repo, branch, &changes, &message, caller.account.as_deref())?;
     limiter
         .record(repo, &caller.user, now)
         .map_err(|e| ToolFailure::Other(anyhow::anyhow!("commit {commit} written but limiter state failed: {e}")))?;
@@ -609,6 +726,43 @@ mod tests {
 
     fn authorized(user: &str) -> McpCaller {
         McpCaller { user: user.into(), authorized: true, bearer: "t".into(), ..McpCaller::anonymous() }
+    }
+
+    #[test]
+    fn scoped_ratings_batch_retries_keep_original_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = "clevos-music-taste";
+        init_repo(tmp.path(), name, &[(".relay.yaml".into(),
+            b"git:\n  branchRules:\n    default:\n      requireSigned: false\n      allowUnsigned: true\n".to_vec())]);
+        let mut caller = McpCaller { user: "untrusted-header".into(), ..McpCaller::anonymous() };
+        caller.apply_gateway_grant(name, GatewayGrant {
+            active: true, account: "fixture".into(), repo: name.into(), branch: "main".into(),
+            tool: "batch_feedback".into(), scope: "music.ratings.write".into(),
+        });
+        let scope = caller.gateway_grant.as_ref().unwrap();
+        assert!(scope.allows(name, "main", "batch_feedback", "taste_write", "batch_feedback"));
+        assert!(!scope.allows(name, "side-branch", "batch_feedback", "taste_write", "batch_feedback"));
+        assert!(!scope.allows("clevos-music", "main", "add_track", "music_add_track", "add_track"));
+        assert!(!scope.allows(name, "main", "batch_feedback", "taste_write", "set_feedback"));
+        let batch_id = format!("{}.0123456789abcdef0123456789abcdef", now_secs());
+        let valid = json!({
+            "batch_id": batch_id, "entries": [{"ref":"clevos-music:9", "thumb":"up", "stars":5}],
+        });
+        let state = state_for(tmp.path());
+        let first = taste_write(&state, name, "main", "batch_feedback", &valid, &caller).unwrap();
+        let replay = taste_write(&state, name, "main", "batch_feedback", &valid, &caller).unwrap();
+        assert_eq!(first["commit"], replay["commit"]);
+        assert_eq!(replay["duplicate"], true);
+        assert_eq!(first["user"], "fixture");
+        let mut different = valid.clone();
+        different["entries"][0]["stars"] = json!(4);
+        assert!(taste_write(&state, name, "main", "batch_feedback", &different, &caller).is_err());
+        let mut other_user = valid.clone();
+        other_user["user"] = json!("someone-else");
+        assert!(taste_write(&state, name, "main", "batch_feedback", &other_user, &caller).is_err());
+        let bare = Repository::open_bare(tmp.path().join(format!("{name}.git"))).unwrap();
+        assert_eq!(bare.find_reference("refs/heads/main").unwrap().peel_to_commit().unwrap().id().to_string(), first["commit"].as_str().unwrap());
+        assert!(tip_file(tmp.path(), name, "data/users/fixture/feedback/clevos-music/9.yaml").is_some());
     }
 
     #[test]

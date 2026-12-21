@@ -248,7 +248,10 @@ fn schema_for_op(via: &str, op: &str) -> Value {
         ("taste_write", "batch_feedback") => json!({
             "type": "object",
             "required": ["entries"],
-            "properties": { "entries": { "type": "array", "maxItems": 2000, "items": feedback_entry_schema() } }
+            "properties": {
+                "entries": { "type": "array", "maxItems": 2000, "items": feedback_entry_schema() },
+                "batch_id": { "type": "string", "description": "Required for scoped ratings grants. Stable Unix seconds, a dot, and 32 lowercase hexadecimal digits." }
+            }
         }),
         ("taste_write", "save_playlist") => json!({
             "type": "object",
@@ -528,6 +531,13 @@ fn call_tool(
         return json_tool_error(format!("unknown tool: {tool_name}"));
     };
     let via = def.via.as_deref().unwrap_or("query");
+
+    if let Some(grant) = &caller.gateway_grant {
+        let op = def.op.as_deref().unwrap_or(canonical);
+        if !grant.allows(repo_name, branch, canonical, via, op) {
+            return json_tool_error("insufficient scope for this Relay tool".to_string());
+        }
+    }
 
     if via == "music_control" {
         let op = def.op.as_deref().unwrap_or(canonical);
@@ -1025,7 +1035,7 @@ async fn post_mcp_as(
     repo: String,
     headers: axum::http::HeaderMap,
     body: Option<Json<Value>>,
-    caller: McpCaller,
+    mut caller: McpCaller,
 ) -> Response {
     if !crate::helpers::host_is_node_ops_api(state.node_fqdn.as_deref(), &headers) {
         return StatusCode::NOT_FOUND.into_response();
@@ -1057,6 +1067,7 @@ async fn post_mcp_as(
     };
 
     let manifest = load_manifest(&repo_full, branch);
+    caller.attach_gateway_grant(&repo).await;
 
     if let Value::Array(batch) = &body {
         let out: Vec<Value> = batch
