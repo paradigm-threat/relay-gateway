@@ -541,7 +541,7 @@ fn call_tool(
                 grant.allows(repo_name, branch, canonical, via, canonical)
             })
         {
-            return json_tool_error("a scoped assistant staging grant and the approved fixture are required".into());
+            return json_tool_error("a scoped assistant staging grant and the approved fixture are required");
         }
     }
 
