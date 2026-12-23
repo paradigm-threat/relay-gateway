@@ -9,6 +9,7 @@ pub mod hits;
 pub mod ipfs;
 pub mod mcp;
 pub mod mcp_os;
+pub mod mcp_ff;
 pub mod mcp_taste;
 pub mod mcp_user_batch;
 pub mod mesh_sync;
