@@ -109,3 +109,7 @@ See also [`QUERY_CLEVERSCRIPT.md`](./QUERY_CLEVERSCRIPT.md), [`SERVER_HOOKS.md`]
 ## Per-user batch tools
 
 `via: user_batch` / `via: user_read` generalize the taste write path for other repos (QuizGate day stats). See [`USER_BATCH.md`](USER_BATCH.md) for the manifest, limiter / 429 contract and client queue rules.
+
+## Forgotten Future
+
+`/api/mcp/ff-story` forwards to the fixed `/mcp/ff-story` route on the Chat origin configured by `FF_STORY_MCP_UPSTREAM`. It accepts HTTPS origins and loopback HTTP for a colocated service or staging. The shared Chat service supplies the tools from a pinned published Git snapshot and the fixed public IRC room. Gateway leaves the route unavailable until the operator supplies the upstream. Branch overrides, credentials, and arbitrary upstream paths are excluded from forwarding.
