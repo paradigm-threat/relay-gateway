@@ -715,7 +715,14 @@ struct IrcResyncBody {
 async fn irc_resync(State(app): State<App>, body: Option<Json<IrcResyncBody>>) -> Response {
     let node = body.map(|b| b.0.node).unwrap_or_default();
     match app.mesh_log.resync(&node) {
-        Ok(()) => (StatusCode::ACCEPTED, "RESYNC sent to #relay").into_response(),
+        Ok(()) => {
+            let bg = app.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                refresh_inner(&bg).await;
+            });
+            (StatusCode::ACCEPTED, "RESYNC sent to #relay").into_response()
+        }
         Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e).into_response(),
     }
 }
