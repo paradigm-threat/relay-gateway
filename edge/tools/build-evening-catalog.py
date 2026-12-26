@@ -36,14 +36,19 @@ def main():
                 return None
             result = subprocess.check_output(
                 [args.ffprobe, "-v", "error", "-show_entries",
-                 "format=duration:stream=codec_name,codec_type", "-of", "json", str(item)],
+                 "format=duration:stream=codec_name,codec_type:stream_disposition=default,attached_pic",
+                 "-of", "json", str(item)],
                 stderr=subprocess.DEVNULL, timeout=8,
             )
             data = json.loads(result)
             streams = data.get("streams", [])
-            audio = {stream.get("codec_name") for stream in streams if stream.get("codec_type") == "audio"}
-            video = {stream.get("codec_name") for stream in streams if stream.get("codec_type") == "video"}
-            if require_video and (video != {"h264"} or not audio.issubset({"aac"})):
+            audio = [stream for stream in streams if stream.get("codec_type") == "audio"]
+            primary_audio = [stream for stream in audio if stream.get("disposition", {}).get("default")] or audio[:1]
+            video = {
+                stream.get("codec_name") for stream in streams if stream.get("codec_type") == "video"
+                and not stream.get("disposition", {}).get("attached_pic")
+            }
+            if require_video and (video != {"h264"} or any(stream.get("codec_name") != "aac" for stream in primary_audio)):
                 return None
             if not require_video and not audio:
                 return None
