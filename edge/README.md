@@ -24,8 +24,13 @@ Run the normal Relay edge binary and set `RELAY_EDGE_LANCAST_CONFIG` to the loca
 }
 ```
 
-Schedule entries use `<ct-playlist src="local:music">`. Playlist paths are relative to the approved media root. Use stable IDs and measured durations. A slot loops its selected playlist until the next start time. Movies and music can appear in the same playlist. Put only receiver-compatible movies in the catalog. The station serves the file bytes and receivers decode them. An unavailable playlist falls back to its configured local music group. A missing media mount leaves the tip server available and the station rechecks for media within 30 seconds.
+Schedule entries use `<ct-playlist src="local:music">`. Playlist paths are relative to the approved media root. Use stable IDs and measured durations. A play slot loops its selected playlist until the next start time. A mix slot interleaves its available playlists. A once slot plays the first playlist once, then loops the second until the next start time. Resolve `local:year-catalog` from the configured calendar using the host’s month and day. Keep private paths in the node configuration. Movies and music can appear in the same playlist. Put only receiver-compatible movies in the catalog. The station serves the file bytes and receivers decode them. An unavailable playlist falls back to its configured local music group. A missing media mount leaves the tip server available and the station rechecks for media within 30 seconds.
 
 LAN discovery and queue state use the shared Music protocol on UDP 47870 and TCP 47871. The Relay HTTP listener serves local media at `/lancast/media/<id>` using byte ranges. The feature serves a fixed catalog to LAN clients and keeps the schedule on the host. Receivers cannot change scheduled playback. The existing house radio continues to provide Live Audio at its separate URL.
 
 Before switching a node, run the new edge binary on a spare HTTP port with an isolated fixture. Check the UDP clock, queue, media types, ranges, and music-to-movie transition. Restart the existing edge service with the new build and confirm its tip HTTP paths and LANcast endpoints. Keep the last working binary and configuration next to the deployment for rollback.
+
+
+## Verify the evening program offline
+
+Run `clevos-blobd --lancast-config FILE --lancast-preview 17:00 --lancast-preview 18:00 --lancast-preview 23:00` to check what the current calendar date would play at each time. This command does not open server sockets. Build the config calendar from the NAS’s existing recommended movie metadata using `tools/build-evening-catalog.py`. It verifies local H.264/AAC MP4 copies and records durations without transcoding. An administrator can supply an explicit local alias when the catalog points to a different copy.

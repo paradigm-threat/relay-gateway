@@ -14,6 +14,7 @@ use std::thread;
 fn main() {
     let mut args = env::args().skip(1);
     let mut station_config = env::var_os("RELAY_EDGE_LANCAST_CONFIG").map(PathBuf::from);
+    let mut previews = Vec::new();
     let mut root = PathBuf::from(".");
     let mut bind = "0.0.0.0:8088".to_string();
     while let Some(a) = args.next() {
@@ -22,13 +23,24 @@ fn main() {
             "--lancast-config" => {
                 station_config = Some(PathBuf::from(args.next().expect("--lancast-config PATH")))
             }
+            "--lancast-preview" => previews.push(args.next().expect("--lancast-preview HH:MM")),
             "--bind" => bind = args.next().expect("--bind ADDR"),
             "-h" | "--help" => {
-                eprintln!("clevos-blobd --root DIR [--bind 0.0.0.0:8088] [--lancast-config FILE]");
+                eprintln!("clevos-blobd --root DIR [--bind 0.0.0.0:8088] [--lancast-config FILE] [--lancast-preview HH:MM]");
                 return;
             }
             other => panic!("unknown arg: {other}"),
         }
+    }
+    if !previews.is_empty() {
+        let path = station_config
+            .as_deref()
+            .expect("preview needs a LANcast configuration");
+        let station = lancast::Station::load(path).expect("load LANcast configuration");
+        for time in previews {
+            println!("{}", station.preview(&time).expect("preview schedule"));
+        }
+        return;
     }
     let root = fs::canonicalize(&root).unwrap_or(root);
     eprintln!("clevos-blobd root={} bind={}", root.display(), bind);

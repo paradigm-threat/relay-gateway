@@ -19,6 +19,8 @@ struct Config {
     name: String,
     fallback: String,
     playlists: BTreeMap<String, Vec<Media>>,
+    #[serde(default)]
+    calendar: BTreeMap<String, Vec<Media>>,
 }
 
 #[derive(Deserialize)]
@@ -69,7 +71,8 @@ impl Station {
                 .windows(2)
                 .any(|pair| pair[0].minutes == pair[1].minutes)
             || schedule.iter().any(|slot| {
-                slot.action != "play"
+                !matches!(slot.action.as_str(), "play" | "mix" | "once")
+                    || (slot.action == "once" && slot.playlists.len() != 2)
                     || !slot.stop.is_empty()
                     || slot
                         .playlists
@@ -77,7 +80,9 @@ impl Station {
                         .any(|list| !list.src.strip_prefix("local:").is_some_and(valid_id))
             })
         {
-            return Err(invalid("LANcast needs unique local daily play slots"));
+            return Err(invalid(
+                "LANcast needs unique local daily slots and two playlists for a once slot",
+            ));
         }
         let local_origin = config
             .media_origin
@@ -102,7 +107,12 @@ impl Station {
             return Err(invalid("Set a local fallback playlist"));
         }
         let mut files = BTreeMap::new();
-        for item in config.playlists.values().flatten() {
+        for item in config
+            .playlists
+            .values()
+            .chain(config.calendar.values())
+            .flatten()
+        {
             if !valid_id(&item.id)
                 || item.title.is_empty()
                 || item.title.len() > 300
@@ -120,7 +130,13 @@ impl Station {
                 return Err(invalid("A media ID refers to multiple paths"));
             }
         }
-        if config.playlists.values().any(|rows| rows.len() > 512) {
+        if config
+            .playlists
+            .values()
+            .chain(config.calendar.values())
+            .any(|rows| rows.len() > 512)
+            || config.calendar.len() > 366
+        {
             return Err(invalid("LANcast playlists may contain up to 512 entries"));
         }
         Ok(Arc::new(Self {
@@ -128,6 +144,41 @@ impl Station {
             schedule,
             files,
             streams: Mutex::new(0),
+        }))
+    }
+
+    pub fn preview(&self, time: &str) -> io::Result<serde_json::Value> {
+        let (hour, minute) = time
+            .split_once(':')
+            .ok_or_else(|| invalid("Expected HH:MM"))?;
+        let hour = hour
+            .parse::<u32>()
+            .ok()
+            .filter(|h| *h < 24)
+            .ok_or_else(|| invalid("Invalid hour"))?;
+        let minute = minute
+            .parse::<u32>()
+            .ok()
+            .filter(|m| *m < 60)
+            .ok_or_else(|| invalid("Invalid minute"))?;
+        let minutes = hour * 60 + minute;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let (day, _) = clock(now);
+        let slot = &self.schedule[schedule::live_slot(&self.schedule, minutes).unwrap()];
+        let elapsed =
+            ((i64::from(minutes) - i64::from(slot.minutes)) * 60_000).rem_euclid(86_400_000);
+        let program = self.program(slot, day - i64::from(minutes < slot.minutes));
+        let (tracks, title, offset) = program.at(elapsed);
+        let current = position(tracks, offset).map(|(i, _)| &tracks[i]);
+        Ok(serde_json::json!({
+            "time": time, "slot": slot.at, "program": title,
+            "track": current.map(|item| &item.title),
+            "kind": current.map(|item| &item.content_kind),
+            "tracks": tracks.len(),
+            "once_minutes": program.intro.iter().map(|item| item.dur).sum::<i64>() / 60_000
         }))
     }
 
@@ -148,46 +199,99 @@ impl Station {
         (path.starts_with(&root) && path.is_file()).then_some(path)
     }
 
-    fn queue(&self, slot: &schedule::ScheduleBlock, day: i64) -> Vec<lan::QueueTrack> {
-        let as_tracks = |rows: &[Media]| {
-            rows.iter()
-                .filter_map(|row| {
-                    self.path(&row.path)?;
-                    let (_, kind) = media_type(&row.path)?;
-                    Some(lan::QueueTrack {
-                        id: row.id.clone(),
-                        title: row.title.clone(),
-                        url: format!("{}/lancast/media/{}", self.config.media_origin, row.id),
-                        dur: row.duration_ms,
-                        content_kind: kind.into(),
-                        ..Default::default()
-                    })
+    fn tracks(&self, rows: &[Media]) -> Vec<lan::QueueTrack> {
+        rows.iter()
+            .filter_map(|row| {
+                self.path(&row.path)?;
+                let (_, kind) = media_type(&row.path)?;
+                Some(lan::QueueTrack {
+                    id: row.id.clone(),
+                    title: row.title.clone(),
+                    url: format!("{}/lancast/media/{}", self.config.media_origin, row.id),
+                    dur: row.duration_ms,
+                    content_kind: kind.into(),
+                    ..Default::default()
                 })
-                .collect::<Vec<_>>()
-        };
+            })
+            .collect()
+    }
+
+    fn program(&self, slot: &schedule::ScheduleBlock, day: i64) -> Program {
         let mut choices = slot
             .playlists
             .iter()
-            .filter_map(|list| self.config.playlists.get(list.src.strip_prefix("local:")?))
-            .map(|rows| as_tracks(rows))
-            .filter(|rows| !rows.is_empty())
+            .map(|list| {
+                let id = list.src.strip_prefix("local:").unwrap_or_default();
+                let entries = if id == "year-catalog" {
+                    self.config.calendar.get(&calendar_date(day))
+                } else {
+                    self.config.playlists.get(id)
+                };
+                (
+                    list.title.clone(),
+                    entries.map_or_else(Vec::new, |rows| self.tracks(rows)),
+                )
+            })
             .collect::<Vec<_>>();
-
-        if choices.is_empty() {
-            return as_tracks(&self.config.playlists[&self.config.fallback]);
+        let fallback = || self.tracks(&self.config.playlists[&self.config.fallback]);
+        if slot.action == "once" {
+            let (after_title, mut after) = choices.pop().unwrap();
+            let (title, intro) = choices.pop().unwrap();
+            if after.is_empty() {
+                after = fallback();
+            }
+            return Program {
+                intro,
+                after,
+                title,
+                after_title,
+            };
         }
-        let choice = if slot.random {
-            day.rem_euclid(choices.len() as i64) as usize
+
+        choices.retain(|(_, rows)| !rows.is_empty());
+        let (title, after) = if choices.is_empty() {
+            ("Local fallback".into(), fallback())
+        } else if slot.action == "mix" && choices.len() > 1 {
+            let title = choices
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(" + ");
+            let mut merged = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let longest = choices
+                .iter()
+                .map(|(_, rows)| rows.len())
+                .max()
+                .unwrap_or_default();
+            for index in 0..longest {
+                for (_, rows) in &choices {
+                    if let Some(row) = rows.get(index).filter(|row| seen.insert(row.id.clone())) {
+                        merged.push(row.clone());
+                    }
+                }
+            }
+            (title, merged)
         } else {
-            0
+            let choice = if slot.random {
+                day.rem_euclid(choices.len() as i64) as usize
+            } else {
+                0
+            };
+            choices.swap_remove(choice)
         };
-        choices.swap_remove(choice)
+        Program {
+            after,
+            after_title: title,
+            ..Default::default()
+        }
     }
 
     fn run(&self, http: Server, link: Link) {
         let mut previous = None;
         let mut queue = lan::Queue::default();
         let mut checked = -30_000;
+        let mut program = Program::default();
         loop {
             let wall = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -201,19 +305,21 @@ impl Station {
             let slot_day = day - i64::from(millis < start);
             let key = (slot_day, slot.minutes);
             let elapsed = (millis - start).rem_euclid(86_400_000);
-            let mut queue_changed = false;
             if previous != Some(key) || tick - checked >= 30_000 {
                 checked = tick;
-                let tracks = self.queue(slot, slot_day);
-                if previous != Some(key) || queue.tracks != tracks {
-                    queue.gen = wall.max(queue.gen + 1);
-                    queue.title = format!("{} · {}", self.config.name, slot.at);
-                    queue.tracks = tracks;
-                    queue_changed = true;
-                }
-                previous = Some(key);
+                program = self.program(slot, slot_day);
             }
-            let current = position(&queue.tracks, elapsed);
+            let (tracks, title, offset) = program.at(elapsed);
+            let title = format!("{} · {} · {}", self.config.name, slot.at, title);
+            let queue_changed =
+                previous != Some(key) || queue.tracks != tracks || queue.title != title;
+            if queue_changed {
+                queue.gen = wall.max(queue.gen + 1);
+                queue.title = title;
+                queue.tracks = tracks.to_vec();
+            }
+            previous = Some(key);
+            let current = position(&queue.tracks, offset);
             let index = current.map_or(0, |(index, _)| index as i64);
             if queue_changed || queue.index != index {
                 queue.index = index;
@@ -333,7 +439,7 @@ fn byte_range(value: &str, size: u64) -> Option<(u64, u64)> {
 }
 
 fn clock(epoch_ms: i64) -> (i64, i64) {
-    let seconds = (epoch_ms / 1000) as libc::time_t;
+    let seconds = (epoch_ms / 1000) as _;
     let mut local: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::localtime_r(&seconds, &mut local) }.is_null() {
         return (epoch_ms / 86_400_000, epoch_ms.rem_euclid(86_400_000));
@@ -342,6 +448,34 @@ fn clock(epoch_ms: i64) -> (i64, i64) {
     let within = i64::from(local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec);
     let day = (epoch_ms / 1000 + local.tm_gmtoff as i64 - within).div_euclid(86_400);
     (day, within * 1000 + epoch_ms % 1000)
+}
+
+#[derive(Default)]
+struct Program {
+    intro: Vec<lan::QueueTrack>,
+    after: Vec<lan::QueueTrack>,
+    title: String,
+    after_title: String,
+}
+
+impl Program {
+    fn at(&self, elapsed: i64) -> (&[lan::QueueTrack], &str, i64) {
+        let duration: i64 = self.intro.iter().map(|track| track.dur).sum();
+        if elapsed < duration {
+            (&self.intro, &self.title, elapsed)
+        } else {
+            (&self.after, &self.after_title, elapsed - duration)
+        }
+    }
+}
+
+fn calendar_date(day: i64) -> String {
+    let seconds = (day * 86_400) as _;
+    let mut date: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::gmtime_r(&seconds, &mut date) }.is_null() {
+        return String::new();
+    }
+    format!("{:02}-{:02}", date.tm_mon + 1, date.tm_mday)
 }
 
 fn position(tracks: &[lan::QueueTrack], elapsed: i64) -> Option<(usize, i64)> {
@@ -385,6 +519,41 @@ mod tests {
         assert_eq!(position(&tracks, 20_100), Some((2, 100)));
         assert_eq!(position(&tracks, 25_200), Some((0, 200)));
         assert_eq!(position(&[], 999), None);
+    }
+
+    #[test]
+    fn evening_movies_run_once_then_ambient_without_waiting_for_a_new_slot() {
+        let track = |id: &str, dur| lan::QueueTrack {
+            id: id.into(),
+            dur,
+            ..Default::default()
+        };
+        let program = Program {
+            intro: vec![track("first", 8_000), track("second", 11_000)],
+            after: vec![track("ambient", 25_000)],
+            title: "Movies".into(),
+            after_title: "Ambient".into(),
+        };
+        let (tracks, _, offset) = program.at(8_001);
+        assert_eq!(position(tracks, offset), Some((1, 1)));
+        let (tracks, title, offset) = program.at(19_001);
+        assert_eq!(
+            (&tracks[0].id[..], title, offset),
+            ("ambient", "Ambient", 1)
+        );
+        let no_movies = Program {
+            intro: Vec::new(),
+            ..program
+        };
+        let (tracks, _, _) = no_movies.at(0);
+        assert_eq!(tracks[0].id, "ambient");
+    }
+
+    #[test]
+    fn calendar_keys_use_the_civil_date() {
+        assert_eq!(calendar_date(0), "01-01");
+        assert_eq!(calendar_date(365), "01-01");
+        assert_eq!(calendar_date(31), "02-01");
     }
 
     #[test]
