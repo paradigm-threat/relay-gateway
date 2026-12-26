@@ -68,11 +68,13 @@ pub struct ControlRequest {
     action: Action,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum Action {
     Play { slot: u32, date: Option<String> },
     Select { index: usize },
+    Next,
+    Previous,
     Seek { index: usize, position_ms: i64 },
 }
 
@@ -82,6 +84,7 @@ struct Control {
     request: ControlRequest,
     reply: SyncSender<u16>,
     deadline: Instant,
+    peer: IpAddr,
 }
 
 impl Control {
@@ -304,6 +307,7 @@ impl Station {
             request,
             reply,
             deadline,
+            peer,
         };
         let sent = self.control.lock().ok().is_some_and(|control| {
             control
@@ -587,6 +591,7 @@ impl Station {
                     request,
                     reply,
                     deadline,
+                    peer,
                 } = control;
                 let status = if let Err(code) = check {
                     code
@@ -597,6 +602,7 @@ impl Station {
                             if Instant::now() >= deadline {
                                 503
                             } else if let Some(program) = program {
+                                eprintln!("LANcast replay receiver={peer} slot={slot} date={date:?} generation={}", queue.gen);
                                 replay = Some((program, mono_ms(), 0));
                                 previous = None;
                                 let _ = reply.try_send(200);
@@ -607,8 +613,9 @@ impl Station {
                         }
                         action => {
                             if let Some((index, pos, point)) =
-                                control_position(&queue.tracks, current, action)
+                                control_position(&queue.tracks, current, action, replay.is_some())
                             {
+                                eprintln!("LANcast navigation receiver={peer} generation={} index={index} position_ms={pos}", queue.gen);
                                 if let Some((_, at, start)) = replay.as_mut() {
                                     (*at, *start) = (tick, point);
                                 } else {
@@ -653,6 +660,7 @@ impl Station {
                 message["v"] = 2.into();
                 message["t"] = "state".into();
                 message["schedule_port"] = port.into();
+                message["relative_control"] = true.into();
                 link.broadcast(&message.to_string());
             } else {
                 link.broadcast(&state.to_json());
@@ -796,8 +804,22 @@ fn control_position(
     tracks: &[lan::QueueTrack],
     current: Option<(usize, i64)>,
     action: Action,
+    once: bool,
 ) -> Option<(usize, i64, i64)> {
     let (index, pos) = match action {
+        Action::Next | Action::Previous => {
+            let index = current?.0;
+            let looping_songs = !once && tracks.iter().all(|track| track.content_kind == "track");
+            let target = match action {
+                Action::Next if index + 1 < tracks.len() => index + 1,
+                Action::Next if looping_songs => 0,
+                Action::Next => return None,
+                Action::Previous if index > 0 => index - 1,
+                Action::Previous if looping_songs => tracks.len().checked_sub(1)?,
+                _ => 0,
+            };
+            (target, 0)
+        }
         Action::Select { index } => (index, 0),
         Action::Seek { index, position_ms } if current?.0 == index => (index, position_ms),
         _ => return None,
@@ -870,7 +892,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            control_position(&tracks, Some((1, 700)), Action::Select { index: 0 }),
+            control_position(&tracks, Some((1, 700)), Action::Select { index: 0 }, true),
             Some((0, 0, 0))
         );
         assert_eq!(
@@ -880,7 +902,8 @@ mod tests {
                 Action::Seek {
                     index: 1,
                     position_ms: 0
-                }
+                },
+                true
             ),
             Some((1, 0, 500))
         );
@@ -891,7 +914,8 @@ mod tests {
                 Action::Seek {
                     index: 1,
                     position_ms: 0
-                }
+                },
+                true
             ),
             None
         );
@@ -902,9 +926,22 @@ mod tests {
                 Action::Seek {
                     index: 1,
                     position_ms: 800
-                }
+                },
+                true
             ),
             None
+        );
+        assert_eq!(
+            control_position(&tracks, Some((0, 0)), Action::Next, true),
+            Some((1, 0, 500))
+        );
+        assert_eq!(
+            control_position(&tracks, Some((1, 0)), Action::Next, true),
+            None
+        );
+        assert_eq!(
+            control_position(&tracks, Some((0, 100)), Action::Previous, true),
+            Some((0, 0, 0))
         );
         let replay = Replay {
             tracks: tracks.to_vec(),
@@ -927,6 +964,7 @@ mod tests {
             },
             reply,
             deadline: now + CONTROL_TIMEOUT,
+            peer: "10.0.0.2".parse().unwrap(),
         };
         assert_eq!(control.check(now, 12, false), Ok(()));
         assert_eq!(control.check(now, 13, false), Err(409));
