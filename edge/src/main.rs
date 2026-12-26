@@ -102,6 +102,103 @@ fn handle(
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("/");
+    if let Some((route, query)) = path
+        .strip_prefix("/lancast/")
+        .map(|rest| rest.split_once('?').unwrap_or((rest, "")))
+    {
+        if matches!(route, "programs" | "control") {
+            let Some(station) = station else {
+                return respond(&mut stream, 404, "text/plain", b"not found");
+            };
+            let peer = stream.peer_addr()?.ip();
+            if !ct_music_core::sync::is_lan_addr(peer) {
+                return respond(&mut stream, 404, "text/plain", b"not found");
+            }
+            match (method, route) {
+                ("GET", "programs") => {
+                    let date = if query.is_empty() {
+                        None
+                    } else {
+                        query.strip_prefix("date=")
+                    };
+                    if !query.is_empty() && !date.is_some_and(valid_month_day) {
+                        return respond(&mut stream, 400, "text/plain", b"expected date=MM-DD");
+                    }
+                    return respond(
+                        &mut stream,
+                        200,
+                        "application/json",
+                        station.catalog(peer, date).to_string().as_bytes(),
+                    );
+                }
+                ("POST", "control") if query.is_empty() => {
+                    if !station.control_allowed(peer) {
+                        return respond(&mut stream, 403, "text/plain", b"receiver not approved");
+                    }
+                    let sep = buf[..n]
+                        .windows(4)
+                        .position(|part| part == b"\r\n\r\n")
+                        .unwrap()
+                        + 4;
+                    let mut lengths = req
+                        .lines()
+                        .skip(1)
+                        .take_while(|line| !line.is_empty())
+                        .filter_map(|line| line.split_once(':'))
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+                    let length = lengths
+                        .next()
+                        .and_then(|(_, value)| value.trim().parse::<usize>().ok());
+                    let json = req
+                        .lines()
+                        .skip(1)
+                        .take_while(|line| !line.is_empty())
+                        .filter_map(|line| line.split_once(':'))
+                        .any(|(name, value)| {
+                            name.eq_ignore_ascii_case("content-type")
+                                && value.trim().eq_ignore_ascii_case("application/json")
+                        });
+                    let browser_or_chunked = req
+                        .lines()
+                        .skip(1)
+                        .take_while(|line| !line.is_empty())
+                        .filter_map(|line| line.split_once(':'))
+                        .any(|(name, _)| {
+                            ["origin", "transfer-encoding"]
+                                .iter()
+                                .any(|header| name.eq_ignore_ascii_case(header))
+                        });
+                    let Some(length) = length.filter(|len| {
+                        (1..=1024).contains(len)
+                            && lengths.next().is_none()
+                            && json
+                            && !browser_or_chunked
+                            && n - sep <= *len
+                    }) else {
+                        return respond(&mut stream, 400, "text/plain", b"invalid control request");
+                    };
+                    let mut body = vec![0; length];
+                    body[..n - sep].copy_from_slice(&buf[sep..n]);
+                    stream.read_exact(&mut body[n - sep..])?;
+                    let Ok(request) = serde_json::from_slice(&body) else {
+                        return respond(&mut stream, 400, "text/plain", b"invalid control action");
+                    };
+                    let code = station.submit(peer, request);
+                    return respond(
+                        &mut stream,
+                        code,
+                        "text/plain",
+                        if code == 200 {
+                            b"accepted"
+                        } else {
+                            b"control declined"
+                        },
+                    );
+                }
+                _ => return respond(&mut stream, 405, "text/plain", b"method not allowed"),
+            }
+        }
+    }
     if let Some(id) = path
         .split('?')
         .next()
@@ -149,6 +246,23 @@ fn handle(
         return respond_headers(&mut stream, 200, ctype, data.len(), true);
     }
     respond(&mut stream, 200, ctype, &data)
+}
+
+fn valid_month_day(date: &str) -> bool {
+    let bytes = date.as_bytes();
+    if bytes.len() != 5
+        || bytes[2] != b'-'
+        || [0, 1, 3, 4]
+            .into_iter()
+            .any(|index| !bytes[index].is_ascii_digit())
+    {
+        return false;
+    }
+    let month = date[..2].parse::<usize>().unwrap();
+    let day = date[3..].parse::<u8>().unwrap();
+    [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+        .get(month.wrapping_sub(1))
+        .is_some_and(|last| (1..=*last).contains(&day))
 }
 
 fn safe_join(root: &Path, url_path: &str) -> Option<PathBuf> {
@@ -240,7 +354,10 @@ fn respond_headers(
     let reason = match code {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
+        503 => "Service Unavailable",
         405 => "Method Not Allowed",
         _ => "Error",
     };

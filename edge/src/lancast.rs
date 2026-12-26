@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -24,6 +24,8 @@ struct Config {
     calendar: BTreeMap<String, Vec<Media>>,
     #[serde(default)]
     song_controllers: Vec<IpAddr>,
+    #[serde(default)]
+    schedule_controllers: Vec<IpAddr>,
 }
 
 #[derive(Deserialize)]
@@ -58,11 +60,36 @@ fn media_type(path: &Path) -> Option<(&'static str, &'static str)> {
     }
 }
 
+#[derive(Deserialize)]
+pub struct ControlRequest {
+    host: String,
+    generation: i64,
+    #[serde(flatten)]
+    action: Action,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum Action {
+    Play { slot: u32, date: Option<String> },
+    Select { index: usize },
+    Seek { index: usize, position_ms: i64 },
+}
+
+type Control = (ControlRequest, SyncSender<u16>);
+
+struct Replay {
+    tracks: Vec<lan::QueueTrack>,
+    title: String,
+    duration: i64,
+}
+
 pub struct Station {
     config: Config,
     schedule: Vec<schedule::ScheduleBlock>,
     files: BTreeMap<String, PathBuf>,
     streams: Mutex<usize>,
+    control: Mutex<Option<SyncSender<Control>>>,
 }
 
 impl Station {
@@ -109,13 +136,16 @@ impl Station {
         {
             return Err(invalid("Set a local fallback playlist"));
         }
-        if config.song_controllers.len() > 32
-            || config
-                .song_controllers
-                .iter()
-                .any(|ip| !matches!(ip, IpAddr::V4(addr) if addr.is_private()))
-        {
-            return Err(invalid("Song controllers must be private IPv4 addresses"));
+        for controllers in [&config.song_controllers, &config.schedule_controllers] {
+            if controllers.len() > 32
+                || controllers
+                    .iter()
+                    .any(|ip| !matches!(ip, IpAddr::V4(addr) if addr.is_private()))
+            {
+                return Err(invalid(
+                    "LANcast controllers must be private IPv4 addresses",
+                ));
+            }
         }
         let mut files = BTreeMap::new();
         for item in config
@@ -155,6 +185,7 @@ impl Station {
             schedule,
             files,
             streams: Mutex::new(0),
+            control: Mutex::new(None),
         }))
     }
 
@@ -205,11 +236,99 @@ impl Station {
                 }
             }
         })?;
+        let (control, requests) = mpsc::sync_channel(4);
+        *self
+            .control
+            .lock()
+            .map_err(|_| io::Error::other("control unavailable"))? = Some(control);
         let station = self.clone();
         std::thread::Builder::new()
             .name("relay-lancast".into())
-            .spawn(move || station.run(http, link, receiver))?;
+            .spawn(move || station.run(http, link, receiver, requests))?;
         Ok(())
+    }
+
+    pub fn control_allowed(&self, peer: IpAddr) -> bool {
+        self.config.schedule_controllers.contains(&peer)
+    }
+
+    pub fn catalog(&self, peer: IpAddr, date: Option<&str>) -> serde_json::Value {
+        let (day, _) = clock(wall_ms());
+        let today = calendar_date(day);
+        let date = date.unwrap_or(&today);
+        let programs: Vec<_> = self
+            .schedule
+            .iter()
+            .filter_map(|slot| {
+                let replay = self.replay(slot.minutes, Some(date))?;
+                Some(serde_json::json!({
+                    "slot": slot.minutes, "time": slot.at, "title": replay.title,
+                    "items": replay.tracks.iter().map(|item| &item.title).collect::<Vec<_>>()
+                }))
+            })
+            .collect();
+        serde_json::json!({
+            "host": self.config.host, "today": today, "allowed": self.control_allowed(peer),
+            "date": date, "programs": programs
+        })
+    }
+
+    pub fn submit(&self, peer: IpAddr, request: ControlRequest) -> u16 {
+        if !self.control_allowed(peer) {
+            return 403;
+        }
+        if request.host != self.config.host {
+            return 409;
+        }
+        let (reply, status) = mpsc::sync_channel(1);
+        let sent = self.control.lock().ok().is_some_and(|control| {
+            control
+                .as_ref()
+                .is_some_and(|tx| tx.try_send((request, reply)).is_ok())
+        });
+        if !sent {
+            return 503;
+        }
+        status.recv_timeout(Duration::from_secs(2)).unwrap_or(503)
+    }
+
+    fn replay(&self, minutes: u32, date: Option<&str>) -> Option<Replay> {
+        let slot = self.schedule.iter().find(|slot| slot.minutes == minutes)?;
+        let uses_calendar = slot.playlists.iter().any(|p| p.src == "local:year-catalog");
+        let resolved_date = if uses_calendar {
+            let date = date?;
+            let rows = self.config.calendar.get(date)?;
+            if rows.is_empty() || self.tracks(rows).len() != rows.len() {
+                return None;
+            }
+            Some(date)
+        } else {
+            if !slot.playlists.iter().any(|p| {
+                p.src
+                    .strip_prefix("local:")
+                    .and_then(|id| self.config.playlists.get(id))
+                    .is_some_and(|rows| rows.iter().any(|row| self.path(&row.path).is_some()))
+            }) {
+                return None;
+            }
+            None
+        };
+        let program = self.program_for_date(
+            slot,
+            resolved_date.unwrap_or(""),
+            wall_ms().div_euclid(86_400_000),
+        );
+        let (tracks, title) = if slot.action == "once" {
+            (program.intro, program.title)
+        } else {
+            (program.after, program.after_title)
+        };
+        let duration = tracks.iter().map(|item| item.dur).sum();
+        (duration > 0).then(|| Replay {
+            tracks,
+            title: resolved_date.map_or_else(|| title.clone(), |date| format!("{title} · {date}")),
+            duration,
+        })
     }
 
     fn path(&self, relative: &Path) -> Option<PathBuf> {
@@ -236,13 +355,17 @@ impl Station {
     }
 
     fn program(&self, slot: &schedule::ScheduleBlock, day: i64) -> Program {
+        self.program_for_date(slot, &calendar_date(day), day)
+    }
+
+    fn program_for_date(&self, slot: &schedule::ScheduleBlock, date: &str, day: i64) -> Program {
         let mut choices = slot
             .playlists
             .iter()
             .map(|list| {
                 let id = list.src.strip_prefix("local:").unwrap_or_default();
                 let entries = if id == "year-catalog" {
-                    self.config.calendar.get(&calendar_date(day))
+                    self.config.calendar.get(date)
                 } else {
                     self.config.playlists.get(id)
                 };
@@ -349,17 +472,31 @@ impl Station {
         (index, slot_day, now - start)
     }
 
-    fn run(&self, http: Server, link: Link, commands: Receiver<lan::Cmd>) {
+    fn run(
+        &self,
+        http: Server,
+        link: Link,
+        commands: Receiver<lan::Cmd>,
+        requests: Receiver<Control>,
+    ) {
+        let schedule_port = (!self.config.schedule_controllers.is_empty())
+            .then(|| {
+                self.config
+                    .media_origin
+                    .rsplit_once(':')?
+                    .1
+                    .parse::<u16>()
+                    .ok()
+            })
+            .flatten();
         let mut previous = None;
         let mut queue = lan::Queue::default();
         let mut checked = -30_000;
         let mut cached = BTreeMap::new();
         let mut override_at: Option<(i64, i64)> = None;
+        let mut replay: Option<(Replay, i64, i64)> = None;
         loop {
-            let wall = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as i64;
+            let wall = wall_ms();
             let tick = mono_ms();
             let (day, millis) = clock(wall);
             if tick - checked >= 30_000 {
@@ -373,7 +510,27 @@ impl Station {
                 .entry((slot_day, index))
                 .or_insert_with(|| self.program(slot, slot_day));
             let (tracks, title, offset) = program.at(elapsed);
-            let title = format!("{} · {} · {}", self.config.name, slot.at, title);
+            let finished = replay
+                .as_ref()
+                .is_some_and(|(program, at, point)| replay_finished(program, *at, *point, tick));
+            if finished {
+                replay = None;
+                previous = None;
+            }
+            let (key, tracks, title, offset) = match &replay {
+                Some((program, at, point)) => (
+                    (-1, 0),
+                    program.tracks.as_slice(),
+                    format!("{} · {}", self.config.name, program.title),
+                    point + tick - at,
+                ),
+                None => (
+                    key,
+                    tracks,
+                    format!("{} · {} · {}", self.config.name, slot.at, title),
+                    offset,
+                ),
+            };
             let queue_changed =
                 previous != Some(key) || queue.tracks != tracks || queue.title != title;
             if queue_changed {
@@ -393,10 +550,47 @@ impl Station {
             if !queue_changed {
                 if let (Some(cmd), Some((index, _))) = (cmd, current) {
                     if let Some((target, start)) = navigate_song(&queue.tracks, index, cmd) {
-                        override_at = Some((tick, start));
+                        if let Some((_, at, point)) = replay.as_mut() {
+                            (*at, *point) = (tick, start);
+                        } else {
+                            override_at = Some((tick, start));
+                        }
                         current = Some((target, 0));
                     }
                 }
+            }
+            if let Ok((request, reply)) = requests.try_recv() {
+                let status = if request.generation != queue.gen || queue_changed {
+                    409
+                } else {
+                    match request.action {
+                        Action::Play { slot, date } => {
+                            if let Some(program) = self.replay(slot, date.as_deref()) {
+                                replay = Some((program, tick, 0));
+                                previous = None;
+                                let _ = reply.try_send(200);
+                                continue;
+                            }
+                            404
+                        }
+                        action => {
+                            if let Some((index, pos, point)) =
+                                control_position(&queue.tracks, current, action)
+                            {
+                                if let Some((_, at, start)) = replay.as_mut() {
+                                    (*at, *start) = (tick, point);
+                                } else {
+                                    override_at = Some((tick, point));
+                                }
+                                current = Some((index, pos));
+                                200
+                            } else {
+                                409
+                            }
+                        }
+                    }
+                };
+                let _ = reply.try_send(status);
             }
             let index = current.map_or(0, |(index, _)| index as i64);
             if queue_changed || queue.index != index {
@@ -422,7 +616,15 @@ impl Station {
                 state.started_at = wall - pos;
                 state.playing = true;
             }
-            link.broadcast(&state.to_json());
+            if let Some(port) = schedule_port {
+                let mut message = state.to_value();
+                message["v"] = 2.into();
+                message["t"] = "state".into();
+                message["schedule_port"] = port.into();
+                link.broadcast(&message.to_string());
+            } else {
+                link.broadcast(&state.to_json());
+            }
             std::thread::sleep(Duration::from_millis(lan::ANNOUNCE_MS as u64));
         }
     }
@@ -547,6 +749,37 @@ impl Program {
     }
 }
 
+fn wall_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn replay_finished(replay: &Replay, at: i64, start: i64, now: i64) -> bool {
+    start + now - at >= replay.duration
+}
+
+fn control_position(
+    tracks: &[lan::QueueTrack],
+    current: Option<(usize, i64)>,
+    action: Action,
+) -> Option<(usize, i64, i64)> {
+    let (index, pos) = match action {
+        Action::Select { index } => (index, 0),
+        Action::Seek { index, position_ms } if current?.0 == index => (index, position_ms),
+        _ => return None,
+    };
+    if !(0..tracks.get(index)?.dur).contains(&pos) {
+        return None;
+    }
+    Some((
+        index,
+        pos,
+        tracks[..index].iter().map(|item| item.dur).sum::<i64>() + pos,
+    ))
+}
+
 fn calendar_date(day: i64) -> String {
     let seconds = (day * 86_400) as _;
     let mut date: libc::tm = unsafe { std::mem::zeroed() };
@@ -589,6 +822,85 @@ fn position(tracks: &[lan::QueueTrack], elapsed: i64) -> Option<(usize, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_playhead_selects_and_seeks_movies_without_reordering() {
+        let tracks = [
+            lan::QueueTrack {
+                dur: 500,
+                content_kind: "movie".into(),
+                ..Default::default()
+            },
+            lan::QueueTrack {
+                dur: 800,
+                content_kind: "movie".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            control_position(&tracks, Some((1, 700)), Action::Select { index: 0 }),
+            Some((0, 0, 0))
+        );
+        assert_eq!(
+            control_position(
+                &tracks,
+                Some((1, 700)),
+                Action::Seek {
+                    index: 1,
+                    position_ms: 0
+                }
+            ),
+            Some((1, 0, 500))
+        );
+        assert_eq!(
+            control_position(
+                &tracks,
+                Some((0, 0)),
+                Action::Seek {
+                    index: 1,
+                    position_ms: 0
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            control_position(
+                &tracks,
+                Some((1, 0)),
+                Action::Seek {
+                    index: 1,
+                    position_ms: 800
+                }
+            ),
+            None
+        );
+        let replay = Replay {
+            tracks: tracks.to_vec(),
+            title: "Movies".into(),
+            duration: 1300,
+        };
+        assert!(!replay_finished(&replay, 10000, 500, 10799));
+        assert!(replay_finished(&replay, 10000, 500, 10800));
+    }
+
+    #[test]
+    fn control_wire_format_keeps_queue_generation_and_target() {
+        let request: ControlRequest = serde_json::from_str(
+            r#"{"host":"test","generation":1798305332022,"action":"seek","index":1,"position_ms":0}"#
+        ).unwrap();
+        assert_eq!(request.generation, 1798305332022);
+        assert!(matches!(
+            request.action,
+            Action::Seek {
+                index: 1,
+                position_ms: 0
+            }
+        ));
+        assert!(serde_json::from_str::<ControlRequest>(
+            r#"{"host":"test","generation":2,"action":"enqueue","url":"https://example.invalid"}"#
+        )
+        .is_err());
+    }
 
     #[test]
     fn station_advances_and_repeats_in_the_same_slot() {
@@ -662,6 +974,7 @@ mod tests {
                 playlists: BTreeMap::new(),
                 calendar: BTreeMap::new(),
                 song_controllers: Vec::new(),
+                schedule_controllers: Vec::new(),
             },
             schedule: schedule::parse_day_schedule(
                 r#"<ct-schedule at="18:00" action="once"><ct-playlist src="local:year-catalog"></ct-playlist><ct-playlist src="local:ambient"></ct-playlist></ct-schedule>
@@ -669,6 +982,7 @@ mod tests {
             ),
             files: BTreeMap::new(),
             streams: Mutex::new(0),
+            control: Mutex::new(None),
         };
         let hour = 3_600_000;
         let minute = 60_000;

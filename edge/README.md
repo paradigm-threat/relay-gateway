@@ -29,6 +29,12 @@ Schedule entries use `<ct-playlist src="local:music">`. Playlist paths are relat
 
 LAN discovery and queue state use the shared Music protocol on UDP 47870 and TCP 47871. The Relay HTTP listener serves local media at `/lancast/media/<id>` using byte ranges. The feature serves a fixed catalog to LAN clients and keeps the schedule on the host. Receivers on the optional `song_controllers` list can use Next and Previous to select existing songs on the trusted LAN. Queue contents, scheduled transitions, and movies remain controlled by Relay. The selection resets when the effective playlist changes. Give those receiver addresses DHCP reservations if they need to retain control. The existing house radio continues to provide Live Audio at its separate URL.
 
+Schedule Control is opt-in via a separate `schedule_controllers` list of private IPv4 addresses. Reserve these addresses for approved receivers on the trusted LAN. Keep this listener off public and proxied interfaces. This uses the receiver's TCP peer address as its identity, with the same LAN administration model as song navigation. Set an explicit port in `media_origin` so receivers can discover the schedule endpoint.
+
+- `GET /lancast/programs?date=MM-DD` lists eligible slots and their lineup titles. Omit the date for the host's current day.
+- `POST /lancast/control` takes JSON with the current `host` and queue `generation`. Use `action: "play"` with the configured slot's start minute and `date`, `action: "select"` with an existing `index`, or `action: "seek"` with the current `index` and `position_ms`. Invalid or stale actions leave the host queue intact.
+- Starting an approved lineup replaces the current broadcast immediately and plays the lineup once. At its end, Relay rejoins the live schedule at the current wall-clock position. Item selection and seeking preserve the active lineup and its order.
+
 Before switching a node, run the new edge binary on a spare HTTP port with an isolated fixture. Check the UDP clock, queue, media types, ranges, and music-to-movie transition. Restart the existing edge service with the new build and confirm its tip HTTP paths and LANcast endpoints. Keep the last working binary and configuration next to the deployment for rollback.
 
 
