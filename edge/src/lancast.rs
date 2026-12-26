@@ -5,7 +5,7 @@ use std::net::{IpAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ct_music_core::{lan, schedule, sync};
 use ct_music_lan::{mono_ms, CastHub, Event, Link, Server};
@@ -76,7 +76,25 @@ enum Action {
     Seek { index: usize, position_ms: i64 },
 }
 
-type Control = (ControlRequest, SyncSender<u16>);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct Control {
+    request: ControlRequest,
+    reply: SyncSender<u16>,
+    deadline: Instant,
+}
+
+impl Control {
+    fn check(&self, now: Instant, generation: i64, queue_changed: bool) -> Result<(), u16> {
+        if now >= self.deadline {
+            Err(503)
+        } else if queue_changed || self.request.generation != generation {
+            Err(409)
+        } else {
+            Ok(())
+        }
+    }
+}
 
 struct Replay {
     tracks: Vec<lan::QueueTrack>,
@@ -260,7 +278,7 @@ impl Station {
             .schedule
             .iter()
             .filter_map(|slot| {
-                let replay = self.replay(slot.minutes, Some(date))?;
+                let replay = self.replay(slot.minutes, Some(date), day)?;
                 Some(serde_json::json!({
                     "slot": slot.minutes, "time": slot.at, "title": replay.title,
                     "items": replay.tracks.iter().map(|item| &item.title).collect::<Vec<_>>()
@@ -281,18 +299,26 @@ impl Station {
             return 409;
         }
         let (reply, status) = mpsc::sync_channel(1);
+        let deadline = Instant::now() + CONTROL_TIMEOUT;
+        let pending = Control {
+            request,
+            reply,
+            deadline,
+        };
         let sent = self.control.lock().ok().is_some_and(|control| {
             control
                 .as_ref()
-                .is_some_and(|tx| tx.try_send((request, reply)).is_ok())
+                .is_some_and(|tx| tx.try_send(pending).is_ok())
         });
         if !sent {
             return 503;
         }
-        status.recv_timeout(Duration::from_secs(2)).unwrap_or(503)
+        status
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(503)
     }
 
-    fn replay(&self, minutes: u32, date: Option<&str>) -> Option<Replay> {
+    fn replay(&self, minutes: u32, date: Option<&str>, day: i64) -> Option<Replay> {
         let slot = self.schedule.iter().find(|slot| slot.minutes == minutes)?;
         let uses_calendar = slot.playlists.iter().any(|p| p.src == "local:year-catalog");
         let resolved_date = if uses_calendar {
@@ -313,11 +339,7 @@ impl Station {
             }
             None
         };
-        let program = self.program_for_date(
-            slot,
-            resolved_date.unwrap_or(""),
-            wall_ms().div_euclid(86_400_000),
-        );
+        let program = self.program_for_date(slot, resolved_date.unwrap_or(""), day);
         let (tracks, title) = if slot.action == "once" {
             (program.intro, program.title)
         } else {
@@ -559,19 +581,29 @@ impl Station {
                     }
                 }
             }
-            if let Ok((request, reply)) = requests.try_recv() {
-                let status = if request.generation != queue.gen || queue_changed {
-                    409
+            if let Ok(control) = requests.try_recv() {
+                let check = control.check(Instant::now(), queue.gen, queue_changed);
+                let Control {
+                    request,
+                    reply,
+                    deadline,
+                } = control;
+                let status = if let Err(code) = check {
+                    code
                 } else {
                     match request.action {
                         Action::Play { slot, date } => {
-                            if let Some(program) = self.replay(slot, date.as_deref()) {
-                                replay = Some((program, tick, 0));
+                            let program = self.replay(slot, date.as_deref(), day);
+                            if Instant::now() >= deadline {
+                                503
+                            } else if let Some(program) = program {
+                                replay = Some((program, mono_ms(), 0));
                                 previous = None;
                                 let _ = reply.try_send(200);
                                 continue;
+                            } else {
+                                404
                             }
-                            404
                         }
                         action => {
                             if let Some((index, pos, point)) =
@@ -881,6 +913,63 @@ mod tests {
         };
         assert!(!replay_finished(&replay, 10000, 500, 10799));
         assert!(replay_finished(&replay, 10000, 500, 10800));
+    }
+
+    #[test]
+    fn delayed_control_never_applies_after_timeout_or_queue_change() {
+        let (reply, _result) = mpsc::sync_channel(1);
+        let now = Instant::now();
+        let control = Control {
+            request: ControlRequest {
+                host: "test".into(),
+                generation: 12,
+                action: Action::Select { index: 0 },
+            },
+            reply,
+            deadline: now + CONTROL_TIMEOUT,
+        };
+        assert_eq!(control.check(now, 12, false), Ok(()));
+        assert_eq!(control.check(now, 13, false), Err(409));
+        assert_eq!(control.check(now, 12, true), Err(409));
+        assert_eq!(control.check(now + CONTROL_TIMEOUT, 12, false), Err(503));
+    }
+
+    #[test]
+    fn replay_only_lists_complete_approved_calendar_days() {
+        let dir =
+            std::env::temp_dir().join(format!("relay-replay-{}-{}", std::process::id(), wall_ms()));
+        fs::create_dir(&dir).unwrap();
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _fixture = Fixture(dir.clone());
+        fs::write(dir.join("ready.mp4"), []).unwrap();
+        fs::write(dir.join("fallback.mp3"), []).unwrap();
+        let schedule = dir.join("day.md");
+        fs::write(&schedule, r#"<ct-schedule at="18:00" action="once"><ct-playlist src="local:year-catalog">Movies</ct-playlist><ct-playlist src="local:fallback">Music</ct-playlist></ct-schedule>"#).unwrap();
+        let row = |id: &str, path: &str| serde_json::json!({ "id": id, "title": id, "path": path, "duration_ms": 20_000 });
+        let ready = row("ready", "ready.mp4");
+        let config = dir.join("config.json");
+        fs::write(&config, serde_json::json!({
+            "schedule": schedule, "media_root": dir, "media_origin": "http://10.0.0.1:8088",
+            "host": "test", "name": "Test", "fallback": "fallback",
+            "playlists": {"fallback": [row("fallback", "fallback.mp3")]},
+            "calendar": {"12-22": [], "12-23": [ready.clone(), row("missing", "missing.mp4")], "12-24": [ready]},
+            "song_controllers": ["10.0.0.2"], "schedule_controllers": ["10.0.0.3"]
+        }).to_string()).unwrap();
+        let station = Station::load(&config).unwrap();
+        for date in ["12-22", "12-23"] {
+            assert!(station.replay(1080, Some(date), 0).is_none());
+        }
+        let replay = station.replay(1080, Some("12-24"), 0).unwrap();
+        assert_eq!(replay.tracks.len(), 1);
+        assert_eq!(replay.tracks[0].id, "ready");
+        assert!(station.replay(1081, Some("12-24"), 0).is_none());
+        assert!(!station.control_allowed("10.0.0.2".parse().unwrap()));
+        assert!(station.control_allowed("10.0.0.3".parse().unwrap()));
     }
 
     #[test]
