@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ct_music_core::{lan, schedule, sync};
-use ct_music_lan::{mono_ms, CastHub, Link, Server};
+use ct_music_lan::{mono_ms, CastHub, Event, Link, Server};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -21,6 +22,8 @@ struct Config {
     playlists: BTreeMap<String, Vec<Media>>,
     #[serde(default)]
     calendar: BTreeMap<String, Vec<Media>>,
+    #[serde(default)]
+    song_controllers: Vec<IpAddr>,
 }
 
 #[derive(Deserialize)]
@@ -106,6 +109,14 @@ impl Station {
         {
             return Err(invalid("Set a local fallback playlist"));
         }
+        if config.song_controllers.len() > 32
+            || config
+                .song_controllers
+                .iter()
+                .any(|ip| !matches!(ip, IpAddr::V4(addr) if addr.is_private()))
+        {
+            return Err(invalid("Song controllers must be private IPv4 addresses"));
+        }
         let mut files = BTreeMap::new();
         for item in config
             .playlists
@@ -185,12 +196,19 @@ impl Station {
 
     pub fn start(self: &Arc<Self>) -> io::Result<()> {
         let http = Server::start(Arc::new(CastHub::default()))?;
-        // Scheduled programming is read-only. The shared Link still answers clock pings.
-        let link = Link::open(|_| {})?;
+        let controllers = self.config.song_controllers.clone();
+        let (commands, receiver) = mpsc::sync_channel(8);
+        let link = Link::open(move |event| {
+            if let Event::Cmd(cmd, from) = event {
+                if matches!(cmd, lan::Cmd::Next | lan::Cmd::Prev) && controllers.contains(&from) {
+                    let _ = commands.try_send(cmd);
+                }
+            }
+        })?;
         let station = self.clone();
         std::thread::Builder::new()
             .name("relay-lancast".into())
-            .spawn(move || station.run(http, link))?;
+            .spawn(move || station.run(http, link, receiver))?;
         Ok(())
     }
 
@@ -331,11 +349,12 @@ impl Station {
         (index, slot_day, now - start)
     }
 
-    fn run(&self, http: Server, link: Link) {
+    fn run(&self, http: Server, link: Link, commands: Receiver<lan::Cmd>) {
         let mut previous = None;
         let mut queue = lan::Queue::default();
         let mut checked = -30_000;
         let mut cached = BTreeMap::new();
+        let mut override_at: Option<(i64, i64)> = None;
         loop {
             let wall = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -361,9 +380,24 @@ impl Station {
                 queue.gen = wall.max(queue.gen + 1);
                 queue.title = title;
                 queue.tracks = tracks.to_vec();
+                override_at = None;
             }
             previous = Some(key);
-            let current = position(&queue.tracks, offset);
+            let mut current = position(
+                &queue.tracks,
+                override_at.map_or(offset, |(at, point)| point + (tick - at)),
+            );
+            // At a schedule boundary a receiver may still be showing the previous queue.
+            // Discard those commands, then accept at most one change per announcement.
+            let cmd = commands.try_iter().take(8).last();
+            if !queue_changed {
+                if let (Some(cmd), Some((index, _))) = (cmd, current) {
+                    if let Some((target, start)) = navigate_song(&queue.tracks, index, cmd) {
+                        override_at = Some((tick, start));
+                        current = Some((target, 0));
+                    }
+                }
+            }
             let index = current.map_or(0, |(index, _)| index as i64);
             if queue_changed || queue.index != index {
                 queue.index = index;
@@ -522,6 +556,21 @@ fn calendar_date(day: i64) -> String {
     format!("{:02}-{:02}", date.tm_mon + 1, date.tm_mday)
 }
 
+fn navigate_song(tracks: &[lan::QueueTrack], index: usize, cmd: lan::Cmd) -> Option<(usize, i64)> {
+    if tracks.len() < 2 || tracks.get(index)?.content_kind != "track" {
+        return None;
+    }
+    let target = match cmd {
+        lan::Cmd::Next => (index + 1) % tracks.len(),
+        lan::Cmd::Prev => index.checked_sub(1).unwrap_or(tracks.len() - 1),
+        _ => return None,
+    };
+    if tracks[target].content_kind != "track" {
+        return None;
+    }
+    Some((target, tracks[..target].iter().map(|item| item.dur).sum()))
+}
+
 fn position(tracks: &[lan::QueueTrack], elapsed: i64) -> Option<(usize, i64)> {
     let total = tracks.iter().map(|track| track.dur).sum::<i64>();
     if total == 0 {
@@ -612,6 +661,7 @@ mod tests {
                 fallback: String::new(),
                 playlists: BTreeMap::new(),
                 calendar: BTreeMap::new(),
+                song_controllers: Vec::new(),
             },
             schedule: schedule::parse_day_schedule(
                 r#"<ct-schedule at="18:00" action="once"><ct-playlist src="local:year-catalog"></ct-playlist><ct-playlist src="local:ambient"></ct-playlist></ct-schedule>
@@ -640,6 +690,38 @@ mod tests {
         );
         assert_eq!(station.timing(9, 20 * minute, &mut cached), (1, 8, 0));
         assert_eq!(station.timing(9, 21 * minute, &mut cached), (1, 8, minute));
+    }
+
+    #[test]
+    fn receiver_navigation_selects_existing_songs_without_editing_the_queue() {
+        let song = |dur| lan::QueueTrack {
+            dur,
+            content_kind: "track".into(),
+            ..Default::default()
+        };
+        let tracks = vec![song(7_000), song(9_000), song(10_000)];
+        let original = tracks.clone();
+        assert_eq!(navigate_song(&tracks, 0, lan::Cmd::Next), Some((1, 7_000)));
+        assert_eq!(navigate_song(&tracks, 0, lan::Cmd::Prev), Some((2, 16_000)));
+        assert_eq!(navigate_song(&tracks, 2, lan::Cmd::Next), Some((0, 0)));
+        assert_eq!(navigate_song(&tracks, 0, lan::Cmd::Jump(2)), None);
+        assert_eq!(
+            navigate_song(
+                &tracks,
+                0,
+                lan::Cmd::Seek {
+                    index: 0,
+                    generation: 1,
+                    position_ms: 50
+                }
+            ),
+            None
+        );
+        assert_eq!(tracks, original);
+        let mut mixed = original;
+        mixed[1].content_kind = "movie".into();
+        assert_eq!(navigate_song(&mixed, 0, lan::Cmd::Next), None);
+        assert_eq!(navigate_song(&mixed, 1, lan::Cmd::Next), None);
     }
 
     #[test]

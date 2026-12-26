@@ -16,6 +16,7 @@ Run the normal Relay edge binary and set `RELAY_EDGE_LANCAST_CONFIG` to the loca
   "host": "nobiserv-lancast",
   "name": "NobiServ LANcast",
   "fallback": "music",
+  "song_controllers": ["10.0.0.50"],
   "playlists": {
     "music": [
       {"id": "example-audio", "title": "Example", "path": "music/example.mp3", "duration_ms": 180000}
@@ -26,7 +27,7 @@ Run the normal Relay edge binary and set `RELAY_EDGE_LANCAST_CONFIG` to the loca
 
 Schedule entries use `<ct-playlist src="local:music">`. Playlist paths are relative to the approved media root. Use stable IDs and measured durations. A play slot loops its selected playlist until the next start time. A mix slot interleaves its available playlists. A once slot plays the first playlist once, then loops the second until the next start time. If the first playlist overruns the next start time, the scheduled successor starts from the beginning when the last movie finishes. Resolve `local:year-catalog` from the configured calendar using the host’s month and day. Keep private paths in the node configuration. Movies and music can appear in the same playlist. Put only receiver-compatible movies in the catalog. The station serves the file bytes and receivers decode them. An unavailable playlist falls back to its configured local music group. A missing media mount leaves the tip server available and the station rechecks for media within 30 seconds.
 
-LAN discovery and queue state use the shared Music protocol on UDP 47870 and TCP 47871. The Relay HTTP listener serves local media at `/lancast/media/<id>` using byte ranges. The feature serves a fixed catalog to LAN clients and keeps the schedule on the host. Receivers cannot change scheduled playback. The existing house radio continues to provide Live Audio at its separate URL.
+LAN discovery and queue state use the shared Music protocol on UDP 47870 and TCP 47871. The Relay HTTP listener serves local media at `/lancast/media/<id>` using byte ranges. The feature serves a fixed catalog to LAN clients and keeps the schedule on the host. Receivers on the optional `song_controllers` list can use Next and Previous to select existing songs on the trusted LAN. Queue contents, scheduled transitions, and movies remain controlled by Relay. The selection resets when the effective playlist changes. Give those receiver addresses DHCP reservations if they need to retain control. The existing house radio continues to provide Live Audio at its separate URL.
 
 Before switching a node, run the new edge binary on a spare HTTP port with an isolated fixture. Check the UDP clock, queue, media types, ranges, and music-to-movie transition. Restart the existing edge service with the new build and confirm its tip HTTP paths and LANcast endpoints. Keep the last working binary and configuration next to the deployment for rollback.
 
