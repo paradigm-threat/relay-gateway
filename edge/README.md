@@ -1,0 +1,31 @@
+# Relay edge server
+
+This is the small Relay HTTP server used on NobiServ. The existing `clevos-blobd` binary name and `--root` and `--bind` options keep the hub launcher compatible. LANcast runs in the same Relay edge process when configured.
+
+Build with `cargo build --manifest-path edge/Cargo.toml --release --locked`. For NobiServ, add `--target armv7-unknown-linux-musleabihf` with an ARMv7 musl cross-linker. The shared Clevertree Components dependency is pinned on GitLab. Use a GitLab credential with read access to that repository.
+
+## Set up a scheduled LANcast station
+
+Run the normal Relay edge binary and set `RELAY_EDGE_LANCAST_CONFIG` to the local JSON file. You can also pass `--lancast-config FILE` explicitly. Put the environment variable in the existing hub configuration to reuse its supervisor and service identity. Set the household time zone through the process environment or the host clock. The service reads a pinned local copy of the schedule from ClevOS Home. Replace that file and restart Relay when applying a reviewed schedule revision.
+
+```json
+{
+  "schedule": "/srv/relay/nobiserv-lancast.md",
+  "media_root": "/mnt/media",
+  "media_origin": "http://10.0.0.109:8088",
+  "host": "nobiserv-lancast",
+  "name": "NobiServ LANcast",
+  "fallback": "music",
+  "playlists": {
+    "music": [
+      {"id": "example-audio", "title": "Example", "path": "music/example.mp3", "duration_ms": 180000}
+    ]
+  }
+}
+```
+
+Schedule entries use `<ct-playlist src="local:music">`. Playlist paths are relative to the approved media root. Use stable IDs and measured durations. A slot loops its selected playlist until the next start time. Movies and music can appear in the same playlist. Put only receiver-compatible movies in the catalog. The station serves the file bytes and receivers decode them. An unavailable playlist falls back to its configured local music group. A missing media mount leaves the tip server available and the station rechecks for media within 30 seconds.
+
+LAN discovery and queue state use the shared Music protocol on UDP 47870 and TCP 47871. The Relay HTTP listener serves local media at `/lancast/media/<id>` using byte ranges. The feature serves a fixed catalog to LAN clients and keeps the schedule on the host. Receivers cannot change scheduled playback. The existing house radio continues to provide Live Audio at its separate URL.
+
+Before switching a node, run the new edge binary on a spare HTTP port with an isolated fixture. Check the UDP clock, queue, media types, ranges, and music-to-movie transition. Restart the existing edge service with the new build and confirm its tip HTTP paths and LANcast endpoints. Keep the last working binary and configuration next to the deployment for rollback.
