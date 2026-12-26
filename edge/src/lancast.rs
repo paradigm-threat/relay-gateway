@@ -167,14 +167,15 @@ impl Station {
             .unwrap_or_default()
             .as_millis() as i64;
         let (day, _) = clock(now);
-        let slot = &self.schedule[schedule::live_slot(&self.schedule, minutes).unwrap()];
-        let elapsed =
-            ((i64::from(minutes) - i64::from(slot.minutes)) * 60_000).rem_euclid(86_400_000);
-        let program = self.program(slot, day - i64::from(minutes < slot.minutes));
-        let (tracks, title, offset) = program.at(elapsed);
+        let mut cached = BTreeMap::new();
+        let (slot, slot_day, offset) = self.timing(day, i64::from(minutes) * 60_000, &mut cached);
+        let program = cached
+            .entry((slot_day, slot))
+            .or_insert_with(|| self.program(&self.schedule[slot], slot_day));
+        let (tracks, title, offset) = program.at(offset);
         let current = position(tracks, offset).map(|(i, _)| &tracks[i]);
         Ok(serde_json::json!({
-            "time": time, "slot": slot.at, "program": title,
+            "time": time, "slot": self.schedule[slot].at, "program": title,
             "track": current.map(|item| &item.title),
             "kind": current.map(|item| &item.content_kind),
             "tracks": tracks.len(),
@@ -287,11 +288,54 @@ impl Station {
         }
     }
 
+    /// Use the normal wall-clock slot except while the most recent once program is still playing.
+    /// When it overruns, the scheduled successor starts at position zero after the last movie.
+    fn timing(
+        &self,
+        day: i64,
+        millis: i64,
+        cached: &mut BTreeMap<(i64, usize), Program>,
+    ) -> (usize, i64, i64) {
+        let minutes = (millis / 60_000) as u32;
+        let index = schedule::live_slot(&self.schedule, minutes).unwrap();
+        let slot = &self.schedule[index];
+        let slot_day = day - i64::from(minutes < slot.minutes);
+        let now = day * 86_400_000 + millis;
+        let start = slot_day * 86_400_000 + i64::from(slot.minutes) * 60_000;
+        let recent = self
+            .schedule
+            .iter()
+            .rposition(|s| s.action == "once" && s.minutes <= minutes)
+            .map(|i| (day, i))
+            .or_else(|| {
+                self.schedule
+                    .iter()
+                    .rposition(|s| s.action == "once")
+                    .map(|i| (day - 1, i))
+            });
+        if let Some((movie_day, movie_index)) = recent {
+            let movie_slot = &self.schedule[movie_index];
+            let movie_start = movie_day * 86_400_000 + i64::from(movie_slot.minutes) * 60_000;
+            if movie_start < start {
+                let movie = cached
+                    .entry((movie_day, movie_index))
+                    .or_insert_with(|| self.program(movie_slot, movie_day));
+                let movie_end =
+                    movie_start + movie.intro.iter().map(|track| track.dur).sum::<i64>();
+                if now < movie_end {
+                    return (movie_index, movie_day, now - movie_start);
+                }
+                return (index, slot_day, now - start.max(movie_end));
+            }
+        }
+        (index, slot_day, now - start)
+    }
+
     fn run(&self, http: Server, link: Link) {
         let mut previous = None;
         let mut queue = lan::Queue::default();
         let mut checked = -30_000;
-        let mut program = Program::default();
+        let mut cached = BTreeMap::new();
         loop {
             let wall = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -299,16 +343,16 @@ impl Station {
                 .as_millis() as i64;
             let tick = mono_ms();
             let (day, millis) = clock(wall);
-            let slot = &self.schedule
-                [schedule::live_slot(&self.schedule, (millis / 60_000) as u32).unwrap()];
-            let start = i64::from(slot.minutes) * 60_000;
-            let slot_day = day - i64::from(millis < start);
-            let key = (slot_day, slot.minutes);
-            let elapsed = (millis - start).rem_euclid(86_400_000);
-            if previous != Some(key) || tick - checked >= 30_000 {
+            if tick - checked >= 30_000 {
                 checked = tick;
-                program = self.program(slot, slot_day);
+                cached.clear();
             }
+            let (index, slot_day, elapsed) = self.timing(day, millis, &mut cached);
+            let slot = &self.schedule[index];
+            let key = (slot_day, slot.minutes);
+            let program = cached
+                .entry((slot_day, index))
+                .or_insert_with(|| self.program(slot, slot_day));
             let (tracks, title, offset) = program.at(elapsed);
             let title = format!("{} · {} · {}", self.config.name, slot.at, title);
             let queue_changed =
@@ -554,6 +598,48 @@ mod tests {
         assert_eq!(calendar_date(0), "01-01");
         assert_eq!(calendar_date(365), "01-01");
         assert_eq!(calendar_date(31), "02-01");
+    }
+
+    #[test]
+    fn movies_can_overrun_bedtime_and_midnight_without_repeating() {
+        let station = Station {
+            config: Config {
+                schedule: PathBuf::new(),
+                media_root: PathBuf::new(),
+                media_origin: String::new(),
+                host: String::new(),
+                name: String::new(),
+                fallback: String::new(),
+                playlists: BTreeMap::new(),
+                calendar: BTreeMap::new(),
+            },
+            schedule: schedule::parse_day_schedule(
+                r#"<ct-schedule at="18:00" action="once"><ct-playlist src="local:year-catalog"></ct-playlist><ct-playlist src="local:ambient"></ct-playlist></ct-schedule>
+                   <ct-schedule at="23:00"><ct-playlist src="local:sleep"></ct-playlist></ct-schedule>"#,
+            ),
+            files: BTreeMap::new(),
+            streams: Mutex::new(0),
+        };
+        let hour = 3_600_000;
+        let minute = 60_000;
+        let mut cached = BTreeMap::new();
+        cached.insert(
+            (8, 0),
+            Program {
+                intro: vec![lan::QueueTrack {
+                    dur: 6 * hour + 20 * minute,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        assert_eq!(station.timing(8, 23 * hour, &mut cached), (0, 8, 5 * hour));
+        assert_eq!(
+            station.timing(9, 19 * minute, &mut cached),
+            (0, 8, 6 * hour + 19 * minute)
+        );
+        assert_eq!(station.timing(9, 20 * minute, &mut cached), (1, 8, 0));
+        assert_eq!(station.timing(9, 21 * minute, &mut cached), (1, 8, minute));
     }
 
     #[test]
