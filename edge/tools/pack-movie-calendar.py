@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 
-def pack(calendar, budget_ms, max_distance):
+def pack(calendar, budget_ms, max_distance, *, previous_only=False):
     dates = {day: datetime.date.fromisoformat(f"2000-{day}") for day in calendar}
     by_date = {date: day for day, date in dates.items()}
     scheduled = {day: [] for day in calendar}
@@ -25,18 +25,20 @@ def pack(calendar, budget_ms, max_distance):
                 overflow.append((day, row))
 
     moves = []
+    directions = (-1,) if previous_only else (1, -1)
     for source, row in overflow:
         candidates = (
             by_date.get(dates[source] + datetime.timedelta(days=distance * direction))
             for distance in range(1, max_distance + 1)
-            for direction in (1, -1)
+            for direction in directions
         )
         target = next(
             (day for day in candidates if day and remaining[day] >= row["duration_ms"]),
             None,
         )
         if target is None:
-            raise ValueError(f"No date within {max_distance} days can fit {source} {row['title']}")
+            direction = "earlier date" if previous_only else "date"
+            raise ValueError(f"No {direction} within {max_distance} days can fit {source} {row['title']}")
         scheduled[target].append(row)
         remaining[target] -= row["duration_ms"]
         moves.append({"from": source, "to": target, "title": row["title"]})
@@ -51,6 +53,7 @@ def main():
     parser.add_argument("--from-date", type=datetime.date.fromisoformat, required=True)
     parser.add_argument("--minutes", type=int, default=300)
     parser.add_argument("--max-distance", type=int, default=7)
+    parser.add_argument("--previous-only", action="store_true", help="Move overflow to an earlier night only.")
     parser.add_argument("--duration-fix", action="append", default=[])
     args = parser.parse_args()
     if not 1 <= args.minutes <= 1440 or not 1 <= args.max_distance <= 31:
@@ -65,7 +68,7 @@ def main():
         for row in hits:
             row["duration_ms"] = int(milliseconds)
     config["scheduled_calendar"], moves = pack(
-        config["calendar"], args.minutes * 60_000, args.max_distance
+        config["calendar"], args.minutes * 60_000, args.max_distance, previous_only=args.previous_only
     )
     config["scheduled_calendar_from"] = args.from_date.isoformat()
     staging = args.output.with_name(args.output.name + ".new")
