@@ -47,3 +47,17 @@ Relay uses the live scheduler’s current media and once-playlist cutoff rules. 
 ## Verify the evening program offline
 
 Run `clevos-blobd --lancast-config FILE --lancast-preview 17:00 --lancast-preview 18:00 --lancast-preview 23:00` to check what the current calendar date would play at each time. This command does not open server sockets. Build the config calendar from the NAS’s existing recommended movie metadata using `tools/build-evening-catalog.py`. It verifies local H.264/AAC MP4 copies and records durations without transcoding. An administrator can supply an explicit local alias when the catalog points to a different copy.
+
+## QNAP automatic startup
+
+NobiServ uses QTS persistent cron to start the Relay edge process after a NAS restart and retry when storage is still mounting. The watchdog runs under the existing service account, reads the existing hub environment and uses the same binary, log and PID file as a manual launch. It verifies the saved PID's executable argument before treating a process as Relay and serializes concurrent watchdog runs. It never sends playback commands or shuts down a running process.
+
+Copy [the watchdog](tools/keep-relay-edge.sh) from the merged GitLab release to `/share/homes/ari/clevos-hub/bin/keep-relay-edge.sh` using the service account and make it executable. While Relay is already running, execute the script as `ari` and confirm the Relay PID and queue generation stay the same.
+
+As the QNAP administrator, back up `/etc/config/crontab`, then add the following entry exactly once. Run `crontab /etc/config/crontab` and `/etc/init.d/crond.sh restart` to activate it using [QNAP's persistent cron procedure](https://www.qnap.com/en-me/how-to/faq/article/how-to-add-jobs-to-crontab-to-schedule-a-job). Confirm the entry is present in both `/etc/config/crontab` and `crontab -l`.
+
+```cron
+* * * * * /usr/bin/sudo -n -H -u ari -- /bin/sh /share/homes/ari/clevos-hub/bin/keep-relay-edge.sh
+```
+
+After restarting the NAS during a program handoff, check that the boot ID changed and that `blobd.log` shows the watchdog starting Relay without an SSH launch. Verify the live queue at port 47871, `GET /lancast/forecast` on the Relay HTTP port, and a playing station announcement on UDP 47870. If the watchdog must be removed, delete just its cron line and reload persistent cron using the same QNAP procedure.
