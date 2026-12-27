@@ -88,3 +88,6 @@ To verify the rollout, follow the same station on a signed-in Mac and an LG
 receiver. Check seek, Next and Previous, then sign out and verify listening still
 works. Check denial from another account and a connection presenting a different
 certificate. Keep the existing listener and configuration available for rollback.
+## Move movie overflow to nearby dates
+
+Run `tools/pack-movie-calendar.py` with the current config, a separate output path, and `--from-date YYYY-MM-DD`. The default movie window is five hours. The tool keeps titles that fit on their catalog dates, then tries nearby dates in order of distance, preferring the next day on a tie. It fails if a title is too long or cannot be placed within the search window. The original calendar still supplies manual replays. Choose an activation date after any already-aired source or destination dates to avoid automatic repeats during rollout.
