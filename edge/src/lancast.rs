@@ -61,6 +61,18 @@ fn media_type(path: &Path) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// The same-day viewing time available to a scheduled once lineup.
+fn once_budget(slot: &schedule::ScheduleBlock) -> Option<i64> {
+    let (hour, minute) = slot.stop.split_once(':')?;
+    if slot.action != "once" || hour.len() != 2 || minute.len() != 2 {
+        return None;
+    }
+    let hour = hour.parse::<u32>().ok().filter(|hour| *hour < 24)?;
+    let minute = minute.parse::<u32>().ok().filter(|minute| *minute < 60)?;
+    let stop = hour * 60 + minute;
+    (stop > slot.minutes).then(|| i64::from(stop - slot.minutes) * 60_000)
+}
+
 #[derive(Deserialize)]
 pub struct ControlRequest {
     host: String,
@@ -197,10 +209,15 @@ impl Station {
             || schedule
                 .windows(2)
                 .any(|pair| pair[0].minutes == pair[1].minutes)
-            || schedule.iter().any(|slot| {
+            || schedule.iter().enumerate().any(|(index, slot)| {
                 !matches!(slot.action.as_str(), "play" | "mix" | "once")
                     || (slot.action == "once" && slot.playlists.len() != 2)
-                    || !slot.stop.is_empty()
+                    || (!slot.stop.is_empty()
+                        && once_budget(slot).is_none_or(|budget| {
+                            schedule.get(index + 1).is_some_and(|next| {
+                                i64::from(next.minutes - slot.minutes) * 60_000 < budget
+                            })
+                        }))
                     || slot
                         .playlists
                         .iter()
@@ -208,7 +225,7 @@ impl Station {
             })
         {
             return Err(invalid(
-                "LANcast needs unique local daily slots and two playlists for a once slot",
+                "LANcast needs unique local daily slots and two playlists for a once slot. An optional once stop must follow its start and must not pass the next slot.",
             ));
         }
         let local_origin = config
@@ -507,7 +524,17 @@ impl Station {
     }
 
     fn program(&self, slot: &schedule::ScheduleBlock, day: i64) -> Program {
-        self.program_for_date(slot, &calendar_date(day), day)
+        let mut program = self.program_for_date(slot, &calendar_date(day), day);
+        if let Some(mut remaining) = once_budget(slot) {
+            program.intro.retain(|track| {
+                if track.dur > remaining {
+                    return false;
+                }
+                remaining -= track.dur;
+                true
+            });
+        }
+        program
     }
 
     fn program_for_date(&self, slot: &schedule::ScheduleBlock, date: &str, day: i64) -> Program {
@@ -1366,6 +1393,65 @@ mod tests {
             "song_controllers": ["10.0.0.2"], "schedule_controllers": ["10.0.0.3"]
         }).to_string()).unwrap();
         (fixture, Station::load(&config).unwrap())
+    }
+
+    #[test]
+    fn scheduled_movies_fit_bedtime_without_shortening_manual_replay() {
+        let day = clock(wall_ms()).0 + 1;
+        let date = calendar_date(day);
+        let (fixture, _) = guide_fixture(&date, 90_000);
+        let config_path = fixture.0.join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        let rows: Vec<_> = [120, 190, 180]
+            .into_iter()
+            .enumerate()
+            .map(|(index, minutes)| {
+                let id = format!("movie-{index}");
+                let path = format!("{id}.mp4");
+                fs::write(fixture.0.join(&path), []).unwrap();
+                serde_json::json!({"id":id,"title":id,"path":path,"duration_ms":minutes * 60_000})
+            })
+            .collect();
+        config["calendar"][&date] = rows.into();
+        fs::write(&config_path, config.to_string()).unwrap();
+        let path = fixture.0.join("day.md");
+        let original = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            original.replace(
+                "at=\"18:00\" action=\"once\"",
+                "at=\"18:00\" action=\"once\" stop=\"23:00\"",
+            ),
+        )
+        .unwrap();
+        let station = Station::load(&config_path).unwrap();
+        let program = station.program(&station.schedule[1], day);
+        assert_eq!(movie_titles(&program.intro), ["movie-0", "movie-2"]);
+        assert_eq!(program.intro_duration(), 5 * 3_600_000);
+        let mut cache = BTreeMap::new();
+        assert_eq!(station.timing(day, 23 * 3_600_000, &mut cache), (2, day, 0));
+        assert_eq!(
+            station.replay(1080, Some(&date), day).unwrap().tracks.len(),
+            3
+        );
+        let civil_start = day * DAY_MS + 18 * 3_600_000;
+        let start = civil_start - 60_000 * utc_offset_minutes(civil_start);
+        let guide = station.project(start, None, &mut cache);
+        assert_eq!(guide[0].movies, ["movie-0", "movie-2"]);
+        assert_eq!(guide[0].ends_at_ms, Some(start + 5 * 3_600_000));
+        assert_eq!(guide[1].title, "Sleep");
+        for invalid in ["23:01", "18:00", "24:00", "later"] {
+            fs::write(
+                &path,
+                original.replace(
+                    "at=\"18:00\" action=\"once\"",
+                    &format!("at=\"18:00\" action=\"once\" stop=\"{invalid}\""),
+                ),
+            )
+            .unwrap();
+            assert!(Station::load(&config_path).is_err(), "{invalid}");
+        }
     }
 
     #[test]
