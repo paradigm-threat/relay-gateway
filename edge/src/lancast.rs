@@ -108,6 +108,11 @@ struct Replay {
 
 const DAY_MS: i64 = 86_400_000;
 
+struct GuideInput {
+    wall_ms: i64,
+    replay: Option<(Arc<Replay>, i64, i64)>,
+}
+
 #[derive(Serialize, PartialEq)]
 struct GuideRow {
     title: String,
@@ -336,10 +341,15 @@ impl Station {
             .control
             .lock()
             .map_err(|_| io::Error::other("control unavailable"))? = Some(control);
+        let (guide, snapshots) = mpsc::sync_channel(1);
+        let station = self.clone();
+        std::thread::Builder::new()
+            .name("relay-lancast-guide".into())
+            .spawn(move || station.update_guides(snapshots))?;
         let station = self.clone();
         std::thread::Builder::new()
             .name("relay-lancast".into())
-            .spawn(move || station.run(http, link, receiver, requests))?;
+            .spawn(move || station.run(http, link, receiver, requests, guide))?;
         Ok(())
     }
 
@@ -673,12 +683,36 @@ impl Station {
         rows
     }
 
+    fn update_guides(&self, snapshots: Receiver<GuideInput>) {
+        let mut cached = BTreeMap::new();
+        let mut checked = 0i64;
+        for input in snapshots {
+            let wall = input.wall_ms;
+            if (wall - checked).abs() >= 30_000 {
+                checked = wall;
+                cached.clear();
+            }
+            let replay = input
+                .replay
+                .as_ref()
+                .map(|(program, start, end)| (&**program, *start, *end));
+            let programs = self.project(wall, replay, &mut cached);
+            let mut guide = self.guide.lock().unwrap();
+            if guide.programs != programs {
+                guide.revision = wall.max(guide.revision + 1);
+                guide.programs = programs;
+            }
+            guide.generated_at_ms = wall;
+        }
+    }
+
     fn run(
         &self,
         http: Server,
         link: Link,
         commands: Receiver<lan::Cmd>,
         requests: Receiver<Control>,
+        guide_updates: SyncSender<GuideInput>,
     ) {
         let guide_port =
             self.config
@@ -693,7 +727,7 @@ impl Station {
         let mut checked = -30_000;
         let mut cached = BTreeMap::new();
         let mut override_at: Option<(i64, i64)> = None;
-        let mut replay: Option<(Replay, i64, i64)> = None;
+        let mut replay: Option<(Arc<Replay>, i64, i64)> = None;
         let mut replay_started = 0;
         let mut last_guide_at = None;
         let mut last_replay_anchor = None;
@@ -786,7 +820,7 @@ impl Station {
                             } else if let Some(program) = program {
                                 eprintln!("LANcast replay receiver={peer} slot={slot} date={date:?} generation={}", queue.gen);
                                 replay_started = wall;
-                                replay = Some((program, mono_ms(), 0));
+                                replay = Some((Arc::new(program), mono_ms(), 0));
                                 previous = None;
                                 pending_publish = Some(reply);
                                 continue;
@@ -849,20 +883,23 @@ impl Station {
             {
                 let playing = replay.as_ref().map(|(program, at, point)| {
                     (
-                        program,
+                        program.clone(),
                         replay_started,
                         wall + program.duration - (point + tick - at),
                     )
                 });
-                let programs = self.project(wall, playing, &mut cached);
-                let mut guide = self.guide.lock().unwrap();
-                if guide.programs != programs {
-                    guide.revision = wall.max(guide.revision + 1);
-                    guide.programs = programs;
+                // Probing future media can block on NAS I/O. The forecast worker
+                // owns that work and the playback loop never waits for it.
+                if guide_updates
+                    .try_send(GuideInput {
+                        wall_ms: wall,
+                        replay: playing,
+                    })
+                    .is_ok()
+                {
+                    last_guide_at = Some(tick);
+                    last_replay_anchor = anchor;
                 }
-                guide.generated_at_ms = wall;
-                last_guide_at = Some(tick);
-                last_replay_anchor = anchor;
             }
             let mut message = state.to_value();
             message["v"] = 2.into();
