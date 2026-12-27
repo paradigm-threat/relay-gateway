@@ -15,6 +15,7 @@ fn main() {
     let mut args = env::args().skip(1);
     let mut station_config = env::var_os("RELAY_EDGE_LANCAST_CONFIG").map(PathBuf::from);
     let mut previews = Vec::new();
+    let mut media_only = false;
     let mut root = PathBuf::from(".");
     let mut bind = "0.0.0.0:8088".to_string();
     while let Some(a) = args.next() {
@@ -23,6 +24,7 @@ fn main() {
             "--lancast-config" => {
                 station_config = Some(PathBuf::from(args.next().expect("--lancast-config PATH")))
             }
+            "--lancast-media-only" => media_only = true,
             "--lancast-preview" => previews.push(args.next().expect("--lancast-preview HH:MM")),
             "--bind" => bind = args.next().expect("--bind ADDR"),
             "-h" | "--help" => {
@@ -45,31 +47,43 @@ fn main() {
     let root = fs::canonicalize(&root).unwrap_or(root);
     eprintln!("clevos-blobd root={} bind={}", root.display(), bind);
     let listener = TcpListener::bind(&bind).expect("bind");
-    let station = station_config
-        .as_deref()
-        .and_then(|path| match lancast::Station::load(path) {
-            Ok(station) => match station.start() {
-                Ok(()) => {
-                    eprintln!("Relay LANcast is enabled");
-                    Some(station)
-                }
+    let station = if media_only {
+        let path = station_config
+            .as_deref()
+            .expect("media-only mode requires a station config");
+        let station = lancast::Station::load(path).expect("load media-only configuration");
+        assert!(
+            station.has_media_audience(),
+            "media-only mode requires media_receivers"
+        );
+        Some(station)
+    } else {
+        station_config
+            .as_deref()
+            .and_then(|path| match lancast::Station::load(path) {
+                Ok(station) => match station.start() {
+                    Ok(()) => {
+                        eprintln!("Relay LANcast is enabled");
+                        Some(station)
+                    }
+                    Err(error) => {
+                        eprintln!("Relay LANcast could not start: {error}");
+                        None
+                    }
+                },
                 Err(error) => {
-                    eprintln!("Relay LANcast could not start: {error}");
+                    eprintln!("Relay LANcast configuration error: {error}");
                     None
                 }
-            },
-            Err(error) => {
-                eprintln!("Relay LANcast configuration error: {error}");
-                None
-            }
-        });
+            })
+    };
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
                 let root = root.clone();
                 let station = station.clone();
                 thread::spawn(move || {
-                    if let Err(e) = handle(s, &root, station.as_deref()) {
+                    if let Err(e) = handle(s, &root, station.as_deref(), media_only) {
                         eprintln!("request error: {e}");
                     }
                 });
@@ -83,6 +97,7 @@ fn handle(
     mut stream: TcpStream,
     root: &Path,
     station: Option<&lancast::Station>,
+    media_only: bool,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     let mut buf = [0u8; 8192];
@@ -102,6 +117,30 @@ fn handle(
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("/");
+    if media_only {
+        let station = station.expect("media-only station was loaded");
+        if !station.media_allowed(stream.peer_addr()?.ip()) {
+            return respond(&mut stream, 404, "text/plain", b"not found");
+        }
+        if let Some(group) = path
+            .strip_prefix("/lancast/playlist/")
+            .and_then(|name| name.strip_suffix(".m3u"))
+        {
+            let Some(playlist) = station.media_playlist(group) else {
+                return respond(&mut stream, 404, "text/plain", b"not found");
+            };
+            return match method {
+                "GET" => respond(&mut stream, 200, "audio/x-mpegurl", playlist.as_bytes()),
+                "HEAD" => {
+                    respond_headers(&mut stream, 200, "audio/x-mpegurl", playlist.len(), true)
+                }
+                _ => respond(&mut stream, 405, "text/plain", b"method not allowed"),
+            };
+        }
+        if !path.starts_with("/lancast/media/") {
+            return respond(&mut stream, 404, "text/plain", b"not found");
+        }
+    }
     if let Some((route, query)) = path
         .strip_prefix("/lancast/")
         .map(|rest| rest.split_once('?').unwrap_or((rest, "")))
@@ -224,6 +263,11 @@ fn handle(
                 .filter_map(|line| line.split_once(':'))
                 .find(|(name, _)| name.eq_ignore_ascii_case("range"))
                 .map(|(_, value)| value.trim());
+            let id = if media_only {
+                id.split_once('.').map_or(id, |(id, _)| id)
+            } else {
+                id
+            };
             return station.serve(stream, id, method, range);
         }
         return respond(&mut stream, 404, "text/plain", b"not found");

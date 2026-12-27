@@ -61,3 +61,9 @@ As the QNAP administrator, back up `/etc/config/crontab`, then add the following
 ```
 
 After restarting the NAS during a program handoff, check that the boot ID changed and that `blobd.log` shows the watchdog starting Relay without an SSH launch. Verify the live queue at port 47871, `GET /lancast/forecast` on the Relay HTTP port, and a playing station announcement on UDP 47870. If the watchdog must be removed, delete just its cron line and reload persistent cron using the same QNAP procedure.
+
+## Private media for one scheduled player
+
+A device that runs its own schedule can use a second Relay edge listener with `--lancast-media-only`. Bind a different LAN port and configure `media_receivers` with the approved device’s reserved private IPv4 address. This mode serves only declared media and M3U lists at `/lancast/playlist/<group>.m3u`. It opens no broadcast socket or LANcast control endpoint. The device needs valid local paths for the assigned catalog entries. Keep media paths, device reservations, and config on the NAS.
+
+On QNAP, install `tools/keep-relay-media.sh` and create an executable `bin/keep-relay-private-media` under the hub. The executable invokes the script with the media directory and private bind address. The existing Relay watchdog calls this hook as the service user, using an independent PID and lock. The directory holds the private listener binary, `media.json`, and an empty static root. The watchdog works alongside the existing station.

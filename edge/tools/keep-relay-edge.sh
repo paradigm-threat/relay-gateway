@@ -9,6 +9,10 @@ if [ "$(id -u)" -eq 0 ]; then
 fi
 
 hub="${CLEVOS_HUB_ROOT:-$HOME/clevos-hub}"
+# An opted-in private media listener uses its own port and PID.
+if [ -x "$hub/bin/keep-relay-private-media" ]; then
+    "$hub/bin/keep-relay-private-media" || echo 'Private Relay media watchdog failed.' >&2
+fi
 exe="$hub/bin/clevos-blobd"
 state="$hub/state"
 pidfile="$state/blobd.pid"

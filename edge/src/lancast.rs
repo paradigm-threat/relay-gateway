@@ -26,6 +26,8 @@ struct Config {
     song_controllers: Vec<IpAddr>,
     #[serde(default)]
     schedule_controllers: Vec<IpAddr>,
+    #[serde(default)]
+    media_receivers: Vec<IpAddr>,
 }
 
 #[derive(Deserialize)]
@@ -51,6 +53,7 @@ fn valid_id(id: &str) -> bool {
 fn media_type(path: &Path) -> Option<(&'static str, &'static str)> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "mp4" | "m4v" => Some(("video/mp4", "movie")),
+        "webm" => Some(("video/webm", "movie")),
         "mp3" => Some(("audio/mpeg", "track")),
         "flac" => Some(("audio/flac", "track")),
         "ogg" => Some(("audio/ogg", "track")),
@@ -231,7 +234,11 @@ impl Station {
         {
             return Err(invalid("Set a local fallback playlist"));
         }
-        for controllers in [&config.song_controllers, &config.schedule_controllers] {
+        for controllers in [
+            &config.song_controllers,
+            &config.schedule_controllers,
+            &config.media_receivers,
+        ] {
             if controllers.len() > 32
                 || controllers
                     .iter()
@@ -253,6 +260,7 @@ impl Station {
                 || item.title.is_empty()
                 || item.title.len() > 300
                 || !(1..=86_400_000).contains(&item.duration_ms)
+                    && !(item.duration_ms == 0 && !config.media_receivers.is_empty())
                 || media_type(&item.path).is_none()
                 || !item
                     .path
@@ -351,6 +359,43 @@ impl Station {
             .name("relay-lancast".into())
             .spawn(move || station.run(http, link, receiver, requests, guide))?;
         Ok(())
+    }
+
+    pub fn has_media_audience(&self) -> bool {
+        !self.config.media_receivers.is_empty()
+    }
+
+    pub fn media_allowed(&self, peer: IpAddr) -> bool {
+        sync::is_lan_addr(peer)
+            && (!self.has_media_audience() || self.config.media_receivers.contains(&peer))
+    }
+
+    pub fn media_playlist(&self, group: &str) -> Option<String> {
+        let rows = self.config.playlists.get(group)?;
+        let mut playlist = String::from("#EXTM3U\n");
+        let mut any = false;
+        for row in rows {
+            let Some(path) = self.path(&row.path) else {
+                continue;
+            };
+            let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+                continue;
+            };
+            let title = row.title.replace(['\r', '\n'], " ");
+            playlist.push_str(&format!(
+                "#EXTINF:{},{}\n/lancast/media/{}.{}\n",
+                if row.duration_ms > 0 {
+                    (row.duration_ms + 999) / 1000
+                } else {
+                    -1
+                },
+                title,
+                row.id,
+                ext
+            ));
+            any = true;
+        }
+        any.then_some(playlist)
     }
 
     pub fn control_allowed(&self, peer: IpAddr) -> bool {
@@ -931,7 +976,7 @@ impl Station {
         if !matches!(method, "GET" | "HEAD") {
             return reply(&mut out, "405 Method Not Allowed", "");
         }
-        if !sync::is_lan_addr(out.peer_addr()?.ip()) {
+        if !self.media_allowed(out.peer_addr()?.ip()) {
             return reply(&mut out, "404 Not Found", "");
         }
         let Some(path) = self.files.get(id).and_then(|path| self.path(path)) else {
@@ -1323,6 +1368,27 @@ mod tests {
     }
 
     #[test]
+    fn private_media_playlists_are_scoped_and_hide_file_paths() {
+        let (fixture, _) = guide_fixture(&calendar_date(clock(wall_ms()).0), 600_000);
+        let path = fixture.0.join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        config["media_receivers"] = serde_json::json!(["10.0.0.50"]);
+        config["playlists"]["fallback"][0]["duration_ms"] = 0.into();
+        fs::write(&path, config.to_string()).unwrap();
+        let station = Station::load(&path).unwrap();
+        assert!(station.media_allowed("10.0.0.50".parse().unwrap()));
+        assert!(!station.media_allowed("10.0.0.51".parse().unwrap()));
+        assert!(!station.media_allowed("127.0.0.1".parse().unwrap()));
+        assert_eq!(
+            station.media_playlist("fallback").as_deref(),
+            Some("#EXTM3U\n#EXTINF:-1,fallback\n/lancast/media/fallback.mp3\n")
+        );
+        fs::remove_file(fixture.0.join("fallback.mp3")).unwrap();
+        assert!(station.media_playlist("fallback").is_none());
+    }
+
+    #[test]
     fn guide_projects_overnight_movies_and_replay_from_the_same_station() {
         // Choose a date relative to the test clock, several days from today's transitions.
         let day = clock(wall_ms()).0 + 3;
@@ -1383,7 +1449,7 @@ mod tests {
             )
             .unwrap();
             let (stream, _) = listener.accept().unwrap();
-            crate::handle(stream, &fixture.0, Some(&station)).unwrap();
+            crate::handle(stream, &fixture.0, Some(&station), false).unwrap();
             let mut reply = String::new();
             client.read_to_string(&mut reply).unwrap();
             reply
@@ -1539,6 +1605,7 @@ mod tests {
                 calendar: BTreeMap::new(),
                 song_controllers: Vec::new(),
                 schedule_controllers: Vec::new(),
+                media_receivers: Vec::new(),
             },
             schedule: schedule::parse_day_schedule(
                 r#"<ct-schedule at="18:00" action="once"><ct-playlist src="local:year-catalog"></ct-playlist><ct-playlist src="local:ambient"></ct-playlist></ct-schedule>
