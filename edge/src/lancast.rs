@@ -22,6 +22,10 @@ struct Config {
     playlists: BTreeMap<String, Vec<Media>>,
     #[serde(default)]
     calendar: BTreeMap<String, Vec<Media>>,
+    // Optional on-air calendar for overflow dates. Replay still uses calendar.
+    #[serde(default)]
+    scheduled_calendar: BTreeMap<String, Vec<Media>>,
+    scheduled_calendar_from: Option<String>,
     #[serde(default)]
     song_controllers: Vec<IpAddr>,
     #[serde(default)]
@@ -259,11 +263,36 @@ impl Station {
                 ));
             }
         }
+        if !config.scheduled_calendar.is_empty()
+            && config
+                .scheduled_calendar_from
+                .as_deref()
+                .is_none_or(|date| {
+                    date.len() != 10
+                        || date.get(4..5) != Some("-")
+                        || !date
+                            .get(..4)
+                            .is_some_and(|year| year.bytes().all(|byte| byte.is_ascii_digit()))
+                        || !date.get(5..).is_some_and(crate::valid_month_day)
+                })
+        {
+            return Err(invalid(
+                "A scheduled calendar requires a YYYY-MM-DD start date",
+            ));
+        }
+        if config
+            .scheduled_calendar
+            .keys()
+            .any(|key| !crate::valid_month_day(key))
+        {
+            return Err(invalid("Scheduled calendar keys must be MM-DD"));
+        }
         let mut files = BTreeMap::new();
         for item in config
             .playlists
             .values()
             .chain(config.calendar.values())
+            .chain(config.scheduled_calendar.values())
             .flatten()
         {
             if !valid_id(&item.id)
@@ -287,8 +316,10 @@ impl Station {
             .playlists
             .values()
             .chain(config.calendar.values())
+            .chain(config.scheduled_calendar.values())
             .any(|rows| rows.len() > 512)
             || config.calendar.len() > 366
+            || config.scheduled_calendar.len() > 366
         {
             return Err(invalid("LANcast playlists may contain up to 512 entries"));
         }
@@ -444,7 +475,12 @@ impl Station {
             }
             None
         };
-        let program = self.program_for_date(slot, resolved_date.unwrap_or(""), day);
+        let program = self.program_for_date(
+            slot,
+            resolved_date.unwrap_or(""),
+            day,
+            &self.config.calendar,
+        );
         let (tracks, title) = if slot.action == "once" {
             (program.intro, program.title)
         } else {
@@ -482,7 +518,18 @@ impl Station {
     }
 
     fn program(&self, slot: &schedule::ScheduleBlock, day: i64) -> Program {
-        let mut program = self.program_for_date(slot, &calendar_date(day), day);
+        let date = calendar_date(day);
+        let alternate_active = self
+            .config
+            .scheduled_calendar_from
+            .as_deref()
+            .is_some_and(|start| civil_date(day, true).as_str() >= start);
+        let calendar = if alternate_active && self.config.scheduled_calendar.contains_key(&date) {
+            &self.config.scheduled_calendar
+        } else {
+            &self.config.calendar
+        };
+        let mut program = self.program_for_date(slot, &date, day, calendar);
         if let Some(mut remaining) = once_budget(slot) {
             program.intro.retain(|track| {
                 if track.dur > remaining {
@@ -495,14 +542,20 @@ impl Station {
         program
     }
 
-    fn program_for_date(&self, slot: &schedule::ScheduleBlock, date: &str, day: i64) -> Program {
+    fn program_for_date(
+        &self,
+        slot: &schedule::ScheduleBlock,
+        date: &str,
+        day: i64,
+        calendar: &BTreeMap<String, Vec<Media>>,
+    ) -> Program {
         let mut choices = slot
             .playlists
             .iter()
             .map(|list| {
                 let id = list.src.strip_prefix("local:").unwrap_or_default();
                 let entries = if id == "year-catalog" {
-                    self.config.calendar.get(date)
+                    calendar.get(date)
                 } else {
                     self.config.playlists.get(id)
                 };
@@ -1409,6 +1462,40 @@ mod tests {
     }
 
     #[test]
+    fn scheduled_calendar_keeps_past_and_manual_lineups_after_activation() {
+        let before = clock(wall_ms()).0;
+        let after = before + 1;
+        let before_key = calendar_date(before);
+        let after_key = calendar_date(after);
+        let (fixture, _) = guide_fixture(&before_key, 120_000);
+        let path = fixture.0.join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let original = config["calendar"][&before_key].clone();
+        config["calendar"][&after_key] = original.clone();
+        config["scheduled_calendar_from"] = civil_date(after, true).into();
+        config["scheduled_calendar"][&before_key] = serde_json::json!([]);
+        config["scheduled_calendar"][&after_key] = serde_json::json!([]);
+        fs::write(&path, config.to_string()).unwrap();
+        let station = Station::load(&path).unwrap();
+        let movie_slot = &station.schedule[1];
+        assert_eq!(
+            movie_titles(&station.program(movie_slot, before).intro),
+            ["ready"]
+        );
+        assert!(station.program(movie_slot, after).intro.is_empty());
+        assert_eq!(
+            movie_titles(
+                &station
+                    .replay(1080, Some(&after_key), after)
+                    .unwrap()
+                    .tracks
+            ),
+            ["ready"]
+        );
+    }
+
+    #[test]
     fn guide_projects_overnight_movies_and_replay_from_the_same_station() {
         // Choose a date relative to the test clock, several days from today's transitions.
         let day = clock(wall_ms()).0 + 3;
@@ -1623,6 +1710,8 @@ mod tests {
                 fallback: String::new(),
                 playlists: BTreeMap::new(),
                 calendar: BTreeMap::new(),
+                scheduled_calendar: BTreeMap::new(),
+                scheduled_calendar_from: None,
                 song_controllers: Vec::new(),
                 schedule_controllers: Vec::new(),
             },

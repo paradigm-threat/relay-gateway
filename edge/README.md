@@ -61,3 +61,7 @@ As the QNAP administrator, back up `/etc/config/crontab`, then add the following
 ```
 
 After restarting the NAS during a program handoff, check that the boot ID changed and that `blobd.log` shows the watchdog starting Relay without an SSH launch. Verify the live queue at port 47871, `GET /lancast/forecast` on the Relay HTTP port, and a playing station announcement on UDP 47870. If the watchdog must be removed, delete just its cron line and reload persistent cron using the same QNAP procedure.
+
+## Move movie overflow to nearby dates
+
+Run `tools/pack-movie-calendar.py` with the current config, a separate output path, and `--from-date YYYY-MM-DD`. The default movie window is five hours. The tool keeps titles that fit on their catalog dates, then tries nearby dates in order of distance, preferring the next day on a tie. It fails if a title is too long or cannot be placed within the search window. The original calendar still supplies manual replays. Choose an activation date after any already-aired source or destination dates to avoid automatic repeats during rollout.
