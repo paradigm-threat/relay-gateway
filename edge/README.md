@@ -38,6 +38,12 @@ Schedule Control is opt-in via a separate `schedule_controllers` list of private
 Before switching a node, run the new edge binary on a spare HTTP port with an isolated fixture. Check the UDP clock, queue, media types, ranges, and music-to-movie transition. Restart the existing edge service with the new build and confirm its tip HTTP paths and LANcast endpoints. Keep the last working binary and configuration next to the deployment for rollback.
 
 
+## Program guide
+
+Receivers discover the read-only guide through `guide_port` and `guide_revision` in the station announcement. Older receivers can ignore both fields. Use `GET /lancast/forecast` directly on the Relay HTTP port from the LAN. Its version 1 response contains the station identity, forecast revision, generation time, and programs intersecting the next 24 elapsed hours. Program boundaries carry epoch milliseconds, station-local dates, and UTC offsets. The station zone is included when available from the host. Only movie titles and program labels are included.
+
+Relay uses the live scheduler’s current media and once-playlist cutoff rules. A replay contributes its remaining duration at the current playhead and the next live program at the time the replay ends. A seek within a regular scheduled program keeps its wall-clock handoff. The forecast is refreshed at least every 15 seconds and when playback changes the schedule. Guide access does not grant Schedule Control. Expose this endpoint directly on the LAN and keep it off public proxies.
+
 ## Verify the evening program offline
 
 Run `clevos-blobd --lancast-config FILE --lancast-preview 17:00 --lancast-preview 18:00 --lancast-preview 23:00` to check what the current calendar date would play at each time. This command does not open server sockets. Build the config calendar from the NAS’s existing recommended movie metadata using `tools/build-evening-catalog.py`. It verifies local H.264/AAC MP4 copies and records durations without transcoding. An administrator can supply an explicit local alias when the catalog points to a different copy.

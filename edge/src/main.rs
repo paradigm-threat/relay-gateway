@@ -106,7 +106,7 @@ fn handle(
         .strip_prefix("/lancast/")
         .map(|rest| rest.split_once('?').unwrap_or((rest, "")))
     {
-        if matches!(route, "programs" | "control") {
+        if matches!(route, "forecast" | "programs" | "control") {
             let Some(station) = station else {
                 return respond(&mut stream, 404, "text/plain", b"not found");
             };
@@ -115,6 +115,17 @@ fn handle(
                 return respond(&mut stream, 404, "text/plain", b"not found");
             }
             match (method, route) {
+                ("GET", "forecast") if query.is_empty() => {
+                    let Some(guide) = station.forecast() else {
+                        return respond(&mut stream, 503, "text/plain", b"guide unavailable");
+                    };
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: null\r\nConnection: close\r\n\r\n",
+                        guide.len(),
+                    )?;
+                    return stream.write_all(guide.as_bytes());
+                }
                 ("GET", "programs") => {
                     let date = if query.is_empty() {
                         None

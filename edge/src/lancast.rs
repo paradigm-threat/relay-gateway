@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ct_music_core::{lan, schedule, sync};
 use ct_music_lan::{mono_ms, CastHub, Event, Link, Server};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 struct Config {
@@ -106,12 +106,80 @@ struct Replay {
     duration: i64,
 }
 
+const DAY_MS: i64 = 86_400_000;
+
+#[derive(Serialize, PartialEq)]
+struct GuideRow {
+    title: String,
+    starts_at_ms: i64,
+    ends_at_ms: Option<i64>,
+    local_date: String,
+    end_local_date: Option<String>,
+    start_offset_minutes: i64,
+    end_offset_minutes: Option<i64>,
+    on_now: bool,
+    estimated_start: bool,
+    estimated_end: bool,
+    delay: Option<&'static str>,
+    movies: Vec<String>,
+    replay: bool,
+}
+
+impl GuideRow {
+    fn new(title: &str, start: i64, movies: Vec<String>, finite: bool) -> Self {
+        let (day, _) = clock(start);
+        Self {
+            title: title.into(),
+            starts_at_ms: start,
+            ends_at_ms: None,
+            local_date: civil_date(day, true),
+            end_local_date: None,
+            start_offset_minutes: utc_offset_minutes(start),
+            end_offset_minutes: None,
+            on_now: false,
+            estimated_start: false,
+            estimated_end: finite,
+            delay: None,
+            movies,
+            replay: false,
+        }
+    }
+
+    fn finish(&mut self, end: i64) {
+        self.ends_at_ms = Some(end);
+        self.end_local_date = Some(civil_date(clock(end).0, true));
+        self.end_offset_minutes = Some(utc_offset_minutes(end));
+    }
+
+    fn delayed(&mut self, reason: &'static str) {
+        self.estimated_start = true;
+        self.delay = Some(reason);
+    }
+}
+
+#[derive(Default)]
+struct Guide {
+    generated_at_ms: i64,
+    revision: i64,
+    programs: Vec<GuideRow>,
+}
+
+fn movie_titles(tracks: &[lan::QueueTrack]) -> Vec<String> {
+    tracks
+        .iter()
+        .filter(|track| track.content_kind == "movie")
+        .map(|track| track.title.clone())
+        .collect()
+}
+
 pub struct Station {
     config: Config,
     schedule: Vec<schedule::ScheduleBlock>,
     files: BTreeMap<String, PathBuf>,
     streams: Mutex<usize>,
     control: Mutex<Option<SyncSender<Control>>>,
+    guide: Mutex<Guide>,
+    time_zone: Option<String>,
 }
 
 impl Station {
@@ -208,6 +276,11 @@ impl Station {
             files,
             streams: Mutex::new(0),
             control: Mutex::new(None),
+            guide: Mutex::new(Guide::default()),
+            time_zone: std::env::var("TZ").ok().or_else(|| {
+                let path = fs::read_link("/etc/localtime").ok()?;
+                Some(path.to_str()?.split_once("zoneinfo/")?.1.into())
+            }),
         }))
     }
 
@@ -499,6 +572,107 @@ impl Station {
         (index, slot_day, now - start)
     }
 
+    pub fn forecast(&self) -> Option<String> {
+        let guide = self.guide.lock().unwrap();
+        let now = guide.generated_at_ms;
+        (now > 0 && (wall_ms() - now).abs() <= 60_000).then(|| {
+            serde_json::json!({
+                "version": 1,
+                "host": self.config.host,
+                "station": self.config.name,
+                "generated_at_ms": now,
+                "horizon_end_ms": now + DAY_MS,
+                "utc_offset_minutes": utc_offset_minutes(now),
+                "time_zone": self.time_zone,
+                "revision": guide.revision,
+                "programs": guide.programs,
+            })
+            .to_string()
+        })
+    }
+
+    fn project(
+        &self,
+        now: i64,
+        replay: Option<(&Replay, i64, i64)>,
+        cached: &mut BTreeMap<(i64, usize), Program>,
+    ) -> Vec<GuideRow> {
+        let horizon = now + DAY_MS;
+        let mut rows: Vec<GuideRow> = Vec::new();
+        // Walk wall-clock minutes (slot granularity) and exact finite-program
+        // completions. Resolving the station clock at each probe preserves DST jumps.
+        let mut time = now - DAY_MS;
+        let mut previous = None;
+        while time <= horizon + DAY_MS {
+            let (day, millis) = clock(time);
+            let (index, slot_day, elapsed) = self.timing(day, millis, cached);
+            let slot = &self.schedule[index];
+            let program = cached
+                .entry((slot_day, index))
+                .or_insert_with(|| self.program(slot, slot_day));
+            let (tracks, title, offset) = program.at(elapsed);
+            let finite = elapsed < program.intro_duration();
+            let key = (slot_day, index, finite);
+            if previous != Some(key) {
+                let previous_finite = rows.last().is_some_and(|row| row.estimated_end);
+                if let Some(row) = rows.last_mut() {
+                    row.finish(time);
+                }
+                if time >= horizon {
+                    break;
+                }
+                let start = if previous.is_none() {
+                    time - offset
+                } else {
+                    time
+                };
+                let mut row = GuideRow::new(
+                    title,
+                    start,
+                    if finite {
+                        movie_titles(tracks)
+                    } else {
+                        Vec::new()
+                    },
+                    finite,
+                );
+                let slot_start = slot_day * DAY_MS + i64::from(slot.minutes) * 60_000;
+                let civil = day * DAY_MS + millis;
+                if previous_finite && (civil > slot_start || slot.action == "once" && !finite) {
+                    row.delayed("movies");
+                }
+                rows.push(row);
+                previous = Some(key);
+            }
+            let next_minute = time + 60_000 - millis.rem_euclid(60_000);
+            time = if finite {
+                next_minute.min(time + program.intro_duration() - elapsed)
+            } else {
+                next_minute
+            };
+        }
+
+        if let Some((program, start, end)) = replay.filter(|(_, _, end)| *end > now) {
+            rows.retain(|row| row.ends_at_ms.is_none_or(|finish| finish > end));
+            if let Some(next) = rows.first_mut().filter(|row| row.starts_at_ms < end) {
+                let (day, _) = clock(end);
+                next.starts_at_ms = end;
+                next.local_date = civil_date(day, true);
+                next.start_offset_minutes = utc_offset_minutes(end);
+                next.delayed("replay");
+            }
+            let mut row = GuideRow::new(&program.title, start, movie_titles(&program.tracks), true);
+            row.finish(end);
+            row.replay = true;
+            rows.insert(0, row);
+        }
+        rows.retain(|row| row.starts_at_ms < horizon && row.ends_at_ms.is_none_or(|end| end > now));
+        if let Some(active) = rows.first_mut() {
+            active.on_now = active.starts_at_ms <= now;
+        }
+        rows
+    }
+
     fn run(
         &self,
         http: Server,
@@ -506,22 +680,23 @@ impl Station {
         commands: Receiver<lan::Cmd>,
         requests: Receiver<Control>,
     ) {
-        let schedule_port = (!self.config.schedule_controllers.is_empty())
-            .then(|| {
-                self.config
-                    .media_origin
-                    .rsplit_once(':')?
-                    .1
-                    .parse::<u16>()
-                    .ok()
-            })
-            .flatten();
+        let guide_port =
+            self.config
+                .media_origin
+                .split_once("://")
+                .and_then(|(scheme, address)| match address.rsplit_once(':') {
+                    Some((_, port)) => port.parse::<u16>().ok().filter(|port| *port != 0),
+                    None => Some(if scheme == "https" { 443 } else { 80 }),
+                });
         let mut previous = None;
         let mut queue = lan::Queue::default();
         let mut checked = -30_000;
         let mut cached = BTreeMap::new();
         let mut override_at: Option<(i64, i64)> = None;
         let mut replay: Option<(Replay, i64, i64)> = None;
+        let mut replay_started = 0;
+        let mut last_guide_at = None;
+        let mut last_replay_anchor = None;
         let mut pending_publish: Option<SyncSender<u16>> = None;
         loop {
             let wall = wall_ms();
@@ -610,6 +785,7 @@ impl Station {
                                 503
                             } else if let Some(program) = program {
                                 eprintln!("LANcast replay receiver={peer} slot={slot} date={date:?} generation={}", queue.gen);
+                                replay_started = wall;
                                 replay = Some((program, mono_ms(), 0));
                                 previous = None;
                                 pending_publish = Some(reply);
@@ -666,17 +842,41 @@ impl Station {
                 state.started_at = wall - pos;
                 state.playing = true;
             }
-            if let Some(port) = schedule_port {
-                let mut message = state.to_value();
-                message["v"] = 2.into();
-                message["t"] = "state".into();
-                message["schedule_port"] = port.into();
-                message["relative_control"] = true.into();
-                message["relative_seek"] = true.into();
-                link.broadcast(&message.to_string());
-            } else {
-                link.broadcast(&state.to_json());
+            let anchor = replay.as_ref().map(|(_, at, point)| (*at, *point));
+            if last_guide_at.is_none_or(|at| tick - at >= 15_000)
+                || anchor != last_replay_anchor
+                || queue_changed
+            {
+                let playing = replay.as_ref().map(|(program, at, point)| {
+                    (
+                        program,
+                        replay_started,
+                        wall + program.duration - (point + tick - at),
+                    )
+                });
+                let programs = self.project(wall, playing, &mut cached);
+                let mut guide = self.guide.lock().unwrap();
+                if guide.programs != programs {
+                    guide.revision = wall.max(guide.revision + 1);
+                    guide.programs = programs;
+                }
+                guide.generated_at_ms = wall;
+                last_guide_at = Some(tick);
+                last_replay_anchor = anchor;
             }
+            let mut message = state.to_value();
+            message["v"] = 2.into();
+            message["t"] = "state".into();
+            if let Some(port) = guide_port {
+                message["guide_port"] = port.into();
+                message["guide_revision"] = self.guide.lock().unwrap().revision.into();
+                if !self.config.schedule_controllers.is_empty() {
+                    message["schedule_port"] = port.into();
+                    message["relative_control"] = true.into();
+                    message["relative_seek"] = true.into();
+                }
+            }
+            link.broadcast(&message.to_string());
             if let Some(reply) = pending_publish.take() {
                 let _ = reply.try_send(200);
             }
@@ -794,8 +994,12 @@ struct Program {
 }
 
 impl Program {
+    fn intro_duration(&self) -> i64 {
+        self.intro.iter().map(|track| track.dur).sum()
+    }
+
     fn at(&self, elapsed: i64) -> (&[lan::QueueTrack], &str, i64) {
-        let duration: i64 = self.intro.iter().map(|track| track.dur).sum();
+        let duration = self.intro_duration();
         if elapsed < duration {
             (&self.intro, &self.title, elapsed)
         } else {
@@ -855,13 +1059,31 @@ fn control_position(
     ))
 }
 
+fn utc_offset_minutes(epoch_ms: i64) -> i64 {
+    let (day, millis) = clock(epoch_ms);
+    (day * DAY_MS + millis - epoch_ms) / 60_000
+}
+
 fn calendar_date(day: i64) -> String {
+    civil_date(day, false)
+}
+
+fn civil_date(day: i64, include_year: bool) -> String {
     let seconds = (day * 86_400) as _;
     let mut date: libc::tm = unsafe { std::mem::zeroed() };
     if unsafe { libc::gmtime_r(&seconds, &mut date) }.is_null() {
         return String::new();
     }
-    format!("{:02}-{:02}", date.tm_mon + 1, date.tm_mday)
+    if include_year {
+        format!(
+            "{:04}-{:02}-{:02}",
+            date.tm_year + 1900,
+            date.tm_mon + 1,
+            date.tm_mday
+        )
+    } else {
+        format!("{:02}-{:02}", date.tm_mon + 1, date.tm_mday)
+    }
 }
 
 fn navigate_song(tracks: &[lan::QueueTrack], index: usize, cmd: lan::Cmd) -> Option<(usize, i64)> {
@@ -1028,33 +1250,155 @@ mod tests {
         assert_eq!(control.check(now + CONTROL_TIMEOUT, 12, false), Err(503));
     }
 
-    #[test]
-    fn replay_only_lists_complete_approved_calendar_days() {
-        let dir =
-            std::env::temp_dir().join(format!("relay-replay-{}-{}", std::process::id(), wall_ms()));
-        fs::create_dir(&dir).unwrap();
-        struct Fixture(PathBuf);
-        impl Drop for Fixture {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
-        let _fixture = Fixture(dir.clone());
+    }
+
+    fn guide_fixture(calendar_date: &str, duration: i64) -> (Fixture, Arc<Station>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static FIXTURES: AtomicUsize = AtomicUsize::new(0);
+        let id = FIXTURES.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "relay-guide-{}-{}-{id}",
+            std::process::id(),
+            wall_ms()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let fixture = Fixture(dir.clone());
         fs::write(dir.join("ready.mp4"), []).unwrap();
         fs::write(dir.join("fallback.mp3"), []).unwrap();
         let schedule = dir.join("day.md");
-        fs::write(&schedule, r#"<ct-schedule at="18:00" action="once"><ct-playlist src="local:year-catalog">Movies</ct-playlist><ct-playlist src="local:fallback">Music</ct-playlist></ct-schedule>"#).unwrap();
-        let row = |id: &str, path: &str| serde_json::json!({ "id": id, "title": id, "path": path, "duration_ms": 20_000 });
+        fs::write(&schedule, r#"<ct-schedule at="10:00"><ct-playlist title="Morning" src="local:fallback"></ct-playlist></ct-schedule><ct-schedule at="18:00" action="once"><ct-playlist title="Movies" src="local:year-catalog"></ct-playlist><ct-playlist title="Music" src="local:fallback"></ct-playlist></ct-schedule><ct-schedule at="23:00"><ct-playlist title="Sleep" src="local:fallback"></ct-playlist></ct-schedule>"#).unwrap();
+        let row = |id: &str, path: &str| serde_json::json!({ "id": id, "title": id, "path": path, "duration_ms": duration });
         let ready = row("ready", "ready.mp4");
         let config = dir.join("config.json");
         fs::write(&config, serde_json::json!({
             "schedule": schedule, "media_root": dir, "media_origin": "http://10.0.0.1:8088",
             "host": "test", "name": "Test", "fallback": "fallback",
             "playlists": {"fallback": [row("fallback", "fallback.mp3")]},
-            "calendar": {"12-22": [], "12-23": [ready.clone(), row("missing", "missing.mp4")], "12-24": [ready]},
+            "calendar": {"12-22": [], "12-23": [ready.clone(), row("missing", "missing.mp4")], (calendar_date): [ready]},
             "song_controllers": ["10.0.0.2"], "schedule_controllers": ["10.0.0.3"]
         }).to_string()).unwrap();
-        let station = Station::load(&config).unwrap();
+        (fixture, Station::load(&config).unwrap())
+    }
+
+    #[test]
+    fn guide_projects_overnight_movies_and_replay_from_the_same_station() {
+        // Choose a date relative to the test clock, several days from today's transitions.
+        let day = clock(wall_ms()).0 + 3;
+        let civil_start = day * DAY_MS + 18 * 3_600_000;
+        let start = civil_start - 60_000 * utc_offset_minutes(civil_start);
+        let duration = 7 * 3_600_000 + 12_345;
+        let (fixture, station) = guide_fixture(&calendar_date(day), duration);
+        let mut cache = BTreeMap::new();
+        let guide = station.project(start, None, &mut cache);
+        let movies = &guide[0];
+        assert_eq!(movies.title, "Movies");
+        assert_eq!(movies.movies, ["ready"]);
+        assert_eq!(movies.starts_at_ms, start);
+        let end = start + duration;
+        assert_eq!(movies.ends_at_ms, Some(end));
+        assert_ne!(movies.end_local_date.as_ref(), Some(&movies.local_date));
+        assert_eq!(guide[1].title, "Sleep");
+        assert_eq!(guide[1].starts_at_ms, end);
+        assert_eq!(guide[1].delay, Some("movies"));
+
+        let replay = station
+            .replay(1080, Some(&calendar_date(day)), day)
+            .unwrap();
+        let short_end = start + 30_001;
+        let interrupted = station.project(start, Some((&replay, start, short_end)), &mut cache);
+        assert!(interrupted[0].replay && interrupted[0].on_now);
+        assert_eq!(interrupted[0].ends_at_ms, Some(short_end));
+        assert_eq!(interrupted[1].starts_at_ms, short_end);
+        assert_eq!(interrupted[1].title, "Movies");
+        assert_eq!(interrupted[1].delay, Some("replay"));
+
+        fs::remove_file(fixture.0.join("ready.mp4")).unwrap();
+        cache.clear();
+        let guide = station.project(start, None, &mut cache);
+        assert_eq!(guide[0].title, "Music");
+        assert!(guide.iter().all(|row| row.movies.is_empty()));
+        assert_eq!(guide[1].title, "Sleep");
+        assert_eq!(guide[1].delay, None);
+    }
+
+    #[test]
+    fn guide_http_route_is_read_only_and_discloses_no_media_paths() {
+        let now = wall_ms();
+        let (fixture, station) = guide_fixture(&calendar_date(clock(now).0), 600_000);
+        let programs = station.project(now, None, &mut BTreeMap::new());
+        *station.guide.lock().unwrap() = Guide {
+            generated_at_ms: now,
+            revision: 3,
+            programs,
+        };
+        let request = |method: &str, path: &str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            write!(
+                client,
+                "{method} {path} HTTP/1.1\r\nHost: {}\r\nOrigin: null\r\n\r\n",
+                listener.local_addr().unwrap()
+            )
+            .unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            crate::handle(stream, &fixture.0, Some(&station)).unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            reply
+        };
+        let reply = request("GET", "/lancast/forecast");
+        let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200"));
+        assert!(headers.contains("Cache-Control: no-store"));
+        assert!(headers.contains("Access-Control-Allow-Origin: null"));
+        let data: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(data["horizon_end_ms"], now + DAY_MS);
+        assert_eq!(data["revision"], 3);
+        assert!(!body.contains("ready.mp4") && !body.contains("media_origin"));
+        assert!(request("POST", "/lancast/forecast").starts_with("HTTP/1.1 405"));
+        assert!(request("POST", "/lancast/control").starts_with("HTTP/1.1 403"));
+        station.guide.lock().unwrap().generated_at_ms -= 61_000;
+        assert!(request("GET", "/lancast/forecast").starts_with("HTTP/1.1 503"));
+    }
+
+    #[test]
+    fn guide_preserves_wall_time_through_the_next_dst_transition() {
+        let now = wall_ms();
+        let initial_offset = utc_offset_minutes(now);
+        let Some(after) = (1..=370)
+            .map(|day| now + day * DAY_MS)
+            .find(|&time| utc_offset_minutes(time) != initial_offset)
+        else {
+            return;
+        };
+        let transition = (after - DAY_MS..=after)
+            .step_by(60_000)
+            .find(|&time| utc_offset_minutes(time) != initial_offset)
+            .unwrap();
+        let start = transition - 8 * 3_600_000;
+        let (_fixture, station) = guide_fixture("", 60_000);
+        let programs = station.project(start, None, &mut BTreeMap::new());
+        let crossing = programs
+            .iter()
+            .find(|row| {
+                row.starts_at_ms < transition && row.ends_at_ms.is_some_and(|end| end > transition)
+            })
+            .unwrap();
+        assert_eq!(crossing.start_offset_minutes, initial_offset);
+        assert_eq!(
+            crossing.end_offset_minutes,
+            Some(utc_offset_minutes(transition))
+        );
+    }
+
+    #[test]
+    fn replay_only_lists_complete_approved_calendar_days() {
+        let (_fixture, station) = guide_fixture("12-24", 20_000);
         for date in ["12-22", "12-23"] {
             assert!(station.replay(1080, Some(date), 0).is_none());
         }
@@ -1166,6 +1510,11 @@ mod tests {
             files: BTreeMap::new(),
             streams: Mutex::new(0),
             control: Mutex::new(None),
+            guide: Mutex::new(Guide::default()),
+            time_zone: std::env::var("TZ").ok().or_else(|| {
+                let path = fs::read_link("/etc/localtime").ok()?;
+                Some(path.to_str()?.split_once("zoneinfo/")?.1.into())
+            }),
         };
         let hour = 3_600_000;
         let minute = 60_000;
