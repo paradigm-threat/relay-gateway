@@ -345,6 +345,23 @@ pub fn write_files_to_repo_as(
     message: &str,
     account: Option<&str>,
 ) -> Result<(String, String)> {
+    write_files_to_repo_at_tip(state, repo_name, branch, changes, message, account, None)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("playlist_revision_conflict")]
+pub(crate) struct RefAdvanced;
+
+/// Conditional writers preserve the exact parent against which they validated their request.
+pub(crate) fn write_files_to_repo_at_tip(
+    state: &AppState,
+    repo_name: &str,
+    branch: &str,
+    changes: &[FileChange],
+    message: &str,
+    account: Option<&str>,
+    expected_tip: Option<git2::Oid>,
+) -> Result<(String, String)> {
     if changes.is_empty() {
         anyhow::bail!("no changes to commit");
     }
@@ -362,6 +379,9 @@ pub fn write_files_to_repo_as(
         .find_reference(&refname)
         .map_err(|_| anyhow::anyhow!("branch {branch} not found; push .relay.yaml via git first"))?
         .peel_to_commit()?;
+    if expected_tip.is_some_and(|tip| tip != parent.id()) {
+        return Err(RefAdvanced.into());
+    }
     enforce_unsigned_http_allowed(
         &repo.path().to_path_buf(),
         branch,
@@ -404,12 +424,20 @@ pub fn write_files_to_repo_as(
         Err(e) => anyhow::bail!("pre-commit hook error: {}", e),
         Ok(true) => {}
     }
-    match repo.find_reference(&refname) {
-        Ok(mut r) => {
-            r.set_target(commit_oid, message)?;
-        }
-        Err(_) => {
-            repo.reference(&refname, commit_oid, true, message)?;
+    if let Some(tip) = expected_tip {
+        repo.reference_matching(&refname, commit_oid, true, tip, message)
+            .map_err(|error| match error.code() {
+                git2::ErrorCode::Modified | git2::ErrorCode::NotFound => anyhow::Error::new(RefAdvanced),
+                _ => error.into(),
+            })?;
+    } else {
+        match repo.find_reference(&refname) {
+            Ok(mut reference) => {
+                reference.set_target(commit_oid, message)?;
+            }
+            Err(_) => {
+                repo.reference(&refname, commit_oid, true, message)?;
+            }
         }
     }
     let _ = git::execute_repo_hook(&ctx, "post-receive");

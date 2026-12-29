@@ -7,7 +7,7 @@
 //! commit, so a client sends its whole batch at once.
 
 use crate::git::repo::read_file_from_repo;
-use crate::handlers::write::{write_files_to_repo_as, FileChange};
+use crate::handlers::write::{write_files_to_repo_as, write_files_to_repo_at_tip, FileChange, RefAdvanced};
 use crate::taste::{
     self, build_filter_context, iso_utc, list_feedback, list_playlists, normalize_op, now_secs, plan_update,
     read_profile, run_filter_rules, CommitLimiter, FilterOptions, TasteStore, TASTE_WRITE_LOCK,
@@ -325,6 +325,33 @@ pub fn taste_read(state: &AppState, repo: &str, branch: &str, op: &str, args: &V
     }
 }
 
+fn playlist_tip(store: &GitStore, user: &str, op: &str, args: &Value) -> Result<Option<git2::Oid>, ToolFailure> {
+    let Some(expected) = args.get("expected_revision") else { return Ok(None) };
+    if !matches!(op, "save_playlist" | "delete_playlist") {
+        return Err(other("expected_revision is only supported for playlist edits"));
+    }
+    let expected = expected.as_str()
+        .filter(|value| value.is_empty() || value.len() == 64
+            && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+        .ok_or_else(|| other("expected_revision must be a playlist revision or an empty string for creation"))?;
+    let slug = args.get("slug").and_then(Value::as_str).filter(|slug| taste::valid_key(slug, 64))
+        .ok_or_else(|| other("invalid playlist slug"))?;
+    let repo = git2::Repository::open_bare(&store.repo_full).map_err(|error| other(error.to_string()))?;
+    let tip = repo.refname_to_id(&format!("refs/heads/{}", store.branch)).map_err(|error| other(error.to_string()))?;
+    let tree = repo.find_commit(tip).and_then(|commit| commit.tree()).map_err(|error| other(error.to_string()))?;
+    let path = taste::playlist_path(user, slug);
+    let actual = match tree.get_path(std::path::Path::new(&path)) {
+        Ok(entry) => repo.find_blob(entry.id()).map(|blob| taste::playlist_revision(blob.content()))
+            .map_err(|error| other(error.to_string()))?,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => String::new(),
+        Err(error) => return Err(other(error.to_string())),
+    };
+    if expected != actual || (actual.is_empty() && op == "delete_playlist") {
+        return Err(ToolFailure::Other(RefAdvanced.into()));
+    }
+    Ok(Some(tip))
+}
+
 pub fn taste_write(state: &AppState, repo: &str, branch: &str, op: &str, args: &Value, caller: &McpCaller) -> ToolResult {
     require_write(caller)?;
     let update = normalize_op(op, args)?;
@@ -334,6 +361,7 @@ pub fn taste_write(state: &AppState, repo: &str, branch: &str, op: &str, args: &
     };
     let limiter = CommitLimiter::for_repos_root(&state.repo_path);
     let _guard = TASTE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let expected_tip = playlist_tip(&store, &caller.user, op, args)?;
     let now = now_secs();
     if let Err(retry_after_secs) = limiter.check(repo, &caller.user, now) {
         return Err(ToolFailure::RateLimited { retry_after_secs });
@@ -347,7 +375,9 @@ pub fn taste_write(state: &AppState, repo: &str, branch: &str, op: &str, args: &
             content: content.clone().map(String::into_bytes),
         })
         .collect();
-    let (commit, branch) = write_files_to_repo_as(state, repo, branch, &changes, &plan.message, caller.account.as_deref())?;
+    let (commit, branch) = write_files_to_repo_at_tip(
+        state, repo, branch, &changes, &plan.message, caller.account.as_deref(), expected_tip,
+    )?;
     limiter
         .record(repo, &caller.user, now)
         .map_err(|e| ToolFailure::Other(anyhow::anyhow!("commit {commit} written but limiter state failed: {e}")))?;
@@ -609,6 +639,45 @@ mod tests {
 
     fn authorized(user: &str) -> McpCaller {
         McpCaller { user: user.into(), authorized: true, bearer: "t".into(), ..McpCaller::anonymous() }
+    }
+
+    #[test]
+    #[serial]
+    fn playlist_revision_prevents_overwriting_a_newer_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = "clevos-music-taste";
+        init_repo(temp.path(), repo, &[(
+            ".relay.yaml".into(),
+            b"git:\n  branchRules:\n    default:\n      requireSigned: false\n      allowUnsigned: true\n".to_vec(),
+        )]);
+        let state = state_for(temp.path());
+        let caller = authorized("house");
+        let store = GitStore { repo_full: temp.path().join(format!("{repo}.git")), branch: "main".into() };
+        let create = json!({"slug":"fixture","name":"Fixture","tracks":["clevos-music:1","clevos-music:2"],"expected_revision":""});
+        assert!(taste_write(&state, repo, "main", "save_playlist", &create, &McpCaller::anonymous()).is_err());
+        let revision = playlist_tip(&store, "house", "save_playlist", &create).unwrap().unwrap();
+
+        let files = [FileChange {
+            path: taste::playlist_path("house", "fixture"),
+            content: Some(taste::Playlist { name: "Fixture".into(), tracks: vec!["clevos-music:1".into(), "clevos-music:2".into()], ..Default::default() }.to_yaml().into_bytes()),
+        }];
+        write_files_to_repo_at_tip(&state, repo, "main", &files, "Create test playlist", None, Some(revision)).unwrap();
+        assert!(matches!(playlist_tip(&store, "house", "save_playlist", &create),
+            Err(ToolFailure::Other(error)) if error.downcast_ref::<RefAdvanced>().is_some()));
+        let listed = list_playlists(&store, "house");
+        let old = listed["playlists"][0]["revision"].as_str().unwrap();
+        let reorder = json!({"slug":"fixture","name":"Fixture","tracks":["clevos-music:2","clevos-music:1"],"expected_revision":old});
+        let tip = playlist_tip(&store, &caller.user, "save_playlist", &reorder).unwrap().unwrap();
+        let edits = [FileChange {
+            path: taste::playlist_path("house", "fixture"),
+            content: Some(taste::Playlist { name: "Fixture".into(), tracks: vec!["clevos-music:2".into(), "clevos-music:1".into()], ..Default::default() }.to_yaml().into_bytes()),
+        }];
+        write_files_to_repo_at_tip(&state, repo, "main", &edits, "Reorder test playlist", None, Some(tip)).unwrap();
+        assert!(matches!(playlist_tip(&store, "house", "save_playlist", &reorder),
+            Err(ToolFailure::Other(error)) if error.downcast_ref::<RefAdvanced>().is_some()));
+        let stale_write = write_files_to_repo_at_tip(&state, repo, "main", &files, "Stale test edit", None, Some(tip));
+        assert!(stale_write.unwrap_err().downcast_ref::<RefAdvanced>().is_some());
+        assert_eq!(list_playlists(&store, "house")["playlists"][0]["tracks"], reorder["tracks"]);
     }
 
     #[test]
