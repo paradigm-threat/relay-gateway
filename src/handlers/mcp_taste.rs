@@ -806,6 +806,7 @@ mod tests {
             "reference":{"source_a4_hz":439.0,"final_a4_hz":437.8,
                 "reference_method":"requested","reference_support_samples":2,"reference_total_samples":3}
         });
+        request["chip_timing"] = json!({"source_sha256":source,"subsong":0,"end_ms":90_000,"fade_ms":3_000});
         assert_eq!(song::call(&state, song::UPDATE, &request, &anonymous).unwrap_err().to_string(), "authorization_required");
         let mut caller = McpCaller::anonymous();
         let grant = |scope: &str| GatewayGrant {
@@ -820,6 +821,7 @@ mod tests {
         assert_eq!(result["tuning"], request["tuning"]);
         let read = song::call(&state, song::READ, &json!({"key":"fixture","track_id":1}), &anonymous).unwrap();
         assert_eq!(read["tuning"], request["tuning"]);
+        assert_eq!(read["chip_timing"], request["chip_timing"]);
         assert_eq!(read["revision"], result["revision"]);
         assert_ne!(result["revision"], before["revision"]);
         assert_eq!(song::call(&state, song::UPDATE, &request, &caller).unwrap_err().to_string(), "song_revision_conflict");

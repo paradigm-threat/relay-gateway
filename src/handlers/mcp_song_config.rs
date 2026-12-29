@@ -34,6 +34,15 @@ pub fn schema(write: bool) -> Value {
             "album_artist":{"type":"string","maxLength":300},
             "genres":{"type":"array","maxItems":20,"items":{"type":"string","maxLength":80}}
         }});
+        schema["properties"]["chip_timing"] = json!({"type":["object","null"],
+            "description":"Exact chip source, zero-based subsong, and stop or fade override in milliseconds.",
+            "additionalProperties":false,"required":["source_sha256","subsong"],
+            "properties":{
+                "source_sha256":{"type":"string","pattern":"^[a-f0-9]{64}$"},
+                "subsong":{"type":"integer","minimum":0,"maximum":255},
+                "end_ms":{"type":"integer","minimum":1,"maximum":600000},
+                "fade_ms":{"type":"integer","minimum":0,"maximum":600000}
+            }});
         schema["properties"]["tuning"] = json!({"type":["object","null"],"description":"Validated SPC analyzer patch bundle, or null to remove it."});
     }
     schema
@@ -50,6 +59,8 @@ struct Request {
     metadata: serde_json::Map<String, Value>,
     #[serde(default)]
     tuning: Value,
+    #[serde(default)]
+    chip_timing: Value,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -158,6 +169,40 @@ fn validate_tuning(tuning: &Value, source_digest: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_chip_timing(timing: &Value, doc: &serde_yaml::Mapping) -> Result<()> {
+    let fields = timing.as_object().context("Invalid chip timing override")?;
+    if fields.keys().any(|field| !["source_sha256", "subsong", "end_ms", "fade_ms"].contains(&field.as_str())) {
+        bail!("Unknown chip timing field");
+    }
+    let source = doc.get("content_sha256").or_else(|| doc.get("sha256"))
+        .and_then(serde_yaml::Value::as_str).unwrap_or("");
+    if !hex(source) || timing.get("source_sha256").and_then(Value::as_str) != Some(source) {
+        bail!("Timing must match the catalog source");
+    }
+    let url = ["url", "path", "source"].iter().filter_map(|key| doc.get(*key)?.as_str()).find(|value| {
+        value.split(['?', '#']).next().and_then(|path| path.rsplit_once('.'))
+            .is_some_and(|(_, ext)| ["spc", "nsf", "nsfe", "vgm", "vgz", "gbs", "gym", "hes", "kss", "sap", "ay", "sid"]
+                .iter().any(|format| ext.eq_ignore_ascii_case(format)))
+    }).context("Catalog song has no standalone chip file")?;
+    let selected = url.split_once('#')
+        .and_then(|(_, fragment)| fragment.split('&').find_map(|field| field.strip_prefix("track=")))
+        .map(|track| track.parse::<u64>().context("Invalid catalog chip subsong"))
+        .transpose()?.unwrap_or(0);
+    if selected > 255 || timing.get("subsong").and_then(Value::as_u64) != Some(selected) {
+        bail!("Timing must match the catalog subsong");
+    }
+    let number = |field, low| -> Result<Option<u64>> {
+        timing.get(field).map(|value| value.as_u64()
+            .filter(|&value| (low..=600_000).contains(&value)).context("Invalid chip timing duration")).transpose()
+    };
+    let end = number("end_ms", 1)?;
+    let fade = number("fade_ms", 0)?;
+    if (end.is_none() && fade.is_none()) || end.zip(fade).is_some_and(|(end, fade)| fade > end) {
+        bail!("The timing needs a stop or fade that fits before the end");
+    }
+    Ok(())
+}
+
 pub fn call(state: &AppState, op: &str, args: &Value, caller: &McpCaller) -> Result<Value> {
     let write = op == UPDATE;
     if write {
@@ -221,6 +266,14 @@ pub fn call(state: &AppState, op: &str, args: &Value, caller: &McpCaller) -> Res
                 doc.insert(serde_yaml::Value::String("song_tuning".into()), serde_yaml::to_value(input.tuning)?);
             }
         }
+        if args.get("chip_timing").is_some() {
+            if input.chip_timing.is_null() {
+                doc.remove("chip_timing");
+            } else {
+                validate_chip_timing(&input.chip_timing, &doc)?;
+                doc.insert(serde_yaml::Value::String("chip_timing".into()), serde_yaml::to_value(input.chip_timing)?);
+            }
+        }
         let before: serde_yaml::Mapping = serde_yaml::from_slice(blob.content())?;
         if before != doc {
             let bytes = serde_yaml::to_string(&doc)?.into_bytes();
@@ -237,13 +290,31 @@ pub fn call(state: &AppState, op: &str, args: &Value, caller: &McpCaller) -> Res
     }).collect();
     Ok(json!({
         "track_id": input.track_id, "revision": saved_revision, "metadata": metadata,
-        "tuning": doc.get("song_tuning"),
+        "tuning": doc.get("song_tuning"), "chip_timing": doc.get("chip_timing"),
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chip_timing_matches_exact_source_and_subsong() {
+        let source = "a".repeat(64);
+        let doc: serde_yaml::Mapping = serde_yaml::from_str(&format!(
+            "url: 'https://example.test/tune.nsf#track=2'\nsha256: {source}\n",
+        )).unwrap();
+        let mut timing = json!({"source_sha256":source,"subsong":2,"end_ms":90_000,"fade_ms":0});
+        assert!(validate_chip_timing(&timing, &doc).is_ok());
+        timing["subsong"] = json!(1);
+        assert!(validate_chip_timing(&timing, &doc).is_err());
+        timing["subsong"] = json!(2);
+        timing["source_sha256"] = json!("b".repeat(64));
+        assert!(validate_chip_timing(&timing, &doc).is_err());
+        timing["source_sha256"] = json!(source);
+        timing["fade_ms"] = json!(95_000);
+        assert!(validate_chip_timing(&timing, &doc).is_err());
+    }
 
     #[test]
     fn detects_wrong_source_and_duplicate_voice_slots() {
