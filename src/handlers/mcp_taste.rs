@@ -823,6 +823,18 @@ mod tests {
         assert_eq!(read["revision"], result["revision"]);
         assert_ne!(result["revision"], before["revision"]);
         assert_eq!(song::call(&state, song::UPDATE, &request, &caller).unwrap_err().to_string(), "song_revision_conflict");
+        let repo = Repository::open_bare(tmp.path().join(format!("{}.git", song::REPO))).unwrap();
+        let tip = repo.find_reference("refs/heads/main").unwrap().peel_to_commit().unwrap();
+        let change = FileChange {
+            path: "data/fixture/meta.yaml".into(),
+            content: Some(b"id: 1\ntitle: Stale edit\n".to_vec()),
+        };
+        let stale = crate::handlers::write::write_files_to_repo_at_tip(
+            &state, song::REPO, song::BRANCH, &[change], "stale update", caller.account.as_deref(),
+            Some(tip.parent_id(0).unwrap()),
+        ).unwrap_err();
+        assert!(stale.downcast_ref::<crate::handlers::write::RefAdvanced>().is_some());
+        assert_eq!(repo.refname_to_id("refs/heads/main").unwrap(), tip.id());
         assert_eq!(tip_file(tmp.path(), song::REPO, "data/fixture/fixture.spc").unwrap(), "fixture sentinel asset");
     }
 
