@@ -799,6 +799,11 @@ impl CommitLimiter {
 
 // ------------------------------------------------------------------ reads
 
+pub fn playlist_revision(text: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(text))
+}
+
 pub fn list_playlists(store: &dyn TasteStore, user: &str) -> Value {
     let dir = format!("data/users/{user}/playlists");
     let mut out = vec![];
@@ -806,8 +811,12 @@ pub fn list_playlists(store: &dyn TasteStore, user: &str) -> Value {
         let Some(slug) = name.strip_suffix(".yaml") else {
             continue;
         };
-        if let Some(pl) = store.read(&format!("{dir}/{name}")).and_then(|t| Playlist::parse(&t)) {
+        if let Some((text, playlist)) = store.read(&format!("{dir}/{name}"))
+            .and_then(|text| Playlist::parse(&text).map(|playlist| (text, playlist)))
+        {
+            let pl = playlist;
             out.push(json!({
+                "revision": playlist_revision(text.as_bytes()),
                 "slug": slug,
                 "name": pl.name,
                 "description": pl.description,
