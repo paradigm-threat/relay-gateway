@@ -2,6 +2,7 @@ pub mod accept;
 pub mod device_pair;
 pub mod mcp_music;
 pub mod mcp_music_import;
+mod mcp_song_config;
 pub mod file;
 pub mod general;
 pub mod head;

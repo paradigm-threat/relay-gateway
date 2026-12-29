@@ -54,6 +54,12 @@ impl GatewayGrant {
         if !self.active || self.repo != repo || self.branch != branch {
             return false;
         }
+        if self.scope == "music.song-config.write" {
+            return repo == super::mcp_song_config::REPO && branch == super::mcp_song_config::BRANCH
+                && handler == "music_song_config" && op == tool
+                && self.tools.iter().any(|allowed| allowed == tool)
+                && matches!(tool, super::mcp_song_config::READ | super::mcp_song_config::UPDATE);
+        }
         if self.scope == "music.import.write" {
             return repo == super::mcp_music_import::REPO && branch == super::mcp_music_import::BRANCH
                 && handler == "music_import" && op == tool && super::mcp_music_import::TOOLS.contains(&tool)
@@ -762,6 +768,62 @@ mod tests {
 
     fn authorized(user: &str) -> McpCaller {
         McpCaller { user: user.into(), authorized: true, bearer: "t".into(), ..McpCaller::anonymous() }
+    }
+
+    #[test]
+    #[serial]
+    fn song_config_publishes_once_and_rejects_stale_or_wrong_scope() {
+        use super::super::mcp_song_config as song;
+        let tmp = tempfile::tempdir().unwrap();
+        let permissions = tmp.path().join("permissions.json");
+        std::fs::write(&permissions, r#"{"schema":"relay.permissions.v1","users":{"fixture":{"grants":["fleet.manage"]}}}"#).unwrap();
+        let previous = std::env::var_os("RELAY_PERMISSIONS_PATH");
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if let Some(value) = &self.0 { std::env::set_var("RELAY_PERMISSIONS_PATH", value); }
+                else { std::env::remove_var("RELAY_PERMISSIONS_PATH"); }
+            }
+        }
+        let _restore = Restore(previous);
+        std::env::set_var("RELAY_PERMISSIONS_PATH", &permissions);
+        let source = "a".repeat(64);
+        init_repo(tmp.path(), song::REPO, &[
+            (".relay.yaml".into(), b"git:\n  branchRules:\n    default:\n      requireSigned: false\n      allowUnsigned: true\n".to_vec()),
+            ("data/fixture/meta.yaml".into(), format!("id: 1\ntitle: Fixture\npath: fixture.spc\ncontent_sha256: {source}\n").into_bytes()),
+            ("data/fixture/fixture.spc".into(), b"fixture sentinel asset".to_vec()),
+        ]);
+        let state = state_for(tmp.path());
+        let mut request = json!({"key":"fixture","track_id":1});
+        let anonymous = McpCaller::anonymous();
+        let before = song::call(&state, song::READ, &request, &anonymous).unwrap();
+        request["expected_revision"] = before["revision"].clone();
+        request["metadata"] = json!({"title":"Updated","genres":["Fixture"]});
+        let rule = json!({"version":1,"revision":1,"id":"fixture-voice","status":"draft","spc_sha256":source,
+            "brr_sha256":"b".repeat(64),"slot":2,"voice":8,"cents":-15,"evidence":"synthetic"});
+        request["tuning"] = json!({
+            "target_a4_hz":437.8,"source_sha256":source,"corrections":[rule],
+            "reference":{"source_a4_hz":439.0,"final_a4_hz":437.8,
+                "reference_method":"requested","reference_support_samples":2,"reference_total_samples":3}
+        });
+        assert_eq!(song::call(&state, song::UPDATE, &request, &anonymous).unwrap_err().to_string(), "authorization_required");
+        let mut caller = McpCaller::anonymous();
+        let grant = |scope: &str| GatewayGrant {
+            active: true, account: "fixture".into(), repo: song::REPO.into(), branch: song::BRANCH.into(),
+            tool: String::new(), tools: vec![song::READ.into(), song::UPDATE.into()], scope: scope.into(),
+        };
+        caller.apply_gateway_grant(song::REPO, grant("music.import.write"));
+        assert_eq!(song::call(&state, song::UPDATE, &request, &caller).unwrap_err().to_string(), "authorization_required");
+        caller.apply_gateway_grant(song::REPO, grant("music.song-config.write"));
+        let result = song::call(&state, song::UPDATE, &request, &caller).unwrap();
+        assert_eq!(result["metadata"]["title"], "Updated");
+        assert_eq!(result["tuning"], request["tuning"]);
+        let read = song::call(&state, song::READ, &json!({"key":"fixture","track_id":1}), &anonymous).unwrap();
+        assert_eq!(read["tuning"], request["tuning"]);
+        assert_eq!(read["revision"], result["revision"]);
+        assert_ne!(result["revision"], before["revision"]);
+        assert_eq!(song::call(&state, song::UPDATE, &request, &caller).unwrap_err().to_string(), "song_revision_conflict");
+        assert_eq!(tip_file(tmp.path(), song::REPO, "data/fixture/fixture.spc").unwrap(), "fixture sentinel asset");
     }
 
     #[test]

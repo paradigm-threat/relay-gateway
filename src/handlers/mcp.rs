@@ -153,14 +153,27 @@ pub struct McpToolDef {
 }
 
 fn load_manifest(repo_path: &std::path::PathBuf, branch: &str) -> McpManifest {
-    for candidate in ["mcp.yaml", "hooks/server/mcp.yaml"] {
-        if let Ok(bytes) = read_file_from_repo(repo_path, branch, candidate) {
-            if let Ok(m) = serde_yaml::from_slice::<McpManifest>(&bytes) {
-                return m;
-            }
+    let mut manifest = ["mcp.yaml", "hooks/server/mcp.yaml"].into_iter().find_map(|candidate| {
+        let bytes = read_file_from_repo(repo_path, branch, candidate).ok()?;
+        serde_yaml::from_slice::<McpManifest>(&bytes).ok()
+    }).unwrap_or_else(default_manifest);
+    if branch == super::mcp_song_config::BRANCH
+        && repo_path.file_name().and_then(|name| name.to_str()) == Some("clevos-music.git")
+    {
+        for (op, write, description) in [
+            (super::mcp_song_config::READ, false, "Read the current song metadata, tuning, and revision"),
+            (super::mcp_song_config::UPDATE, true, "Publish metadata or a validated SPC tuning for an existing song"),
+        ] {
+            manifest.tools.insert(op.into(), McpToolDef {
+                via: Some("music_song_config".into()),
+                op: Some(op.into()),
+                description: Some(description.into()),
+                input_schema: Some(super::mcp_song_config::schema(write)),
+                ..Default::default()
+            });
         }
     }
-    default_manifest()
+    manifest
 }
 
 fn default_manifest() -> McpManifest {
@@ -371,7 +384,7 @@ fn tools_list_payload(manifest: &McpManifest) -> Value {
                 schema_for_via(via)
             }
         });
-        let read_only = if via == "music_import" { matches!(name.as_str(), "music_import_sources" | "music_import_status") } else if via == "music_control" { mcp_music::read_only(def.op.as_deref().unwrap_or(name)) } else { !is_write_via(via) };
+        let read_only = if via == "music_song_config" { name == super::mcp_song_config::READ } else if via == "music_import" { matches!(name.as_str(), "music_import_sources" | "music_import_status") } else if via == "music_control" { mcp_music::read_only(def.op.as_deref().unwrap_or(name)) } else { !is_write_via(via) };
         let mut names = vec![name.clone()];
         names.extend(def.aliases.clone());
         for n in names {
@@ -531,6 +544,26 @@ fn call_tool(
         return json_tool_error(format!("unknown tool: {tool_name}"));
     };
     let via = def.via.as_deref().unwrap_or("query");
+
+    if via == "music_song_config" {
+        use super::mcp_song_config as song;
+        if repo_name != song::REPO || branch != song::BRANCH || !matches!(canonical, song::READ | song::UPDATE) {
+            return json_tool_error("Song configuration is unavailable for this repository");
+        }
+        return super::run_off_accept(|| match song::call(state, canonical, arguments, caller) {
+            Ok(data) => json_tool_result(data),
+            Err(error) if error.downcast_ref::<super::write::RefAdvanced>().is_some()
+                || error.to_string() == "song_revision_conflict" => json!({
+                    "isError":true, "structuredContent":{"error":"song_revision_conflict"},
+                    "content":[{"type":"text","text":"This song changed. Reload it before publishing."}]
+                }),
+            Err(error) if error.to_string() == "authorization_required" => json!({
+                "isError":true, "structuredContent":{"error":"authorization_required"},
+                "content":[{"type":"text","text":"Song publishing requires scoped passkey approval."}]
+            }),
+            Err(error) => json_tool_error(error.to_string()),
+        });
+    }
 
     if via == "music_import" {
         if !caller.gateway_grant.as_ref().is_some_and(|grant| grant.allows(repo_name, branch, canonical, via, canonical))
