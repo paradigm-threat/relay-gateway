@@ -1,0 +1,29 @@
+[workspace]
+
+[package]
+name = "clevos-blobd"
+version = "0.1.0"
+edition = "2021"
+description = "Light tip HTTP for NobiServ — serve a git working tree (gateway-slim stand-in)"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "clevos-blobd"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "z"
+strip = true
+
+[dependencies]
+ct-music-core = { git = "https://gitlab.com/clevertree/clevertree-components.git", rev = "e60de7ca096f5773f44b18f7fb027f9d9cf6abc8" }
+ct-music-lan = { git = "https://gitlab.com/clevertree/clevertree-components.git", rev = "e60de7ca096f5773f44b18f7fb027f9d9cf6abc8" }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rustls-pemfile = "2"
+ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }

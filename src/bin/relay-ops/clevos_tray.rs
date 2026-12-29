@@ -115,9 +115,9 @@ impl ClevosTray {
     fn default_target_raw(&self) -> String {
         let d = self.cache.get();
         if d.inbox_unread > 0 {
-            join_url(&self.shell_url, "/inbox/")
+            join_url(&self.shell_url, "/inbox/index.html")
         } else {
-            join_url(&self.shell_url, "/fleet/")
+            join_url(&self.shell_url, "/inbox/index.html?view=fleet")
         }
     }
 }
@@ -342,9 +342,12 @@ fn shell_deep_link(raw: &str, fullscreen: bool) -> String {
         return out;
     }
 
-    let (open_id, extra) = if path_trim.starts_with("/fleet") || path_trim.starts_with("/ops") {
-        ("fleet", String::new())
-    } else if path_trim.starts_with("/inbox") {
+    if path_trim.starts_with("/fleet") || path_trim.starts_with("/ops") {
+        let fs = if fullscreen { "&fs=1" } else { "" };
+        return format!("{origin}/inbox/index.html?view=fleet{fs}");
+    }
+
+    let (open_id, extra) = if path_trim.starts_with("/inbox") {
         (
             "inbox",
             query_param(&query, "box")
@@ -454,7 +457,43 @@ fn chrome_profile_dir() -> PathBuf {
     home.join(".local/share/clevos/chrome-app-profile")
 }
 
+fn inbox_view_from_url(raw: &str) -> Option<&'static str> {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("view=fleet")
+        || lower.contains("open=fleet")
+        || lower.contains("/fleet")
+        || lower.contains("/ops")
+    {
+        Some("fleet")
+    } else if lower.contains("open=inbox") || lower.contains("/inbox") {
+        Some("inbox")
+    } else {
+        None
+    }
+}
+
+fn launch_inbox(view: &str) -> bool {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut bins = Vec::new();
+    if let Some(home) = home {
+        bins.push(home.join(".local/bin/clevertree-inbox"));
+    }
+    bins.push(PathBuf::from("clevertree-inbox"));
+    for bin in bins {
+        if Command::new(&bin).args(["--view", view]).spawn().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 fn open_clevos(raw_url: &str, fullscreen: bool) {
+    if let Some(view) = inbox_view_from_url(raw_url) {
+        if launch_inbox(view) {
+            tracing::info!(view, "tray open inbox");
+            return;
+        }
+    }
     let url = shell_deep_link(raw_url, fullscreen);
     tracing::info!(%url, fullscreen, "tray open clevos");
     let app = format!("--app={url}");
@@ -1088,11 +1127,11 @@ mod tests {
     fn deep_link_rewrites_fleet_dir_json_path() {
         assert_eq!(
             shell_deep_link("https://clevos.app/fleet/", false),
-            "https://clevos.app/?open=fleet"
+            "https://clevos.app/inbox/index.html?view=fleet"
         );
         assert_eq!(
             shell_deep_link("https://clevos.app/fleet/", true),
-            "https://clevos.app/?open=fleet&fs=1"
+            "https://clevos.app/inbox/index.html?view=fleet&fs=1"
         );
         assert_eq!(
             shell_deep_link("https://clevos.app/inbox/?box=clevertree.net", false),

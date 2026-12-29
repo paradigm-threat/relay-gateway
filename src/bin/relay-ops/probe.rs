@@ -411,7 +411,11 @@ pub async fn probe_fleet(
 
 /// Sleep this many seconds until the next background probe.
 pub(crate) fn next_probe_secs(nodes: &[NodeProbe], up_secs: u64, down_secs: u64) -> u64 {
-    if nodes.is_empty() || nodes.iter().any(|n| !n.healthy || n.dns.is_empty()) {
+    if nodes.is_empty()
+        || nodes
+            .iter()
+            .any(|n| !n.healthy || n.dns.is_empty() || !n.sync_ok || !n.index_ok)
+    {
         down_secs
     } else {
         up_secs
@@ -1523,6 +1527,7 @@ pub fn attention_nodes(nodes: &[NodeProbe]) -> usize {
                 || !n.sync_ok
                 || !n.index_ok
                 || !n.sync_anomalies.is_empty()
+                || !n.ownership_bad_repos.is_empty()
         })
         .count()
 }
@@ -1863,6 +1868,12 @@ mod tests {
         no_dns.dns.clear();
         assert_eq!(next_probe_secs(&[no_dns], 300, 10), 10);
         assert_eq!(next_probe_secs(&[], 300, 10), 10);
+        let mut drift = up.clone();
+        drift.sync_ok = false;
+        assert_eq!(next_probe_secs(&[drift], 300, 10), 10);
+        let mut stale = up;
+        stale.index_ok = false;
+        assert_eq!(next_probe_secs(&[stale], 300, 10), 10);
     }
 
     #[test]

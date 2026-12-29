@@ -745,6 +745,12 @@ install_binaries() {
     cp -f "$SCRIPT_DIR/relay-gateway-liveness.sh" "$INSTALL/bin/relay-gateway-liveness.sh"
   fi
   [[ -f "$INSTALL/bin/relay-gateway-liveness.sh" ]] && chmod +x "$INSTALL/bin/relay-gateway-liveness.sh"
+  if [[ -f "$src/relay-fix-repo-ownership.sh" ]]; then
+    _copy_bin_if_needed "$src/relay-fix-repo-ownership.sh" "$INSTALL/bin/relay-fix-repo-ownership.sh"
+  elif [[ -f "$SCRIPT_DIR/relay-fix-repo-ownership.sh" ]]; then
+    cp -f "$SCRIPT_DIR/relay-fix-repo-ownership.sh" "$INSTALL/bin/relay-fix-repo-ownership.sh"
+  fi
+  [[ -f "$INSTALL/bin/relay-fix-repo-ownership.sh" ]] && chmod +x "$INSTALL/bin/relay-fix-repo-ownership.sh"
   if [[ -f "$src/relay-reconcile.sh" ]]; then
     _copy_bin_if_needed "$src/relay-reconcile.sh" "$INSTALL/bin/relay-reconcile.sh"
   elif [[ -f "$SCRIPT_DIR/relay-reconcile.sh" ]]; then
@@ -1113,9 +1119,11 @@ WantedBy=multi-user.target
 EOF
   write_reconcile_systemd
   write_gateway_liveness_systemd
+  write_repo_ownership_systemd
   systemctl daemon-reload
   systemctl enable relay-gateway relay-git-daemon relay-git-proxy 2>/dev/null || true
   systemctl enable --now relay-gateway-liveness.timer 2>/dev/null || true
+  systemctl enable --now relay-repo-ownership.timer 2>/dev/null || true
 }
 
 ensure_reconcile_seed() {
@@ -1161,6 +1169,34 @@ OnUnitActiveSec=15min
 RandomizedDelaySec=3min
 Unit=relay-reconcile.service
 Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
+write_repo_ownership_systemd() {
+  [[ -f "$INSTALL/bin/relay-fix-repo-ownership.sh" ]] || return 0
+  cat >/etc/systemd/system/relay-repo-ownership.service <<EOF
+[Unit]
+Description=Restore relay ownership on bare repos
+After=relay-gateway.service
+
+[Service]
+Type=oneshot
+ExecStart=$INSTALL/bin/relay-fix-repo-ownership.sh
+EnvironmentFile=-$INSTALL/relay.env
+EOF
+  cat >/etc/systemd/system/relay-repo-ownership.timer <<'EOF'
+[Unit]
+Description=Restore relay bare-repo ownership every five minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+Persistent=true
+Unit=relay-repo-ownership.service
 
 [Install]
 WantedBy=timers.target
