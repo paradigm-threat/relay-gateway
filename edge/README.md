@@ -37,6 +37,16 @@ Schedule Control is opt-in via a separate `schedule_controllers` list of private
 
 Before switching a node, run the new edge binary on a spare HTTP port with an isolated fixture. Check the UDP clock, queue, media types, ranges, and music-to-movie transition. Restart the existing edge service with the new build and confirm its tip HTTP paths and LANcast endpoints. Keep the last working binary and configuration next to the deployment for rollback.
 
+### Switch the running station
+
+[`tools/activate-lancast.sh`](tools/activate-lancast.sh) switches NobiServ to a staged binary, config and schedule. Playback stops for a few seconds. Create a directory in `/share/homes/ari/clevos-hub/relay-lancast` with these files:
+
+- `clevos-blobd`, `config.json` and `nobiserv-lancast.md`. The config's `schedule` must point to this copy of the schedule, which stays in use after the switch.
+- `check.txt`, with every playlist file's path relative to `/share/CACHEDEV1_DATA/Public`, one per line.
+- `expected.sha256`, with a `sha256sum` line for each of the first three files, plus lines named `live-blobd` and `live-config` for the binary and config now running.
+
+Run `sh activate-lancast.sh <directory>` on the NAS as the service user. It stops before changing anything if a hash differs or a song is missing. It saves a rollback copy and restores the previous station if the new one is not on air within about a minute.
+
 
 ## Long playlists
 
