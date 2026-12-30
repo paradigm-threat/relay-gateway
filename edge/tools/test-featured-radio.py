@@ -1,0 +1,187 @@
+"""Synthetic, offline tests for the Relay Edge featured station."""
+
+import importlib.util
+import json
+from pathlib import Path
+import shutil
+from subprocess import run
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+from time import monotonic, sleep
+from types import SimpleNamespace
+from unittest import TestCase, main, mock, skipUnless
+from urllib.error import HTTPError
+from urllib.request import urlopen
+
+spec = importlib.util.spec_from_file_location("featured_radio", Path(__file__).with_name("featured-radio.py"))
+radio = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = radio
+spec.loader.exec_module(radio)
+
+
+exporter_spec = importlib.util.spec_from_file_location("export_radio", Path(__file__).with_name("export-featured-radio.py"))
+exporter = importlib.util.module_from_spec(exporter_spec)
+exporter_spec.loader.exec_module(exporter)
+
+
+class ExportTest(TestCase):
+    def test_export_uses_only_featured_catalog_metadata(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            featured = [
+                {"id": "curated", "m3u": exporter.CDN + "/playlists/curated.m3u"},
+                {"id": "facet", "facet": "Special picks"},
+                {"id": "external", "m3u": "https://other.example/streams.m3u"},
+            ]
+            files = {
+                "HEAD:catalog/featured.json": json.dumps({"featured": featured}),
+                "HEAD:hooks/client/playlists/curated.m3u": "#EXTM3U\n../track.mp3",
+            }
+            (root / "facet.m3u").write_text("#EXTM3U\nhttps://music.example/track.mp3")
+            with mock.patch.object(exporter, "git", side_effect=lambda _repo, _action, name: files[name]):
+                manifest, playlists, skipped = exporter.extract(root, "HEAD", root)
+            self.assertEqual(skipped, ["external"])
+            self.assertEqual(set(playlists), {"curated", "facet"})
+            self.assertIn(exporter.CDN + "/track.mp3", playlists["curated"])
+            snapshot = root / "active"
+            exporter.publish(snapshot, manifest, playlists)
+            self.assertEqual(radio.featured_sources(snapshot), [
+                exporter.CDN + "/track.mp3", "https://music.example/track.mp3",
+            ])
+            old = snapshot.resolve()
+            next_manifest = {**manifest, "git_revision": "NEW"}
+            exporter.publish(snapshot, next_manifest, playlists)
+            self.assertNotEqual(snapshot.resolve(), old)
+            self.assertTrue(old.is_dir())
+
+
+class RadioTest(TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.args = SimpleNamespace(
+            snapshot=root / "catalog", clearance=root / "clearance.json", media=root / "media",
+            state=root / "state.json", on_air=root / "on-air", max_listeners=2, ffmpeg="ffmpeg",
+        )
+        self.args.media.mkdir()
+        (self.args.snapshot / "playlists").mkdir(parents=True)
+        self.args.on_air.touch()
+        self.clearance = {"schema": "relay.radio-clearance.v1", "tracks": {}}
+        for name in ("one", "two", "private"):
+            (self.args.media / (name + ".mp3")).touch()
+            self.clearance["tracks"][name] = {
+                "id": name, "title": name, "file": name + ".mp3", "duration_ms": 8000,
+            }
+        self.write()
+        self.featured(["primary", "second"])
+        self.playlist("primary", "one\nunknown")
+        self.playlist("second", "two\none")
+        self.playlist("unfeatured", "private")
+
+    def write(self):
+        self.args.clearance.write_text(json.dumps(self.clearance))
+
+    def featured(self, ids):
+        (self.args.snapshot / "featured.json").write_text(json.dumps({"featured": [{"id": name} for name in ids]}))
+
+    def playlist(self, name, entries):
+        (self.args.snapshot / "playlists" / (name + ".m3u")).write_text("#EXTM3U\n" + entries)
+
+    def test_featured_intersection_and_restart(self):
+        station = radio.Station(self.args)
+        station.refresh(0, "")
+        self.assertEqual([t.id for t in station.accepted.tracks], ["one", "two"])
+        self.assertEqual(station.status()["bytes_sent"], 0)
+        current = station.accepted
+        played = [current.view(current.anchor_ms + i * 8000)[0].id for i in range(4)]
+        self.assertEqual(set(played[:2]), {"one", "two"})
+        self.assertEqual(set(played[2:]), {"one", "two"})
+        self.args.snapshot.rename(self.args.snapshot.with_name("offline"))
+        restarted = radio.Station(self.args)
+        restarted.refresh(*restarted.restore())
+        self.assertEqual(restarted.accepted, current)
+
+    def test_change_waits_for_boundary_and_withdrawal_stops_immediately(self):
+        station = radio.Station(self.args)
+        station.now = lambda: 100
+        station.refresh(0, "")
+        version = station.accepted.revision
+        self.featured(["primary"])
+        station.now = lambda: 200
+        station.refresh(0, "")
+        self.assertEqual(station.accepted.revision, version)
+        station.now = lambda: 8100
+        station.refresh(0, "")
+        self.assertEqual([t.id for t in station.accepted.tracks], ["one"])
+        self.clearance["tracks"].pop("one")
+        self.write()
+        station.refresh(0, "")
+        self.assertFalse(station.status()["on_air"])
+        self.assertIsNone(station.subscribe())
+
+    def test_cap_and_shutoff(self):
+        station = radio.Station(self.args)
+        station.refresh(0, "")
+        listeners = (station.subscribe(), station.subscribe())
+        self.assertTrue(all(listeners))
+        self.assertIsNone(station.subscribe())
+        self.args.on_air.unlink()
+        self.assertFalse(station.connected(listeners[0]))
+        self.assertFalse(station.status()["on_air"])
+        restarted = radio.Station(self.args)
+        restarted.refresh(*restarted.restore())
+        self.assertIsNone(restarted.subscribe())
+
+    def test_traversal_in_featured_and_clearance_is_rejected(self):
+        self.featured(["../private"])
+        with self.assertRaises(ValueError):
+            radio.featured_sources(self.args.snapshot)
+        self.clearance["tracks"]["one"]["file"] = "../one.mp3"
+        self.write()
+        with self.assertRaises(ValueError):
+            radio.approved_tracks(self.args.clearance, self.args.media)
+
+    @skipUnless(shutil.which("ffmpeg"), "FFmpeg is required for the audio transport test")
+    def test_two_http_listeners_and_off_air(self):
+        for name in ("one", "two"):
+            run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                 "anullsrc=r=44100:cl=stereo", "-t", "8", "-b:a", "128k",
+                 str(self.args.media / (name + ".mp3"))], check=True)
+        station = radio.Station(self.args)
+        server = radio.ThreadingHTTPServer(("127.0.0.1", 0), radio.handler_for(station))
+        serving = Thread(target=server.serve_forever, daemon=True)
+        working = Thread(target=station.run, daemon=True)
+        working.start()
+        serving.start()
+        url = f"http://127.0.0.1:{server.server_port}"
+        try:
+            deadline = monotonic() + 5
+            while not station.status()["on_air"] and monotonic() < deadline:
+                sleep(0.02)
+            self.assertTrue(station.status()["on_air"])
+            self.assertEqual(station.status()["bytes_sent"], 0)
+            with urlopen(url + "/listen.mp3", timeout=6) as first, urlopen(url + "/listen.mp3", timeout=6) as second:
+                self.assertEqual(first.headers["Content-Type"], "audio/mpeg")
+                self.assertEqual(len(first.read(1024)), 1024)
+                self.assertEqual(len(second.read(1024)), 1024)
+                self.assertEqual(station.status()["listeners"], 2)
+                with self.assertRaises(HTTPError) as at_capacity:
+                    urlopen(url + "/listen.mp3", timeout=3)
+                self.assertEqual(at_capacity.exception.code, 503)
+                self.args.on_air.unlink()
+                self.assertLess(len(first.read(262144)), 262144)
+                self.assertLess(len(second.read(262144)), 262144)
+                self.assertFalse(station.status()["on_air"])
+                with self.assertRaises(HTTPError) as off_air:
+                    urlopen(url + "/listen.mp3", timeout=3)
+                self.assertEqual(off_air.exception.code, 503)
+        finally:
+            server.shutdown()
+            server.server_close()
+            serving.join()
+
+
+if __name__ == "__main__":
+    main()
