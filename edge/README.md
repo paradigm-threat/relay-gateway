@@ -152,3 +152,11 @@ The worker listens on loopback. Configure the station HTTPS proxy to expose only
 Create the `on-air` file to enable the public stream once ready. Remove it to stop accepting and close active listeners. Start with the file absent. A restart and playlist refresh preserve this choice. The accepted catalog, the local clearance list, and the operator's on-air marker have separate lifecycles.
 
 Run the offline test with `python3 edge/tools/test-featured-radio.py`. It uses synthetic silence when FFmpeg is available. The worker and exporter are the server pilot. Station-scoped Relay publishing and native directory integration require their own wiring.
+
+### Stage on a Relay host
+
+The [off-air pilot files](radio-pilot/) seed named review playlists for Songwalker originals, Lobby Classical, NES/SNES, OC ReMix and VGMix. Each playlist is empty until its exact audio entries are approved. They are local station inputs and have no effect on Music's public Featured directory. Keep approval for the source library separate from approval for each arrangement and recording.
+
+Copy the worker to `/opt/relay-radio/featured-radio.py`, the pilot config and featured tree to `/etc/relay-radio/`, and the unit to `/etc/systemd/system/`. Provide an empty `/srv/relay-radio/audio` directory. Use the bundled empty clearance file only for a fresh install. Preserve the live clearance file and operator state on updates. The unit has a dedicated identity and may only communicate on loopback. Leave the public reverse proxy and the on-air marker unset while staging.
+
+Start the unit and confirm that `http://127.0.0.1:19082/status.json` reports `on_air: false`, zero listeners, and zero audio bytes. `/listen.mp3` should return HTTP 503. Publish the HTTPS listener separately once a verified featured queue and headroom are available.
