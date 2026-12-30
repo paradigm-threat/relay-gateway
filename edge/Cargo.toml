@@ -27,3 +27,7 @@ serde_json = "1"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-pemfile = "2"
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
+songwalker_core = { git = "https://gitlab.com/clevertree/songwalker-core.git", rev = "91e9d6d911f8bf8c5236dd4c3f400af78a800716" }
+fdk-aac-rs = { version = "0.1", default-features = false, features = ["encoder"] }
+hound = "3.5"
+base64 = "0.22"

@@ -3,7 +3,11 @@
 //! Relay edge profile for static tips and optional scheduled LANcast.
 
 mod account_control;
+mod chip;
 mod lancast;
+mod song_assets;
+mod synthesis_worker;
+mod synthesis;
 
 use std::env;
 use std::fs;
@@ -13,6 +17,13 @@ use std::path::{Component, Path, PathBuf};
 use std::thread;
 
 fn main() {
+    if env::args_os().nth(1).is_some_and(|arg| arg == "--synthesis-worker") {
+        if let Err(error) = synthesis_worker::run() {
+            eprintln!("LANcast synthesis worker: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut args = env::args().skip(1);
     let mut station_config = env::var_os("RELAY_EDGE_LANCAST_CONFIG").map(PathBuf::from);
     let mut previews = Vec::new();
@@ -118,6 +129,14 @@ fn handle(
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("/");
+    if let Some(query) = path.strip_prefix("/lancast/live.aac?") {
+        if !media_only {
+            if let Some(station) = station {
+                return station.serve_live(stream, method, query);
+            }
+        }
+        return respond(&mut stream, 404, "text/plain", b"not found");
+    }
     if media_only {
         let station = station.expect("media-only station was loaded");
         if !station.media_allowed(stream.peer_addr()?.ip()) {
