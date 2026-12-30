@@ -97,3 +97,75 @@ Run `tools/pack-movie-calendar.py` with the current config, a separate output pa
 A device that runs its own schedule can use a second Relay edge listener with `--lancast-media-only`. Bind a different LAN port and configure `media_receivers` with the approved device’s reserved private IPv4 address. This mode serves only declared media and M3U lists at `/lancast/playlist/<group>.m3u`. It opens no broadcast socket or LANcast control endpoint. The device needs valid local paths for the assigned catalog entries. Keep media paths, device reservations, and config on the NAS.
 
 On QNAP, install `tools/keep-relay-media.sh` and create an executable `bin/keep-relay-private-media` under the hub. The executable invokes the script with the media directory and private bind address. The existing Relay watchdog calls this hook as the service user, using an independent PID and lock. The directory holds the private listener binary, `media.json`, and an empty static root. The watchdog works alongside the existing station.
+
+## Public featured radio pilot
+
+Run a supervised Relay Edge radio worker on a Linux host. It uses one shared, continuous shuffle with no time-of-day schedule. A worker can stay idle with its schedule clock running. FFmpeg starts only when a listener connects, feeds the same stream to all connected listeners, and mixes transitions with FFmpeg. Away from a transition, it can copy pre-encoded MP3 packets. No sound device is required.
+
+### Refresh the latest curated playlists
+
+Use a read-only GitLab checkout of `clevertree/clevos-music`. The exporter reads only Git metadata files for a selected commit. It takes the published `catalog/featured.json` list and includes the corresponding local exports. It never downloads a media URL or follows a nested M3U. An entry represented only by a catalog facet needs a prepared `<id>.m3u` in `--facet-export-dir`. The exporter reports unsupported entries by ID.
+
+Run these steps from a supervised timer. Keep the last successful snapshot if either step fails.
+
+```sh
+git -C /srv/relay-radio/clevos-music fetch --quiet origin refs/heads/main
+python3 /opt/relay-edge/tools/export-featured-radio.py \
+  --repo /srv/relay-radio/clevos-music --revision FETCH_HEAD \
+  --output /srv/relay-radio/featured
+```
+
+The exporter replaces the `featured` symlink only after writing the complete revision beside it. Keep its older revisions for rollback. The running station checks for changes and switches a valid new rotation at a track boundary. If the exporter or source is temporarily unavailable, the worker can restart using its last accepted input and clock anchor.
+
+### Approve and provision audio
+
+Maintain a station-owner-controlled clearance list outside the public catalog. Each key is the exact HTTPS media reference from an approved playlist. Several source references may map to the same stable track ID. The worker deduplicates across playlists by that ID. A Featured badge alone does not grant broadcast clearance. Prepare the local copies as matching 128 kbps MP3s and enter measured durations in milliseconds.
+
+```json
+{
+  "schema": "relay.radio-clearance.v1",
+  "tracks": {
+    "https://music.example/approved/one.mp3": {
+      "id": "original-one",
+      "title": "Original track",
+      "file": "original-one.mp3",
+      "duration_ms": 180000
+    }
+  }
+}
+```
+
+Replacing the clearance file with an empty track map takes the station off air. Removing a track invalidates any active rotation that contains it. Keep the clearance file and the media directory unavailable to public HTTP.
+
+### Run and stop the station
+
+```sh
+python3 /opt/relay-edge/tools/featured-radio.py \
+  --snapshot /srv/relay-radio/featured \
+  --clearance /etc/relay-radio/clearance.json --media /srv/relay-radio/audio \
+  --state /var/lib/relay-radio/state.json --on-air /var/lib/relay-radio/on-air \
+  --port 19082 --max-listeners 10 --crossfade-ms 3000
+```
+
+The shared station clock includes a 3-second crossfade by default. Set `--crossfade-ms 0` to turn it off or choose up to 12000 milliseconds. Relay shortens the overlap for short tracks and skips crossfade when the rotation has one track. Listeners who tune in mid-transition hear the same crossfade at the current station position. The status response reports the effective overlap.
+
+The worker listens on loopback. Configure the station HTTPS proxy to expose only `/listen.mp3` and `/status.json`, disable stream buffering and caching, and set reasonable connection and request limits. Add the HTTPS stream URL to Clevertree Music or open it with a radio player. Start with ten listeners only if the remaining Linode transfer pool supports it. At full use, ten 128 kbps listeners consume about 415 GB in 30 days before overhead. The status endpoint reports process-level audio bytes so operators can compare it with Cloud Manager.
+
+Create the `on-air` file to enable the public stream once ready. Remove it to stop accepting and close active listeners. Start with the file absent. A restart and playlist refresh preserve this choice. The accepted catalog, the local clearance list, and the operator's on-air marker have separate lifecycles.
+
+Run the offline test with `python3 edge/tools/test-featured-radio.py`. It uses synthetic silence when FFmpeg is available. The worker and exporter are the server pilot. Station-scoped Relay publishing and native directory integration require their own wiring.
+
+### Stage on a Relay host
+
+The [off-air pilot files](radio-pilot/) seed named review playlists for Songwalker originals, Lobby Classical, NES/SNES, OC ReMix and VGMix. The Songwalker playlist points to two original pilot recordings. Each remaining playlist is empty until its exact audio entries are approved. They are local station inputs and have no effect on Music's public Featured directory. Keep approval for the source library separate from approval for each arrangement and recording.
+
+Copy the worker to `/opt/relay-radio/featured-radio.py`, the pilot config and featured tree to `/etc/relay-radio/`, and the unit to `/etc/systemd/system/`. Provide an empty `/srv/relay-radio/audio` directory. Use the bundled empty clearance file only for a fresh install. Preserve the live clearance file and operator state on updates. The unit has a dedicated identity and may only communicate on loopback. Leave the public reverse proxy and the on-air marker unset while staging.
+
+Start the unit and confirm that `http://127.0.0.1:19082/status.json` reports `on_air: false`, zero listeners, and zero audio bytes. `/listen.mp3` should return HTTP 503. Publish the HTTPS listener separately once a verified featured queue and headroom are available.
+
+The pub1 pilot playlist contains **Chiptune March** and **Synth Waves** from the local Songwalker demos. The prepared 128 kbps MP3 copies live on the station. Keep the audio out of Git. The fallback clearance file in a fresh install stays empty until the audio is provisioned and a station operator installs the clearance map.
+
+| File | Prepared duration | SHA-256 |
+| --- | ---: | --- |
+| `chiptune-march.mp3` | 12.035 s | `b01b0b7b9f1f5f5834d362c92a82b045b8f67e6749bd30a7875a17d95fbfce7a` |
+| `synth-waves.mp3` | 17.463 s | `f6caf9e75f50a5fdea58b63f55b76a2d8d25d13eeded7916743b0a506c485357` |

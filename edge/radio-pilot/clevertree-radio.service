@@ -1,0 +1,22 @@
+[Unit]
+Description=Clevertree Relay Edge public radio
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=true
+StateDirectory=relay-radio
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/relay-radio/featured-radio.py --snapshot /etc/relay-radio/featured --clearance /etc/relay-radio/clearance.json --media /srv/relay-radio/audio --state /var/lib/relay-radio/state.json --on-air /var/lib/relay-radio/on-air --ffmpeg /usr/bin/ffmpeg --port 19082 --max-listeners 10
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target
