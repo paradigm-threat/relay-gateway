@@ -157,8 +157,15 @@ Run the offline test with `python3 edge/tools/test-featured-radio.py`. It uses s
 
 ### Stage on a Relay host
 
-The [off-air pilot files](radio-pilot/) seed named review playlists for Songwalker originals, Lobby Classical, NES/SNES, OC ReMix and VGMix. Each playlist is empty until its exact audio entries are approved. They are local station inputs and have no effect on Music's public Featured directory. Keep approval for the source library separate from approval for each arrangement and recording.
+The [off-air pilot files](radio-pilot/) seed named review playlists for Songwalker originals, Lobby Classical, NES/SNES, OC ReMix and VGMix. The Songwalker playlist points to two original pilot recordings. Each remaining playlist is empty until its exact audio entries are approved. They are local station inputs and have no effect on Music's public Featured directory. Keep approval for the source library separate from approval for each arrangement and recording.
 
 Copy the worker to `/opt/relay-radio/featured-radio.py`, the pilot config and featured tree to `/etc/relay-radio/`, and the unit to `/etc/systemd/system/`. Provide an empty `/srv/relay-radio/audio` directory. Use the bundled empty clearance file only for a fresh install. Preserve the live clearance file and operator state on updates. The unit has a dedicated identity and may only communicate on loopback. Leave the public reverse proxy and the on-air marker unset while staging.
 
 Start the unit and confirm that `http://127.0.0.1:19082/status.json` reports `on_air: false`, zero listeners, and zero audio bytes. `/listen.mp3` should return HTTP 503. Publish the HTTPS listener separately once a verified featured queue and headroom are available.
+
+The pub1 pilot playlist contains **Chiptune March** and **Synth Waves** from the local Songwalker demos. The prepared 128 kbps MP3 copies live on the station. Keep the audio out of Git. The fallback clearance file in a fresh install stays empty until the audio is provisioned and a station operator installs the clearance map.
+
+| File | Prepared duration | SHA-256 |
+| --- | ---: | --- |
+| `chiptune-march.mp3` | 12.035 s | `b01b0b7b9f1f5f5834d362c92a82b045b8f67e6749bd30a7875a17d95fbfce7a` |
+| `synth-waves.mp3` | 17.463 s | `f6caf9e75f50a5fdea58b63f55b76a2d8d25d13eeded7916743b0a506c485357` |

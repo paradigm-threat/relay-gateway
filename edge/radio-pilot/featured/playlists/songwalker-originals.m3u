@@ -1,2 +1,5 @@
 #EXTM3U
-# songwalker-originals. Awaiting approved recordings.
+#EXTINF:12,Chiptune March
+songwalker-originals/chiptune-march.mp3
+#EXTINF:17,Synth Waves
+songwalker-originals/synth-waves.mp3
