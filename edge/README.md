@@ -62,6 +62,32 @@ As the QNAP administrator, back up `/etc/config/crontab`, then add the following
 
 After restarting the NAS during a program handoff, check that the boot ID changed and that `blobd.log` shows the watchdog starting Relay without an SSH launch. Verify the live queue at port 47871, `GET /lancast/forecast` on the Relay HTTP port, and a playing station announcement on UDP 47870. If the watchdog must be removed, delete just its cron line and reload persistent cron using the same QNAP procedure.
 
+
+### Account control on NobiServ
+
+Keep discovery, the queue, and media on their existing listener. Add a separate
+TLS listener for control and remove the legacy song and schedule controller lists.
+
+```json
+"account_control": {
+  "owner": "clevertree",
+  "bind": "10.0.0.109:18954",
+  "certificate": "/private/path/nobiserv-cert.pem",
+  "key": "/private/path/nobiserv-key.pem"
+}
+```
+
+Use the NobiServ certificate chain already trusted by the Inbox Storage client.
+The Relay issuer must load the matching station ID and owner from
+`catalog/playback-access.json` and advertise the `music-playback` service.
+Only the one-use command ticket crosses the LAN. Relay checks the live account
+grant and exact command again at redemption. Successful requests use the
+station’s existing generation and index guards, then publish the new playhead.
+
+To verify the rollout, follow the same station on a signed-in Mac and an LG
+receiver. Check seek, Next and Previous, then sign out and verify listening still
+works. Check denial from another account and a connection presenting a different
+certificate. Keep the existing listener and configuration available for rollback.
 ## Move movie overflow to nearby dates
 
 Run `tools/pack-movie-calendar.py` with the current config, a separate output path, and `--from-date YYYY-MM-DD`. The default movie window is five hours. The tool keeps titles that fit on their catalog dates, then tries nearby dates in order of distance, preferring the next day on a tie. Use `--previous-only` to assign overflow to earlier nights only. It fails if a title is too long or cannot be placed within the search window. The original calendar still supplies manual replays. Choose an activation date after any already-aired source or destination dates to avoid automatic repeats during rollout.

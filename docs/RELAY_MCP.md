@@ -110,6 +110,22 @@ See also [`QUERY_CLEVERSCRIPT.md`](./QUERY_CLEVERSCRIPT.md), [`SERVER_HOOKS.md`]
 
 `via: user_batch` / `via: user_read` generalize the taste write path for other repos (QuizGate day stats). See [`USER_BATCH.md`](USER_BATCH.md) for the manifest, limiter / 429 contract and client queue rules.
 
+### Passkey-approved Music writes
+
+Chat Host issues personal Music grants from the Relay Master service directory. The ratings grant uses `batch_feedback` on `clevos-music-taste`. The catalog grant uses `add_track` on `clevos-music` and still requires the authenticated account to have repo write access. These grants are separate from browser device credentials and legacy shared write tokens.
+
+Deploy Chat Host and Gateway on the same publisher and set their matching private `RELAY_GATEWAY_GRANT_KEY` environment variable after both builds are ready. Gateway validates the presented token using the local Chat Host, then enforces the token’s repo, branch, and exact operation alongside existing repo policy. Peer replication uses the usual publisher/mesh path.
+
+Clients using the ratings grant must pass a stable `batch_id` made of Unix seconds, a dot, and 32 lowercase hexadecimal digits. Generate it once when creating an outbox batch. Retry with the same payload and ID. The identifier is valid for 48 hours, allowing up to 60 seconds of clock skew for creation. A replay returns the original commit ID and `duplicate: true`. Gateway stores the receipt as a commit trailer, so retrying after the ref was updated cannot publish a second commit for that batch. Legacy clients may continue using the existing wire format.
+
+### Passkey-approved Music file imports
+
+On the designated staging Gateway, set `RELAY_MUSIC_IMPORT_STAGING` to an absolute, private directory owned by the service account. Set `RELAY_MUSIC_IMPORT_STORAGE_URL` to the HTTPS object-storage zone root and `RELAY_MUSIC_IMPORT_CDN_URL` to the matching published HTTPS catalog media base, both with trailing slashes. Supply `RELAY_MUSIC_IMPORT_STORAGE_KEY` through the service's private environment. Use a staging catalog and storage zone before configuring the production Gateway. Without these settings the import tools stay disabled.
+
+The issuer must load the GitLab service catalog containing `music-import`. The Gateway introspects the short-lived Relay token via the existing private grant endpoint. The tools accept only a grant for `clevos-music` on `main`. Tool discovery is public, but all four import calls require the grant. `music_import_prepare` issues a short-lived capability to PUT to the same-origin `/api/music-import/upload` route. Pass the receipt as `X-Relay-Upload-Receipt`, with the declared content type and length. Keep the bearer on MCP requests.
+
+Staging verifies the byte count, SHA-256, and container signature before accepting the upload. Finalization copies validated media to the configured storage zone and commits its relative path. The durable content hash identifies the track across retries. Status becomes available after the index contains the track and its CDN URL responds. Keep the staging volume private and durable across restarts. Before enabling production, exercise a real audio fixture through prepare, upload, finalize, repeat, and playback. Confirm the staging storage root, source and branch, and verify that an expired or revoked grant cannot finalize a pending upload.
+
 ## Forgotten Future
 
 `/api/mcp/ff-story` forwards to the fixed `/mcp/ff-story` route on the Chat origin configured by `FF_STORY_MCP_UPSTREAM`. It accepts HTTPS origins and loopback HTTP for a colocated service or staging. The shared Chat service supplies the tools from a pinned published Git snapshot and the fixed public IRC room. Gateway leaves the route unavailable until the operator supplies the upstream. Branch overrides, credentials, and arbitrary upstream paths are excluded from forwarding.

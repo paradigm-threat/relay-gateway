@@ -1,4 +1,5 @@
 pub mod binary_policy;
+pub mod media_source;
 pub mod branch_features;
 pub mod branch_policy;
 pub mod catalog_apply;

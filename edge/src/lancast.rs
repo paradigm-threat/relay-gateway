@@ -30,6 +30,7 @@ struct Config {
     song_controllers: Vec<IpAddr>,
     #[serde(default)]
     schedule_controllers: Vec<IpAddr>,
+    account_control: Option<crate::account_control::Config>,
 }
 
 #[derive(Deserialize)]
@@ -102,6 +103,7 @@ struct Control {
     reply: SyncSender<u16>,
     deadline: Instant,
     peer: IpAddr,
+    expected_index: Option<usize>,
 }
 
 impl Control {
@@ -252,6 +254,11 @@ impl Station {
         {
             return Err(invalid("Set a local fallback playlist"));
         }
+        if config.account_control.is_some()
+            && (!config.song_controllers.is_empty() || !config.schedule_controllers.is_empty())
+        {
+            return Err(invalid("Clear legacy controller lists when enabling account control"));
+        }
         for controllers in [&config.song_controllers, &config.schedule_controllers] {
             if controllers.len() > 32
                 || controllers
@@ -394,6 +401,11 @@ impl Station {
         std::thread::Builder::new()
             .name("relay-lancast-guide".into())
             .spawn(move || station.update_guides(snapshots))?;
+        if let Some(config) = &self.config.account_control {
+            if let Err(error) = crate::account_control::start(config, self.clone()) {
+                eprintln!("LANcast account control unavailable: {error}");
+            }
+        }
         let station = self.clone();
         std::thread::Builder::new()
             .name("relay-lancast".into())
@@ -430,6 +442,35 @@ impl Station {
         if !self.control_allowed(peer) {
             return 403;
         }
+        self.enqueue_control(peer, request, None)
+    }
+
+    pub(crate) fn account_control(
+        &self,
+        peer: IpAddr,
+        account: &str,
+        station: String,
+        generation: i64,
+        index: usize,
+        action: crate::account_control::Action,
+    ) -> u16 {
+        let Some(config) = &self.config.account_control else { return 403 };
+        if account != config.owner {
+            return 403;
+        }
+        let action = match action {
+            crate::account_control::Action::Next => Action::Next,
+            crate::account_control::Action::Previous => Action::Previous,
+            crate::account_control::Action::Seek { position_ms } => Action::Seek { index, position_ms },
+        };
+        self.enqueue_control(peer, ControlRequest { host: station, generation, action }, Some(index))
+    }
+
+    pub(crate) fn station_id(&self) -> &str {
+        &self.config.host
+    }
+
+    fn enqueue_control(&self, peer: IpAddr, request: ControlRequest, expected_index: Option<usize>) -> u16 {
         if request.host != self.config.host {
             return 409;
         }
@@ -440,6 +481,7 @@ impl Station {
             reply,
             deadline,
             peer,
+            expected_index,
         };
         let sent = self.control.lock().ok().is_some_and(|control| {
             control
@@ -888,9 +930,12 @@ impl Station {
                     reply,
                     deadline,
                     peer,
+                    expected_index,
                 } = control;
                 let status = if let Err(code) = check {
                     code
+                } else if expected_index.is_some_and(|index| current.map(|(current, _)| current) != Some(index)) {
+                    409
                 } else {
                     match request.action {
                         Action::Play { slot, date } => {
@@ -1360,6 +1405,7 @@ mod tests {
             reply,
             deadline: now + CONTROL_TIMEOUT,
             peer: "10.0.0.2".parse().unwrap(),
+            expected_index: None,
         };
         assert_eq!(control.check(now, 12, false), Ok(()));
         assert_eq!(control.check(now, 13, false), Err(409));
@@ -1692,6 +1738,43 @@ mod tests {
     }
 
     #[test]
+    fn account_control_rejects_a_wrong_owner_before_queueing() {
+        let config = serde_json::from_value(serde_json::json!({
+            "schedule": "/unused", "media_root": "/unused",
+            "media_origin": "http://10.0.0.109:8088", "host": "station", "name": "Station",
+            "fallback": "ambient", "playlists": {},
+            "account_control": {
+                "owner": "station-owner", "bind": "127.0.0.1:18954",
+                "certificate": "/unused/cert", "key": "/unused/key",
+            },
+        })).unwrap();
+        let station = Station {
+            config,
+            schedule: Vec::new(),
+            files: BTreeMap::new(),
+            streams: Mutex::new(0),
+            control: Mutex::new(None),
+            guide: Mutex::new(Guide { generated_at_ms: 0, revision: 0, programs: Vec::new() }),
+            time_zone: None,
+        };
+        let source = "10.0.0.55".parse().unwrap();
+        assert!(!station.control_allowed(source));
+        assert_eq!(
+            station.account_control(source, "other-owner", "station".into(), 1, 0, crate::account_control::Action::Next),
+            403,
+        );
+        assert_eq!(
+            station.account_control(source, "station-owner", "ghost-station".into(), 1, 0, crate::account_control::Action::Next),
+            409,
+        );
+        assert_eq!(
+            station.account_control(source, "station-owner", "station".into(), 1, 0, crate::account_control::Action::Next),
+            503,
+            "a verified matching owner reaches the control queue",
+        );
+    }
+
+    #[test]
     fn calendar_keys_use_the_civil_date() {
         assert_eq!(calendar_date(0), "01-01");
         assert_eq!(calendar_date(365), "01-01");
@@ -1714,6 +1797,7 @@ mod tests {
                 scheduled_calendar_from: None,
                 song_controllers: Vec::new(),
                 schedule_controllers: Vec::new(),
+                account_control: None,
             },
             schedule: schedule::parse_day_schedule(
                 r#"<ct-schedule at="18:00" action="once"><ct-playlist src="local:year-catalog"></ct-playlist><ct-playlist src="local:ambient"></ct-playlist></ct-schedule>
