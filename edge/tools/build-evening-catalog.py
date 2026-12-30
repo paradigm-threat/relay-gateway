@@ -36,7 +36,7 @@ def main():
                 return None
             result = subprocess.check_output(
                 [args.ffprobe, "-v", "error", "-show_entries",
-                 "format=duration:stream=codec_name,codec_type:stream_disposition=default,attached_pic",
+                 "format=duration:stream=codec_name,codec_type,duration:stream_disposition=default,attached_pic",
                  "-of", "json", str(item)],
                 stderr=subprocess.DEVNULL, timeout=8,
             )
@@ -44,15 +44,20 @@ def main():
             streams = data.get("streams", [])
             audio = [stream for stream in streams if stream.get("codec_type") == "audio"]
             primary_audio = [stream for stream in audio if stream.get("disposition", {}).get("default")] or audio[:1]
-            video = {
-                stream.get("codec_name") for stream in streams if stream.get("codec_type") == "video"
-                and not stream.get("disposition", {}).get("attached_pic")
-            }
-            if require_video and (video != {"h264"} or any(stream.get("codec_name") != "aac" for stream in primary_audio)):
+            video = [stream for stream in streams if stream.get("codec_type") == "video"
+                     and not stream.get("disposition", {}).get("attached_pic")]
+            if require_video and ({stream.get("codec_name") for stream in video} != {"h264"}
+                                  or any(stream.get("codec_name") != "aac" for stream in primary_audio)):
                 return None
             if not require_video and not audio:
                 return None
-            duration = round(float(data["format"]["duration"]) * 1000)
+            duration = data["format"]["duration"]
+            if require_video:
+                main_video = next((s for s in video if s.get("disposition", {}).get("default")), video[0])
+                video_duration = main_video.get("duration")
+                if video_duration not in (None, "N/A", "0.000000"):
+                    duration = video_duration
+            duration = round(float(duration) * 1000)
             if not 0 < duration <= 86400000:
                 return None
             return {"path": str(item.relative_to(root)), "duration_ms": duration}

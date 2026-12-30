@@ -2,6 +2,7 @@
 //! Serves a directory root (typically a git checkout updated by sync-fetch).
 //! Relay edge profile for static tips and optional scheduled LANcast.
 
+mod account_control;
 mod lancast;
 
 use std::env;

@@ -25,7 +25,7 @@ Run the normal Relay edge binary and set `RELAY_EDGE_LANCAST_CONFIG` to the loca
 }
 ```
 
-Schedule entries use `<ct-playlist src="local:music">`. Playlist paths are relative to the approved media root. Use stable IDs and measured durations. A play slot loops its selected playlist until the next start time. A mix slot interleaves its available playlists. A once slot plays the first playlist once, then loops the second until the next start time. If the first playlist overruns the next start time, the scheduled successor starts from the beginning when the last movie finishes. Resolve `local:year-catalog` from the configured calendar using the host’s month and day. Keep private paths in the node configuration. Movies and music can appear in the same playlist. Put only receiver-compatible movies in the catalog. The station serves the file bytes and receivers decode them. An unavailable playlist falls back to its configured local music group. A missing media mount leaves the tip server available and the station rechecks for media within 30 seconds.
+Schedule entries use `<ct-playlist src="local:music">`. Playlist paths are relative to the approved media root. Use stable IDs and measured durations. A play slot loops its selected playlist until the next start time. A mix slot interleaves its available playlists. A once slot plays the first playlist once, then loops the second until the next start time. A once slot without `stop` can overrun the next slot and start its successor after the last movie. Set a same-day `stop="23:00"` on the once slot to schedule only whole titles that fit before that time. Relay keeps catalog order among the selected titles and plays the fallback playlist in the remaining time. The full date lineup stays available for manual replay. Resolve `local:year-catalog` from the configured calendar using the host’s month and day. Keep private paths in the node configuration. Movies and music can appear in the same playlist. Put only receiver-compatible movies in the catalog. The station serves the file bytes and receivers decode them. An unavailable playlist falls back to its configured local music group. A missing media mount leaves the tip server available and the station rechecks for media within 30 seconds.
 
 LAN discovery and queue state use the shared Music protocol on UDP 47870 and TCP 47871. The Relay HTTP listener serves local media at `/lancast/media/<id>` using byte ranges. The feature serves a fixed catalog to LAN clients and keeps the schedule on the host. Receivers on the optional `song_controllers` list can use Next and Previous to select existing songs on the trusted LAN. Queue contents, scheduled transitions, and movies remain controlled by Relay. The selection resets when the effective playlist changes. Give those receiver addresses DHCP reservations if they need to retain control. The existing house radio continues to provide Live Audio at its separate URL.
 
@@ -61,6 +61,36 @@ As the QNAP administrator, back up `/etc/config/crontab`, then add the following
 ```
 
 After restarting the NAS during a program handoff, check that the boot ID changed and that `blobd.log` shows the watchdog starting Relay without an SSH launch. Verify the live queue at port 47871, `GET /lancast/forecast` on the Relay HTTP port, and a playing station announcement on UDP 47870. If the watchdog must be removed, delete just its cron line and reload persistent cron using the same QNAP procedure.
+
+
+### Account control on NobiServ
+
+Keep discovery, the queue, and media on their existing listener. Add a separate
+TLS listener for control and remove the legacy song and schedule controller lists.
+
+```json
+"account_control": {
+  "owner": "clevertree",
+  "bind": "10.0.0.109:18954",
+  "certificate": "/private/path/nobiserv-cert.pem",
+  "key": "/private/path/nobiserv-key.pem"
+}
+```
+
+Use the NobiServ certificate chain already trusted by the Inbox Storage client.
+The Relay issuer must load the matching station ID and owner from
+`catalog/playback-access.json` and advertise the `music-playback` service.
+Only the one-use command ticket crosses the LAN. Relay checks the live account
+grant and exact command again at redemption. Successful requests use the
+station’s existing generation and index guards, then publish the new playhead.
+
+To verify the rollout, follow the same station on a signed-in Mac and an LG
+receiver. Check seek, Next and Previous, then sign out and verify listening still
+works. Check denial from another account and a connection presenting a different
+certificate. Keep the existing listener and configuration available for rollback.
+## Move movie overflow to nearby dates
+
+Run `tools/pack-movie-calendar.py` with the current config, a separate output path, and `--from-date YYYY-MM-DD`. The default movie window is five hours. The tool keeps titles that fit on their catalog dates, then tries nearby dates in order of distance, preferring the next day on a tie. Use `--previous-only` to assign overflow to earlier nights only. It fails if a title is too long or cannot be placed within the search window. The original calendar still supplies manual replays. Choose an activation date after any already-aired source or destination dates to avoid automatic repeats during rollout.
 
 ## Private media for one scheduled player
 
