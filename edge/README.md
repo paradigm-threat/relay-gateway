@@ -38,6 +38,32 @@ Schedule Control is opt-in via a separate `schedule_controllers` list of private
 Before switching a node, run the new edge binary on a spare HTTP port with an isolated fixture. Check the UDP clock, queue, media types, ranges, and music-to-movie transition. Restart the existing edge service with the new build and confirm its tip HTTP paths and LANcast endpoints. Keep the last working binary and configuration next to the deployment for rollback.
 
 
+## Long playlists
+
+A playlist can hold up to 20,000 songs. A calendar day can hold up to 512 titles.
+
+- **Queue window:** when a lineup has more than 200 entries, `/queue` serves 200 of them around the current song. The response then includes `offset`, the lineup position of the first entry, and `total`, the full count. `index`, the announced `idx`, and every control command count from the start of the served entries. The window moves when playback nears its edge, and the queue generation changes with it. A command for an earlier window returns 409.
+- **File checks:** Relay checks every file at startup and every 10 minutes. It rechecks the files in the window every 30 seconds, and the whole library at once if any of those came or went. Playback never waits for these checks. If a file changes elsewhere in a music lineup, the current song keeps playing.
+
+### Daily rotation
+
+Without rotation, a slot starts at the first song every day. Add `rotate="daily"` to continue each day where the slot stopped the day before:
+
+```html
+<ct-schedule at="13:00" action="mix" rotate="daily">
+  <ct-playlist title="Casual" src="local:casual"></ct-playlist>
+  <ct-playlist title="OC ReMix" src="local:casual-ocremix"></ct-playlist>
+</ct-schedule>
+```
+
+Each playlist has one fixed shuffled order and plays all of it before repeating. In a mix, playlists take equal turns, and a short list plays each song at most once per lineup. In a once slot, only the music after the lead program rotates. The year catalog cannot rotate. A manual replay of a rotating slot lasts as long as the slot.
+
+Relay calculates the day's starting place from the date, so a restart returns to the same song. Song skips and movies that overrun do not change the next day's place. Changing a playlist or a slot time recalculates the rotation, so recently played songs can come up again once.
+
+### Test beside a running station
+
+Set `discovery_port` and `queue_port` in a test configuration, and use another `--bind` port and `host`. Normal receivers do not see a station on other ports.
+
 ## Program guide
 
 Receivers discover the read-only guide through `guide_port` and `guide_revision` in the station announcement. Older receivers can ignore both fields. Use `GET /lancast/forecast` directly on the Relay HTTP port from the LAN. Its version 1 response contains the station identity, forecast revision, generation time, and programs intersecting the next 24 elapsed hours. Program boundaries carry epoch milliseconds, station-local dates, and UTC offsets. The station zone is included when available from the host. Only movie titles and program labels are included.

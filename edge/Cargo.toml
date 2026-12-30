@@ -19,8 +19,8 @@ opt-level = "z"
 strip = true
 
 [dependencies]
-ct-music-core = { git = "https://gitlab.com/clevertree/clevertree-components.git", rev = "e60de7ca096f5773f44b18f7fb027f9d9cf6abc8" }
-ct-music-lan = { git = "https://gitlab.com/clevertree/clevertree-components.git", rev = "e60de7ca096f5773f44b18f7fb027f9d9cf6abc8" }
+ct-music-core = { git = "https://gitlab.com/clevertree/clevertree-components.git", rev = "479bb4a648a2e03cc2f8b51c108973bb2f974b43" }
+ct-music-lan = { git = "https://gitlab.com/clevertree/clevertree-components.git", rev = "479bb4a648a2e03cc2f8b51c108973bb2f974b43" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

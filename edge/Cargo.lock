@@ -116,11 +116,12 @@ dependencies = [
 [[package]]
 name = "ct-music-core"
 version = "0.1.0"
-source = "git+https://gitlab.com/clevertree/clevertree-components.git?rev=e60de7ca096f5773f44b18f7fb027f9d9cf6abc8#e60de7ca096f5773f44b18f7fb027f9d9cf6abc8"
+source = "git+https://gitlab.com/clevertree/clevertree-components.git?rev=479bb4a648a2e03cc2f8b51c108973bb2f974b43#479bb4a648a2e03cc2f8b51c108973bb2f974b43"
 dependencies = [
  "base64",
  "ed25519-compact",
  "rand",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",
@@ -131,7 +132,7 @@ dependencies = [
 [[package]]
 name = "ct-music-lan"
 version = "0.1.0"
-source = "git+https://gitlab.com/clevertree/clevertree-components.git?rev=e60de7ca096f5773f44b18f7fb027f9d9cf6abc8#e60de7ca096f5773f44b18f7fb027f9d9cf6abc8"
+source = "git+https://gitlab.com/clevertree/clevertree-components.git?rev=479bb4a648a2e03cc2f8b51c108973bb2f974b43#479bb4a648a2e03cc2f8b51c108973bb2f974b43"
 dependencies = [
  "ct-music-core",
  "gethostname",
@@ -609,6 +610,15 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
