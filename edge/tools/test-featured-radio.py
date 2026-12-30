@@ -2,9 +2,11 @@
 
 import importlib.util
 import json
+from array import array
+from math import cos, pi, sin
 from pathlib import Path
 import shutil
-from subprocess import run
+from subprocess import run, check_output
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
@@ -63,7 +65,7 @@ class RadioTest(TestCase):
         root = Path(temp.name)
         self.args = SimpleNamespace(
             snapshot=root / "catalog", clearance=root / "clearance.json", media=root / "media",
-            state=root / "state.json", on_air=root / "on-air", max_listeners=2, ffmpeg="ffmpeg",
+            state=root / "state.json", on_air=root / "on-air", max_listeners=2, ffmpeg="ffmpeg", crossfade_ms=0,
         )
         self.args.media.mkdir()
         (self.args.snapshot / "playlists").mkdir(parents=True)
@@ -120,6 +122,49 @@ class RadioTest(TestCase):
         station.refresh(0, "")
         self.assertFalse(station.status()["on_air"])
         self.assertIsNone(station.subscribe())
+
+    def test_crossfade_clock_and_restart(self):
+        self.args.crossfade_ms = 3000
+        station = radio.Station(self.args)
+        station.refresh(0, "")
+        rotation = station.accepted
+        self.assertEqual(rotation.duration, 10000)
+        first, second, _, change = rotation.view(rotation.anchor_ms)
+        self.assertEqual(change, rotation.anchor_ms + 5000)
+        self.assertIsNone(rotation.outgoing(rotation.anchor_ms, 0))
+        self.assertEqual(rotation.view(change + 200)[0], second)
+        self.assertEqual(rotation.outgoing(change + 200, 200), first)
+        self.assertIsNone(rotation.outgoing(change + 3000, 3000))
+        restarted = radio.Station(self.args)
+        restarted.refresh(*restarted.restore())
+        self.assertEqual(restarted.accepted, rotation)
+
+    @skipUnless(shutil.which("ffmpeg"), "FFmpeg is required for the crossfade test")
+    def test_crossfade_contains_both_sources_and_supports_late_join(self):
+        for name, frequency in (("one", 500), ("two", 1000)):
+            run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                 f"sine=frequency={frequency}:sample_rate=44100", "-t", "4",
+                 "-b:a", "128k", str(self.args.media / (name + ".mp3"))], check=True)
+        one = radio.Track("one", "one", self.args.media / "one.mp3", 4000)
+        two = radio.Track("two", "two", self.args.media / "two.mp3", 4000)
+        arguments = radio.ffmpeg_command("ffmpeg", two, 500, 1200, one, 1000)
+        mp3 = check_output(arguments, timeout=6)
+        decoded = run(["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-ac", "1",
+                       "-ar", "8000", "-f", "s16le", "pipe:1"],
+                      input=mp3, capture_output=True, check=True, timeout=5).stdout
+        samples = array("h", decoded)
+        self.assertGreater(len(samples), 8000)
+
+        def tone_energy(start, frequency):
+            clip = samples[start:start + 800]
+            phase = 2 * pi * frequency / 8000
+            return sum(sample * cos(i * phase) for i, sample in enumerate(clip)) ** 2 + sum(
+                sample * sin(i * phase) for i, sample in enumerate(clip)
+            ) ** 2
+
+        self.assertGreater(tone_energy(800, 500), 1e9)
+        self.assertGreater(tone_energy(800, 1000), 1e9)
+        self.assertGreater(tone_energy(5600, 1000), 100 * tone_energy(5600, 500))
 
     def test_cap_and_shutoff(self):
         station = radio.Station(self.args)

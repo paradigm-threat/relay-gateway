@@ -100,7 +100,7 @@ On QNAP, install `tools/keep-relay-media.sh` and create an executable `bin/keep-
 
 ## Public featured radio pilot
 
-Run a supervised Relay Edge radio worker on a Linux host. It uses one shared, continuous shuffle with no time-of-day schedule. A worker can stay idle with its schedule clock running. FFmpeg starts only when a listener connects, copies pre-encoded MP3 packets, and feeds the same stream to all connected listeners. No sound device is required.
+Run a supervised Relay Edge radio worker on a Linux host. It uses one shared, continuous shuffle with no time-of-day schedule. A worker can stay idle with its schedule clock running. FFmpeg starts only when a listener connects, feeds the same stream to all connected listeners, and mixes transitions with FFmpeg. Away from a transition, it can copy pre-encoded MP3 packets. No sound device is required.
 
 ### Refresh the latest curated playlists
 
@@ -144,8 +144,10 @@ python3 /opt/relay-edge/tools/featured-radio.py \
   --snapshot /srv/relay-radio/featured \
   --clearance /etc/relay-radio/clearance.json --media /srv/relay-radio/audio \
   --state /var/lib/relay-radio/state.json --on-air /var/lib/relay-radio/on-air \
-  --port 19082 --max-listeners 10
+  --port 19082 --max-listeners 10 --crossfade-ms 3000
 ```
+
+The shared station clock includes a 3-second crossfade by default. Set `--crossfade-ms 0` to turn it off or choose up to 12000 milliseconds. Relay shortens the overlap for short tracks and skips crossfade when the rotation has one track. Listeners who tune in mid-transition hear the same crossfade at the current station position. The status response reports the effective overlap.
 
 The worker listens on loopback. Configure the station HTTPS proxy to expose only `/listen.mp3` and `/status.json`, disable stream buffering and caching, and set reasonable connection and request limits. Add the HTTPS stream URL to Clevertree Music or open it with a radio player. Start with ten listeners only if the remaining Linode transfer pool supports it. At full use, ten 128 kbps listeners consume about 415 GB in 30 days before overhead. The status endpoint reports process-level audio bytes so operators can compare it with Cloud Manager.
 

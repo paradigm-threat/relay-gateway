@@ -111,12 +111,13 @@ class Rotation:
     revision: str
     anchor_ms: int
     tracks: tuple
+    crossfade_ms: int = 0
     _lock: Lock = field(default_factory=Lock, compare=False, repr=False)
     _cycles: dict = field(default_factory=dict, compare=False, repr=False)
 
     @cached_property
     def duration(self):
-        return sum(track.duration_ms for track in self.tracks)
+        return sum(track.duration_ms - self.crossfade_ms for track in self.tracks)
 
     def _order(self, cycle):
         with self._lock:
@@ -125,7 +126,7 @@ class Rotation:
                 Random(f"{self.revision}:{cycle}").shuffle(order)
                 ends = []
                 for track in order:
-                    ends.append((ends[-1] if ends else 0) + track.duration_ms)
+                    ends.append((ends[-1] if ends else 0) + track.duration_ms - self.crossfade_ms)
                 self._cycles[cycle] = (order, ends)
                 if len(self._cycles) > 2:
                     del self._cycles[next(iter(self._cycles))]
@@ -138,6 +139,38 @@ class Rotation:
         start = ends[index - 1] if index else 0
         following = order[index + 1] if index + 1 < len(order) else self._order(cycle + 1)[0][0]
         return order[index], following, elapsed - start, now_ms + ends[index] - elapsed
+
+
+    def outgoing(self, now_ms, offset_ms):
+        if offset_ms >= self.crossfade_ms or now_ms - offset_ms <= self.anchor_ms:
+            return None
+        return self.view(now_ms - offset_ms - 1)[0]
+
+
+def ffmpeg_command(ffmpeg, track, offset_ms, duration_ms, outgoing=None, crossfade_ms=0):
+    common = [ffmpeg, "-nostdin", "-loglevel", "error"]
+    input_format = ["-protocol_whitelist", "file,pipe", "-f", "mp3"]
+    output = ["-f", "mp3", "-write_xing", "0", "-id3v2_version", "0", "pipe:1"]
+    offset = offset_ms / 1000
+    duration = duration_ms / 1000
+    if outgoing is None:
+        return (common + ["-re", "-ss", str(offset)] + input_format + ["-i", str(track.file)]
+                + ["-map", "0:a:0", "-t", str(duration), "-c:a", "copy"] + output)
+
+    fade = crossfade_ms / 1000
+    tail = (outgoing.duration_ms - crossfade_ms) / 1000
+    audio_format = "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo"
+    # Start the pair at the original overlap boundary, then trim to the playhead
+    # so a listener arriving halfway through hears the correct fade levels.
+    timeline = (
+        f"[0:a]{audio_format},apad=whole_dur={fade},atrim=duration={fade},asetpts=PTS-STARTPTS[tail];"
+        f"[1:a]{audio_format},asetpts=PTS-STARTPTS[head];"
+        f"[tail][head]acrossfade=d={fade}:c1=tri:c2=tri,"
+        f"atrim=start={offset}:duration={duration},asetpts=PTS-STARTPTS,arealtime[mix]"
+    )
+    return (common + ["-ss", str(tail), "-t", str(fade)] + input_format + ["-i", str(outgoing.file)]
+            + input_format + ["-i", str(track.file), "-filter_complex", timeline,
+                              "-map", "[mix]", "-c:a", "libmp3lame", "-b:a", "128k"] + output)
 
 
 class Station:
@@ -183,7 +216,8 @@ class Station:
         cleared_tracks = set(clearance.values())
         unique = {clearance[source].id: clearance[source] for source in self.sources if source in clearance}
         tracks = tuple(unique[key] for key in sorted(unique))
-        digest = sha256()
+        crossfade_ms = min(self.args.crossfade_ms, min(track.duration_ms // 2 for track in tracks)) if len(tracks) > 1 else 0
+        digest = sha256(str(crossfade_ms).encode())
         for track in tracks:
             digest.update(json.dumps((track.id, track.title, str(track.file), track.duration_ms)).encode())
         identity = digest.hexdigest()
@@ -194,7 +228,7 @@ class Station:
                 self.accepted = None
                 self.candidate = None
             elif old is None or not cleared_tracks.issuperset(old.tracks):
-                self.accepted = Rotation(identity, anchor if revision == identity else now, tracks)
+                self.accepted = Rotation(identity, anchor if revision == identity else now, tracks, crossfade_ms)
                 self.candidate = None
             elif identity == old.revision:
                 self.candidate = None
@@ -202,7 +236,7 @@ class Station:
                 if self.candidate is None or self.candidate[0] != identity:
                     self.candidate = (identity, old.view(now)[3])
                 if now >= self.candidate[1]:
-                    self.accepted = Rotation(identity, self.candidate[1], tracks)
+                    self.accepted = Rotation(identity, self.candidate[1], tracks, crossfade_ms)
                     self.candidate = None
             self.air = self.args.on_air.is_file() and self.accepted is not None
             if not self.air:
@@ -230,13 +264,11 @@ class Station:
         with self.lock:
             return self.air and self.args.on_air.is_file() and listener in self.listeners
 
-    def pump(self, track, offset, rotation, end, refresh_at):
-        command = [
-            self.args.ffmpeg, "-nostdin", "-loglevel", "error", "-re",
-            "-ss", str(offset / 1000), "-protocol_whitelist", "file,pipe", "-f", "mp3", "-i", str(track.file),
-            "-map", "0:a:0", "-c:a", "copy", "-f", "mp3", "-write_xing", "0",
-            "-id3v2_version", "0", "pipe:1",
-        ]
+    def pump(self, track, offset, rotation, end, refresh_at, outgoing):
+        duration_ms = track.duration_ms - rotation.crossfade_ms - offset
+        command = ffmpeg_command(
+            self.args.ffmpeg, track, offset, duration_ms, outgoing, rotation.crossfade_ms,
+        )
         try:
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError:
@@ -282,10 +314,13 @@ class Station:
                 refresh_at = time.monotonic() + 2
             with self.lock:
                 active = self.accepted if self.air and self.listeners else None
+            delay = 0.25
             if active is not None:
-                track, _, offset, end = active.view(self.now())
-                self.pump(track, offset, active, end, refresh_at)
-            self.changed.wait(0.25)
+                now = self.now()
+                track, _, offset, end = active.view(now)
+                self.pump(track, offset, active, end, refresh_at, active.outgoing(now, offset))
+                delay = min(delay, max(0, end - self.now()) / 1000)
+            self.changed.wait(delay)
 
     def status(self):
         with self.lock:
@@ -294,6 +329,7 @@ class Station:
             return {
                 "on_air": active is not None, "listeners": len(self.listeners), "bytes_sent": self.bytes_sent,
                 "revision": active.revision if active else None, "now_playing": track.title if track else None,
+                "crossfade_ms": active.crossfade_ms if active else self.args.crossfade_ms,
                 "up_next": following.title if following else None, "position_ms": offset,
             }
 
@@ -369,7 +405,10 @@ def main():
     parser.add_argument("--port", type=int, default=19082)
     parser.add_argument("--max-listeners", type=int, default=10, choices=range(1, 101))
     parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--crossfade-ms", type=int, default=3000)
     args = parser.parse_args()
+    if not 0 <= args.crossfade_ms <= 12000:
+        parser.error("--crossfade-ms must be between 0 and 12000")
     logging.basicConfig(level=logging.INFO)
     station = Station(args)
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(station)) as server:
