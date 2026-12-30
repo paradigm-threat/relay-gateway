@@ -1,0 +1,22 @@
+# Import inside pub1's existing HTTPS catch-all site.
+@pub1_radio_listen {
+	host pub1.relaygateway.net
+	method GET HEAD
+	path /radio/listen.mp3
+}
+handle @pub1_radio_listen {
+	rewrite * /listen.mp3
+	reverse_proxy 127.0.0.1:19082 {
+		flush_interval 250ms
+	}
+}
+
+@pub1_radio_status {
+	host pub1.relaygateway.net
+	method GET
+	path /radio/status.json
+}
+handle @pub1_radio_status {
+	rewrite * /status.json
+	reverse_proxy 127.0.0.1:19082
+}

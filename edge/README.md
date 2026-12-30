@@ -209,3 +209,9 @@ The pub1 pilot playlist contains **Chiptune March** and **Synth Waves** from the
 | --- | ---: | --- |
 | `chiptune-march.mp3` | 12.035 s | `b01b0b7b9f1f5f5834d362c92a82b045b8f67e6749bd30a7875a17d95fbfce7a` |
 | `synth-waves.mp3` | 17.463 s | `f6caf9e75f50a5fdea58b63f55b76a2d8d25d13eeded7916743b0a506c485357` |
+
+### Public endpoint on pub1
+
+Import [the station's Caddy routes](radio-pilot/Caddyfile.pub1-radio) inside the existing HTTPS catch-all site on pub1. They match only the public pub1 hostname and route the two read endpoints to the loopback worker. Validate the full Caddy configuration before reloading. Check that the public stream endpoint returns HTTP 503 with the on-air marker absent.
+
+After verifying the cleared playlist and available transfer, create the existing station marker. Confirm that the [listen URL](https://pub1.relaygateway.net/radio/listen.mp3) responds with `audio/mpeg` and that [status](https://pub1.relaygateway.net/radio/status.json) shows the approved track and effective crossfade. Remove `/var/lib/relay-radio/on-air` to disconnect listeners and return the stream to HTTP 503. Keep the raw media outside the public proxy.
