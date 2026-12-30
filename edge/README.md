@@ -91,3 +91,9 @@ certificate. Keep the existing listener and configuration available for rollback
 ## Move movie overflow to nearby dates
 
 Run `tools/pack-movie-calendar.py` with the current config, a separate output path, and `--from-date YYYY-MM-DD`. The default movie window is five hours. The tool keeps titles that fit on their catalog dates, then tries nearby dates in order of distance, preferring the next day on a tie. Use `--previous-only` to assign overflow to earlier nights only. It fails if a title is too long or cannot be placed within the search window. The original calendar still supplies manual replays. Choose an activation date after any already-aired source or destination dates to avoid automatic repeats during rollout.
+
+## Private media for one scheduled player
+
+A device that runs its own schedule can use a second Relay edge listener with `--lancast-media-only`. Bind a different LAN port and configure `media_receivers` with the approved device’s reserved private IPv4 address. This mode serves only declared media and M3U lists at `/lancast/playlist/<group>.m3u`. It opens no broadcast socket or LANcast control endpoint. The device needs valid local paths for the assigned catalog entries. Keep media paths, device reservations, and config on the NAS.
+
+On QNAP, install `tools/keep-relay-media.sh` and create an executable `bin/keep-relay-private-media` under the hub. The executable invokes the script with the media directory and private bind address. The existing Relay watchdog calls this hook as the service user, using an independent PID and lock. The directory holds the private listener binary, `media.json`, and an empty static root. The watchdog works alongside the existing station.
