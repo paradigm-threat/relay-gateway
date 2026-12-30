@@ -151,6 +151,10 @@ The shared station clock includes a 3-second crossfade by default. Set `--crossf
 
 The worker listens on loopback. Configure the station HTTPS proxy to expose only `/listen.mp3` and `/status.json`, disable stream buffering and caching, and set reasonable connection and request limits. Add the HTTPS stream URL to Clevertree Music or open it with a radio player. Start with ten listeners only if the remaining Linode transfer pool supports it. At full use, ten 128 kbps listeners consume about 415 GB in 30 days before overhead. The status endpoint reports process-level audio bytes so operators can compare it with Cloud Manager.
 
+For a station on the home network, set `--bind` to the host's private address. Public addresses are refused. Add `--encode` when the recordings have mixed sample rates or bit rates, so the stream keeps one format. The worker needs Python 3.7 or later.
+
+The worker checks every approved recording when the clearance list, the playlists or the media folder changes, then keeps the result until the next change. A rotation of 10,000 songs can take several seconds to check on a NAS, so publish updates in one step. After deleting recordings, publish a clearance list without them.
+
 Create the `on-air` file to enable the public stream once ready. Remove it to stop accepting and close active listeners. Start with the file absent. A restart and playlist refresh preserve this choice. The accepted catalog, the local clearance list, and the operator's on-air marker have separate lifecycles.
 
 Run the offline test with `python3 edge/tools/test-featured-radio.py`. It uses synthetic silence when FFmpeg is available. The worker and exporter are the server pilot. Station-scoped Relay publishing and native directory integration require their own wiring.

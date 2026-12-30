@@ -66,6 +66,7 @@ class RadioTest(TestCase):
         self.args = SimpleNamespace(
             snapshot=root / "catalog", clearance=root / "clearance.json", media=root / "media",
             state=root / "state.json", on_air=root / "on-air", max_listeners=2, ffmpeg="ffmpeg", crossfade_ms=0,
+            encode=False,
         )
         self.args.media.mkdir()
         (self.args.snapshot / "playlists").mkdir(parents=True)
@@ -123,6 +124,26 @@ class RadioTest(TestCase):
         self.assertFalse(station.status()["on_air"])
         self.assertIsNone(station.subscribe())
 
+    def test_unchanged_inputs_are_validated_once(self):
+        station = radio.Station(self.args)
+        with mock.patch.object(radio, "approved_tracks", wraps=radio.approved_tracks) as approved:
+            station.refresh(0, "")
+            station.refresh(0, "")
+            self.assertEqual(approved.call_count, 1)
+            self.clearance["tracks"].pop("one")
+            self.write()
+            station.refresh(0, "")
+            self.assertEqual(approved.call_count, 2)
+        self.assertEqual([t.id for t in station.accepted.tracks], ["two"])
+
+    def test_large_rotation_plays_every_song_once_in_a_new_order_each_cycle(self):
+        tracks = tuple(radio.Track(str(i), str(i), Path("x.mp3"), 1000) for i in range(12_000))
+        rotation = radio.Rotation("revision", 0, tracks)
+        cycles = [[rotation.view((cycle * 12_000 + i) * 1000)[0].id for i in range(12_000)] for cycle in (0, 1)]
+        self.assertEqual(len(set(cycles[0])), 12_000)
+        self.assertEqual(set(cycles[0]), set(cycles[1]))
+        self.assertNotEqual(cycles[0], cycles[1])
+
     def test_crossfade_clock_and_restart(self):
         self.args.crossfade_ms = 3000
         station = radio.Station(self.args)
@@ -165,6 +186,18 @@ class RadioTest(TestCase):
         self.assertGreater(tone_energy(800, 500), 1e9)
         self.assertGreater(tone_energy(800, 1000), 1e9)
         self.assertGreater(tone_energy(5600, 1000), 100 * tone_energy(5600, 500))
+
+    @skipUnless(shutil.which("ffmpeg"), "FFmpeg is required for the encoding test")
+    def test_encode_gives_mixed_sources_one_format(self):
+        source = self.args.media / "mono.mp3"
+        run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=22050:cl=mono",
+             "-t", "2", "-b:a", "64k", str(source)], check=True)
+        track = radio.Track("mono", "mono", source, 2000)
+        (self.args.media / "out.mp3").write_bytes(
+            check_output(radio.ffmpeg_command("ffmpeg", track, 0, 1000, encode=True), timeout=6))
+        found = check_output(["ffprobe", "-v", "error", "-show_entries", "stream=sample_rate,channels",
+                              "-of", "csv=p=0", str(self.args.media / "out.mp3")], text=True)
+        self.assertEqual(found.strip(), "44100,2")
 
     def test_cap_and_shutoff(self):
         station = radio.Station(self.args)

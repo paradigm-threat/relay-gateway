@@ -4,9 +4,9 @@
 import argparse
 from bisect import bisect_right
 from dataclasses import dataclass, field
-from functools import cached_property
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
 import json
 import logging
 import os
@@ -112,12 +112,12 @@ class Rotation:
     anchor_ms: int
     tracks: tuple
     crossfade_ms: int = 0
+    duration: int = field(init=False, compare=False)
     _lock: Lock = field(default_factory=Lock, compare=False, repr=False)
     _cycles: dict = field(default_factory=dict, compare=False, repr=False)
 
-    @cached_property
-    def duration(self):
-        return sum(track.duration_ms - self.crossfade_ms for track in self.tracks)
+    def __post_init__(self):
+        object.__setattr__(self, "duration", sum(track.duration_ms - self.crossfade_ms for track in self.tracks))
 
     def _order(self, cycle):
         with self._lock:
@@ -147,15 +147,16 @@ class Rotation:
         return self.view(now_ms - offset_ms - 1)[0]
 
 
-def ffmpeg_command(ffmpeg, track, offset_ms, duration_ms, outgoing=None, crossfade_ms=0):
+def ffmpeg_command(ffmpeg, track, offset_ms, duration_ms, outgoing=None, crossfade_ms=0, encode=False):
     common = [ffmpeg, "-nostdin", "-loglevel", "error"]
     input_format = ["-protocol_whitelist", "file,pipe", "-f", "mp3"]
     output = ["-f", "mp3", "-write_xing", "0", "-id3v2_version", "0", "pipe:1"]
     offset = offset_ms / 1000
     duration = duration_ms / 1000
     if outgoing is None:
+        codec = ["-ar", "44100", "-ac", "2", "-c:a", "libmp3lame", "-b:a", "128k"] if encode else ["-c:a", "copy"]
         return (common + ["-re", "-ss", str(offset)] + input_format + ["-i", str(track.file)]
-                + ["-map", "0:a:0", "-t", str(duration), "-c:a", "copy"] + output)
+                + ["-map", "0:a:0", "-t", str(duration)] + codec + output)
 
     fade = crossfade_ms / 1000
     tail = (outgoing.duration_ms - crossfade_ms) / 1000
@@ -182,6 +183,7 @@ class Station:
         self.accepted = None
         self.candidate = None
         self.sources = []
+        self.loaded = (None, None)
         self.air = False
         self.bytes_sent = 0
         self.clock_start = time.monotonic()
@@ -202,25 +204,45 @@ class Station:
         except (OSError, KeyError, TypeError, ValueError):
             return self.now(), ""
 
-    def refresh(self, anchor, revision):
-        """Apply a validated revision at a track boundary; clearance removal is immediate."""
+    def signature(self):
+        """Identify the current inputs without opening every approved recording."""
+        snapshot = self.args.snapshot.resolve(strict=True)
+        paths = [self.args.clearance, self.args.media, snapshot / "featured.json"]
+        paths += sorted((snapshot / "playlists").glob("*.m3u"))
+        return tuple((str(path), info.st_ino, info.st_size, info.st_mtime_ns)
+                     for path in paths for info in (path.stat(),))
+
+    def load(self):
+        """Validate the inputs once per change; a large library takes seconds to check."""
+        try:
+            key = self.signature()
+        except OSError:
+            key = None
+        if key is not None and key == self.loaded[0]:
+            return self.loaded[1]
         try:
             clearance = approved_tracks(self.args.clearance, self.args.media)
         except (OSError, ValueError):
             LOG.warning("Broadcast clearance unavailable")
             clearance = {}
+            key = None
         try:
             self.sources = featured_sources(self.args.snapshot)
         except (OSError, ValueError):
             LOG.warning("Featured snapshot unavailable; using previous source list")
-        cleared_tracks = set(clearance.values())
+            key = None
         unique = {clearance[source].id: clearance[source] for source in self.sources if source in clearance}
-        tracks = tuple(unique[key] for key in sorted(unique))
+        tracks = tuple(unique[name] for name in sorted(unique))
         crossfade_ms = min(self.args.crossfade_ms, min(track.duration_ms // 2 for track in tracks)) if len(tracks) > 1 else 0
         digest = sha256(str(crossfade_ms).encode())
         for track in tracks:
             digest.update(json.dumps((track.id, track.title, str(track.file), track.duration_ms)).encode())
-        identity = digest.hexdigest()
+        self.loaded = (key, (set(clearance.values()), tracks, crossfade_ms, digest.hexdigest()))
+        return self.loaded[1]
+
+    def refresh(self, anchor, revision):
+        """Apply a validated revision at a track boundary; clearance removal is immediate."""
+        cleared_tracks, tracks, crossfade_ms, identity = self.load()
         now = self.now()
         with self.lock:
             old = self.accepted
@@ -267,7 +289,7 @@ class Station:
     def pump(self, track, offset, rotation, end, refresh_at, outgoing):
         duration_ms = track.duration_ms - rotation.crossfade_ms - offset
         command = ffmpeg_command(
-            self.args.ffmpeg, track, offset, duration_ms, outgoing, rotation.crossfade_ms,
+            self.args.ffmpeg, track, offset, duration_ms, outgoing, rotation.crossfade_ms, self.args.encode,
         )
         try:
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -402,16 +424,25 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("snapshot", "clearance", "media", "state", "on-air"):
         parser.add_argument("--" + name, required=True, type=Path)
+    parser.add_argument("--bind", default="127.0.0.1", help="loopback or a private LAN address")
     parser.add_argument("--port", type=int, default=19082)
     parser.add_argument("--max-listeners", type=int, default=10, choices=range(1, 101))
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--crossfade-ms", type=int, default=3000)
+    parser.add_argument("--encode", action="store_true",
+                        help="encode every song to 128 kbps 44.1 kHz stereo, for libraries with mixed formats")
     args = parser.parse_args()
     if not 0 <= args.crossfade_ms <= 12000:
         parser.error("--crossfade-ms must be between 0 and 12000")
+    try:
+        address = ip_address(args.bind)
+    except ValueError:
+        parser.error("--bind must be an IP address")
+    if not address.is_private or address.is_unspecified:
+        parser.error("--bind must be a loopback or private LAN address")
     logging.basicConfig(level=logging.INFO)
     station = Station(args)
-    with ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(station)) as server:
+    with ThreadingHTTPServer((args.bind, args.port), handler_for(station)) as server:
         Thread(target=station.run, daemon=True).start()
         server.serve_forever()
 
