@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Fleet push guard. Runs before relay-hook-handler on every push that arrives over git://.
+#
+# The rules live on the server (/etc/relay/push-guard), not in the pushed commits, so a push
+# cannot bring its own permission. relay-hook-handler reads .relay.yaml from each pushed commit;
+# without this guard, a commit built on an old "allowUnsigned" revision would pass.
+#
+#   allowed_signers  Known signing keys (ssh-keygen allowed-signers format).
+#   allowed_signers.d/<repo>  Extra keys trusted for that repo only, such as a server job's key.
+#   open_branches    "repo:branch" lines that accept unsigned posts. Never a protected branch.
+#
+# Protected branches: main, master, release, park, users, the repo's HEAD, and publish_branch in the catalog.
+# They cannot be deleted or rewritten, and every new commit must be signed by a known key.
+# Other branches need the same signature unless listed in open_branches.
+#
+# Pushes by local path (server jobs running as relay) have no REMOTE_ADDR and skip the guard.
+set -uo pipefail
+conf="${RELAY_PUSH_GUARD_DIR:-/etc/relay/push-guard}"
+next="${RELAY_PUSH_GUARD_NEXT:-/opt/relay/hooks-relay/pre-receive}"
+input="$(cat)"
+zero=0000000000000000000000000000000000000000
+
+deny() { echo "push guard: $*" >&2; exit 1; }
+
+signed() {
+  local list
+  for list in "$conf/allowed_signers" "$conf/allowed_signers.d/$repo"; do
+    [[ -s "$list" ]] && signed_by "$1" "$list" && return 0
+  done
+  return 1
+}
+
+signed_by() {
+  git cat-file commit "$1" | sed '/^$/q' | grep -q '^gpgsig -----BEGIN SSH SIGNATURE-----' &&
+    git -c gpg.ssh.allowedSignersFile="$2" -c gpg.ssh.program=ssh-keygen verify-commit "$1" >/dev/null 2>&1
+}
+
+if [[ -n "${REMOTE_ADDR:-}" ]]; then
+  [[ -s "$conf/allowed_signers" ]] || deny "no known keys on this server; refusing all pushes"
+  repo="$(basename "$(git rev-parse --absolute-git-dir)" .git)"
+  head="$(git symbolic-ref --quiet --short HEAD || true)"
+  publish=""
+  catalog="${RELAY_MASTER_CATALOG_PATH:-/opt/relay/src/relay-master}/catalog/repos/$repo.json"
+  [[ -r "$catalog" ]] && publish="$(sed -nE 's/^ *"publish_branch": *"([^"]+)".*/\1/p' "$catalog" | sed -n 1p)"
+
+  while read -r old new ref; do
+    [[ -n "$ref" ]] || continue
+    case "$ref" in
+      refs/heads/*) branch="${ref#refs/heads/}" ;;
+      refs/tags/*) branch="" ;;
+      *) deny "$ref is not a branch or tag" ;;
+    esac
+    open=0
+    [[ -n "$branch" ]] && grep -qxF "$repo:$branch" "$conf/open_branches" 2>/dev/null && open=1
+    protected=0
+    case "$branch" in main|master|release|park|users) protected=1 ;; esac
+    [[ -n "$branch" && ( "$branch" == "$head" || "$branch" == "$publish" ) ]] && protected=1
+    # A posting repo may publish its open branch (clevertree-chat-comments:comments); it stays open but cannot be rewritten.
+    [[ $open == 1 && "$branch" =~ ^(main|master|release|park|users)$ ]] && open=0
+
+    if [[ "$new" == "$zero" ]]; then
+      deny "deleting ${branch:-$ref} over git:// is not allowed"
+    fi
+    if [[ "$old" != "$zero" ]]; then
+      if [[ -z "$branch" ]]; then deny "$ref already exists"; fi
+      git merge-base --is-ancestor "$old" "$new" || { [[ $protected == 1 || $open == 1 ]] && deny "$branch cannot be rewritten"; }
+    fi
+    [[ $open == 1 ]] && continue
+
+    if [[ -z "$branch" || "$old" == "$zero" ]]; then
+      # New branch or tag: its tip must be signed, which covers the history under it.
+      commits="$(git rev-parse --verify "$new^{commit}")" || deny "$ref does not point to a commit"
+    else
+      commits="$(git rev-list --reverse "$old..$new")" || deny "could not read the pushed commits"
+    fi
+    for commit in $commits; do
+      signed "$commit" || deny "${branch:-$ref}: commit ${commit:0:10} is not signed by a known key"
+    done
+  done <<<"$input"
+fi
+
+[[ -x "$next" ]] || deny "missing $next"
+exec "$next" "$@" <<<"$input"
