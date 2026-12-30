@@ -792,6 +792,7 @@ link_push_guard() {
   install -d -m 755 "$INSTALL/hooks-relay"
   ln -sfn "$INSTALL/bin/relay-hook-handler" "$INSTALL/hooks-relay/pre-receive"
   ln -sfn "$PUSH_GUARD/pre-receive" "$INSTALL/hooks/pre-receive"
+  ln -sfn "$PUSH_GUARD/reference-transaction" "$INSTALL/hooks/reference-transaction"
 }
 
 # The chat stack (Ergo, chat-edge) runs as relay-chat with /opt/relay/chat as its only

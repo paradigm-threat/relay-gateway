@@ -157,6 +157,14 @@ https:// {
 	handle /chat/* {
 		reverse_proxy 127.0.0.1:8098
 	}
+	# These make a server pull or create repos without a login. Only fleet peers may call them.
+	@server_control {
+		path_regexp (?i)^/+(git-pull|hooks/.*|internal/.*|api/+git/.*)\$
+		not remote_ip 172.234.148.70 172.237.134.22 172.236.146.220 127.0.0.1 ::1
+	}
+	handle @server_control {
+		respond "Not available here." 403
+	}
 	# ClevOS computer-control tools (files, git, packages, power) have no login. Never public.
 	@os_tools path_regexp (?i)^/+api/+mcp/+clevos-os(/.*)?\$
 	handle @os_tools {
