@@ -1,0 +1,15 @@
+{
+  "schema": "relay.radio-game.v1",
+  "tracks": [
+    {
+      "source": "songwalker-originals/chiptune-march.mp3",
+      "ambient": false,
+      "sha256": "b01b0b7b9f1f5f5834d362c92a82b045b8f67e6749bd30a7875a17d95fbfce7a"
+    },
+    {
+      "source": "songwalker-originals/synth-waves.mp3",
+      "ambient": false,
+      "sha256": "f6caf9e75f50a5fdea58b63f55b76a2d8d25d13eeded7916743b0a506c485357"
+    }
+  ]
+}

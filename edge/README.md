@@ -194,6 +194,19 @@ clearance file can play, including media named explicitly by the schedule.
 The service reads the local manifest and clearance file on change, and status
 reports the program and track ID. Keep the audio masters on the radio host.
 
+Pass `--game-catalog /etc/relay-radio/game-catalog.json` to add continuous
+Video Game Radio. Only entries also present in the local clearance file play.
+Identical asset hashes count once. Georgia's Featured program includes those
+game entries, and its Ambient program includes only game entries tagged
+`ambient`. The current audited source catalog covers 6,385 OC ReMix records
+and 5,817 VGMix records. Those counts are catalog metadata; the pilot game
+pool has two separately cleared SongWalker masters.
+
+Both programs share the worker's one listener cap. The game station has its
+own `game-on-air` marker and `game-state.json` in the existing state directory.
+Use the extensionless `/radio/stream` and `/radio/game/stream` HTTPS routes as
+live sources in Music and LANcast. The original Georgia HTTPS paths still work.
+
 The worker listens on loopback. Configure the station HTTPS proxy to expose only `/listen.mp3` and `/status.json`, disable stream buffering and caching, and set reasonable connection and request limits. Add the HTTPS stream URL to Clevertree Music or open it with a radio player. Start with ten listeners only if the remaining Linode transfer pool supports it. At full use, ten 128 kbps listeners consume about 415 GB in 30 days before overhead. The status endpoint reports process-level audio bytes so operators can compare it with Cloud Manager.
 
 For a station on the home network, set `--bind` to the host's private address. Public addresses are refused. Add `--encode` when the recordings have mixed sample rates or bit rates, so the stream keeps one format. The worker needs Python 3.7 or later.

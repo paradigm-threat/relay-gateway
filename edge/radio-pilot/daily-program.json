@@ -46,7 +46,8 @@
         "songwalker-sleep/after-the-blue.mp3",
         "songwalker-sleep/breathing-filter.mp3"
       ],
-      "crossfade_ms": 3000
+      "crossfade_ms": 3000,
+      "include_ambient_game": true
     },
     "featured": {
       "sources": "featured",

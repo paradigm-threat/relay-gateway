@@ -190,6 +190,53 @@ class RadioTest(TestCase):
         self.assertFalse(station.status()["on_air"])
         self.assertIsNone(station.subscribe())
 
+    def test_game_playlist_deduplicates_audio_and_filters_ambient(self):
+        self.args.game_catalog = self.args.snapshot / "game.json"
+        self.args.game_catalog.write_text(json.dumps({
+            "schema": "relay.radio-game.v1", "tracks": [
+                {"source": "private", "sha256": "a"*64, "ambient": True},
+                {"source": "two", "sha256": "a"*64, "ambient": True},
+                {"source": "one", "sha256": "b"*64, "ambient": False},
+                {"source": "unapproved", "sha256": "c"*64, "ambient": True},
+            ],
+        }))
+        self.args.schedule = self.args.snapshot / "schedule.json"
+        self.args.schedule.write_text(json.dumps({
+            "schema": "relay.radio-daily.v1", "timezone": "America/New_York",
+            "slots": [{"start": "08:00", "program": "ambient"},
+                      {"start": "10:00", "program": "featured"}],
+            "programs": {"featured": {"sources": "featured"},
+                         "ambient": {"sources": ["two"], "include_ambient_game": True}},
+        }))
+        station = radio.Station(self.args)
+        station.refresh(0, "")
+        slots = {slot.name: [track.id for track in slot.tracks] for slot in station.accepted.slots}
+        self.assertEqual(slots, {"ambient": ["two", "private"], "featured": ["one", "private", "two"]})
+        game_args = SimpleNamespace(**vars(self.args))
+        game_args.game_only = True
+        game_args.schedule = None
+        game = radio.Station(game_args)
+        game.refresh(0, "")
+        self.assertEqual([track.id for track in game.accepted.tracks], ["private", "one"])
+
+    def test_both_stations_share_limit_and_release_slots(self):
+        pool = radio.ListenerPool(10)
+        georgia = radio.Station(self.args, pool)
+        game = radio.Station(self.args, pool, "video-game")
+        for station in pool.stations:
+            station.refresh(0, "")
+        first, *rest = [georgia.subscribe() for _ in range(5)]
+        second = [game.subscribe() for _ in range(5)]
+        self.assertTrue(all(rest + second + [first]))
+        self.assertEqual(georgia.status()["shared_listeners"], 10)
+        self.assertEqual(game.status()["shared_listeners"], 10)
+        self.assertIsNone(game.subscribe())
+        self.assertIsNone(georgia.subscribe())
+        with georgia.lock:
+            georgia.listeners.remove(first)
+        self.assertIsNotNone(game.subscribe())
+        self.assertEqual(game.status()["listeners"], 6)
+
     def test_shuffle_does_not_repeat_at_cycle_boundaries(self):
         for size in (2, 3, 7):
             tracks = tuple(radio.Track(str(i), str(i), Path("x.mp3"), 1000) for i in range(size))

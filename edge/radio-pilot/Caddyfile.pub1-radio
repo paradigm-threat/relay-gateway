@@ -2,7 +2,7 @@
 @pub1_radio_listen {
 	host pub1.relaygateway.net
 	method GET HEAD
-	path /radio/listen.mp3
+	path /radio/listen.mp3 /radio/stream
 }
 handle @pub1_radio_listen {
 	rewrite * /listen.mp3
@@ -18,5 +18,28 @@ handle @pub1_radio_listen {
 }
 handle @pub1_radio_status {
 	rewrite * /status.json
+	reverse_proxy 127.0.0.1:19082
+}
+
+
+@pub1_game_radio_listen {
+	host pub1.relaygateway.net
+	method GET HEAD
+	path /radio/game/listen.mp3 /radio/game/stream
+}
+handle @pub1_game_radio_listen {
+	rewrite * /game/listen.mp3
+	reverse_proxy 127.0.0.1:19082 {
+		flush_interval 250ms
+	}
+}
+
+@pub1_game_radio_status {
+	host pub1.relaygateway.net
+	method GET
+	path /radio/game/status.json
+}
+handle @pub1_game_radio_status {
+	rewrite * /game/status.json
 	reverse_proxy 127.0.0.1:19082
 }

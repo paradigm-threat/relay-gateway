@@ -3,6 +3,7 @@
 
 import argparse
 from bisect import bisect_right
+from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, time as local_time, timedelta
 from functools import lru_cache
@@ -165,7 +166,7 @@ class Slot:
     fade_ms: int
 
 
-def scheduled_slots(path, clearance, featured, default_fade):
+def scheduled_slots(path, clearance, featured, default_fade, ambient_game=()):
     config = read_json(path)
     if not isinstance(config, dict) or config.get("schema") != "relay.radio-daily.v1":
         raise ValueError("invalid daily radio schedule")
@@ -189,6 +190,8 @@ def scheduled_slots(path, clearance, featured, default_fade):
             tracks = tuple(dict.fromkeys(clearance[item] for item in sources if item in clearance))
         else:
             raise ValueError("invalid radio program sources")
+        if program.get("include_ambient_game") is True:
+            tracks = tuple(dict.fromkeys((*tracks, *ambient_game)))
         fade = program.get("crossfade_ms", default_fade)
         if type(fade) is not int or not 0 <= fade <= 30_000 or not tracks:
             raise ValueError(f"missing cleared recordings or invalid crossfade for {name}")
@@ -281,12 +284,54 @@ def ffmpeg_command(ffmpeg, track, offset_ms, duration_ms, outgoing=None, crossfa
                               "-map", "[mix]", "-c:a", "libmp3lame", "-b:a", "128k"] + output)
 
 
-class Station:
-    def __init__(self, args):
-        self.args = args
+def game_tracks(path, clearance):
+    """Intersect the reviewed game inventory with the independent audio clearance."""
+    if path is None:
+        return (), ()
+    try:
+        catalog = read_json(path)
+        if catalog["schema"] != "relay.radio-game.v1" or not isinstance(catalog["tracks"], list):
+            raise ValueError("invalid game radio catalog")
+        if len(catalog["tracks"]) > MAX_TRACKS:
+            raise ValueError("too many game radio catalog entries")
+        selected = {}
+        seen_assets = set()
+        for row in catalog["tracks"]:
+            source, digest = row["source"], row["sha256"]
+            if not isinstance(source, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+                raise ValueError("invalid game recording identity")
+            if type(row["ambient"]) is not bool:
+                raise ValueError("invalid ambient tag")
+            track = clearance.get(source)
+            if track and digest not in seen_assets and track.id not in selected:
+                selected[track.id] = (track, row["ambient"])
+                seen_assets.add(digest)
+        return (tuple(track for track, _ in selected.values()),
+                tuple(track for track, ambient in selected.values() if ambient))
+    except (OSError, TypeError, ValueError, KeyError) as error:
+        LOG.warning("Game radio catalog unavailable: %s", error)
+        return (), ()
+
+
+class ListenerPool:
+    def __init__(self, limit):
+        self.limit = limit
         self.lock = Lock()
+        self.stations = []
+
+    def count_locked(self):
+        return sum(len(station.listeners) for station in self.stations)
+
+
+class Station:
+    def __init__(self, args, pool=None, name="georgia"):
+        self.args = args
+        self.name = name
+        self.pool = pool if pool is not None else ListenerPool(args.max_listeners)
+        self.lock = self.pool.lock
         self.changed = Event()
         self.listeners = set()
+        self.pool.stations.append(self)
         self.accepted = None
         self.candidate = None
         self.sources = []
@@ -313,11 +358,15 @@ class Station:
 
     def signature(self):
         """Identify the current inputs without opening every approved recording."""
-        snapshot = self.args.snapshot.resolve(strict=True)
-        paths = [self.args.clearance, self.args.media, snapshot / "featured.json"]
-        paths += sorted((snapshot / "playlists").glob("*.m3u"))
-        if getattr(self.args, "schedule", None) is not None:
-            paths.append(self.args.schedule)
+        paths = [self.args.clearance, self.args.media]
+        if not getattr(self.args, "game_only", False):
+            snapshot = self.args.snapshot.resolve(strict=True)
+            paths.append(snapshot / "featured.json")
+            paths += sorted((snapshot / "playlists").glob("*.m3u"))
+        for name in ("schedule", "game_catalog"):
+            path = getattr(self.args, name, None)
+            if path is not None:
+                paths.append(path)
         return tuple((str(path), info.st_ino, info.st_size, info.st_mtime_ns)
                      for path in paths for info in (path.stat(),))
 
@@ -335,19 +384,24 @@ class Station:
             LOG.warning("Broadcast clearance unavailable")
             clearance = {}
             key = None
-        try:
-            self.sources = featured_sources(self.args.snapshot)
-        except (OSError, ValueError):
-            LOG.warning("Featured snapshot unavailable; using previous source list")
-            key = None
-        unique = {clearance[source].id: clearance[source] for source in self.sources if source in clearance}
-        tracks = tuple(unique[name] for name in sorted(unique))
+        games, ambient_game = game_tracks(getattr(self.args, "game_catalog", None), clearance)
+        if getattr(self.args, "game_only", False):
+            tracks = games
+        else:
+            try:
+                self.sources = featured_sources(self.args.snapshot)
+            except (OSError, ValueError):
+                LOG.warning("Featured snapshot unavailable; using previous source list")
+                key = None
+            unique = {clearance[source].id: clearance[source] for source in self.sources if source in clearance}
+            unique.update((track.id, track) for track in games)
+            tracks = tuple(unique[name] for name in sorted(unique))
         crossfade_ms = min(self.args.crossfade_ms, min(track.duration_ms // 2 for track in tracks)) if len(tracks) > 1 else 0
         digest = sha256(str(crossfade_ms).encode())
         daily = None
         if getattr(self.args, "schedule", None) is not None:
             try:
-                daily = scheduled_slots(self.args.schedule, clearance, tracks, crossfade_ms)
+                daily = scheduled_slots(self.args.schedule, clearance, tracks, crossfade_ms, ambient_game)
                 zone, slots = daily
                 digest.update(str(zone).encode())
                 for slot in slots:
@@ -402,7 +456,7 @@ class Station:
 
     def subscribe(self):
         with self.lock:
-            if not self.air or not self.args.on_air.is_file() or len(self.listeners) >= self.args.max_listeners:
+            if not self.air or not self.args.on_air.is_file() or self.pool.count_locked() >= self.pool.limit:
                 return None
             listener = Queue(maxsize=16)
             self.listeners.add(listener)
@@ -484,13 +538,15 @@ class Station:
                 "on_air": active is not None, "listeners": len(self.listeners), "bytes_sent": self.bytes_sent,
                 "revision": active.revision if active else None, "now_playing": track.title if track else None,
                 "crossfade_ms": slot.fade_ms if slot else active.crossfade_ms if active else self.args.crossfade_ms,
-                "program": slot.name if slot else None,
+                "program": slot.name if slot else self.name if self.name == "video-game" else None,
+                "station": self.name,
+                "shared_listeners": self.pool.count_locked(), "shared_limit": self.pool.limit,
                 "track_id": track.id if track else None,
                 "up_next": following.title if following else None, "position_ms": offset,
             }
 
 
-def handler_for(station):
+def handler_for(georgia, game=None):
     class RadioHandler(BaseHTTPRequestHandler):
         def setup(self):
             self.request.settimeout(3)
@@ -499,8 +555,14 @@ def handler_for(station):
         def log_message(self, *_):
             pass
 
+        def route(self):
+            if self.path.startswith("/game/") and game:
+                return game, self.path.removeprefix("/game")
+            return georgia, self.path
+
         def do_HEAD(self):
-            if self.path != "/listen.mp3":
+            station, path = self.route()
+            if path != "/listen.mp3":
                 self.send_error(404)
                 return
             if not station.status()["on_air"]:
@@ -508,11 +570,13 @@ def handler_for(station):
                 return
             self.send_response(200)
             self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
 
         def do_GET(self):
-            if self.path == "/status.json":
+            station, path = self.route()
+            if path == "/status.json":
                 body = json.dumps(station.status()).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -522,7 +586,7 @@ def handler_for(station):
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if self.path != "/listen.mp3":
+            if path != "/listen.mp3":
                 self.send_error(404)
                 return
             listener = station.subscribe()
@@ -532,6 +596,7 @@ def handler_for(station):
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Accel-Buffering", "no")
                 self.end_headers()
@@ -563,6 +628,7 @@ def main():
     parser.add_argument("--max-listeners", type=int, default=10, choices=range(1, 101))
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--schedule", type=Path, help="daily program manifest with an IANA station timezone")
+    parser.add_argument("--game-catalog", type=Path, help="reviewed game tracks for both stations")
     parser.add_argument("--crossfade-ms", type=int, default=3000)
     parser.add_argument("--encode", action="store_true",
                         help="encode every song to 128 kbps 44.1 kHz stereo, for libraries with mixed formats")
@@ -576,9 +642,21 @@ def main():
     if not address.is_private or address.is_unspecified:
         parser.error("--bind must be a loopback or private LAN address")
     logging.basicConfig(level=logging.INFO)
-    station = Station(args)
-    with ThreadingHTTPServer((args.bind, args.port), handler_for(station)) as server:
-        Thread(target=station.run, daemon=True).start()
+    pool = ListenerPool(args.max_listeners)
+    station = Station(args, pool)
+    game = None
+    if args.game_catalog is not None:
+        game_args = copy(args)
+        game_args.game_only = True
+        game_args.schedule = None
+        game_args.state = args.state.with_name("game-state.json")
+        game_args.on_air = args.on_air.with_name("game-on-air")
+        if args.state == game_args.state or args.on_air == game_args.on_air:
+            parser.error("state and air paths for the two stations must be distinct")
+        game = Station(game_args, pool, "video-game")
+    with ThreadingHTTPServer((args.bind, args.port), handler_for(station, game)) as server:
+        for worker in pool.stations:
+            Thread(target=worker.run, daemon=True).start()
         server.serve_forever()
 
 
