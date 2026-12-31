@@ -41,7 +41,11 @@
       "crossfade_ms": 24000
     },
     "ambient": {
-      "sources": [],
+      "sources": [
+        "songwalker-ambient/soft-aperture.mp3",
+        "songwalker-ambient/after-the-blue.mp3",
+        "songwalker-ambient/breathing-filter.mp3"
+      ],
       "include_ambient_game": true,
       "allow_empty": true,
       "crossfade_ms": 3000

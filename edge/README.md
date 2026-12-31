@@ -189,10 +189,13 @@ The [pub1 daily schedule](radio-pilot/daily-program.json) uses Eastern time.
 Georgia plays the generated SongWalker Sleep playlist from 11 p.m. to 8 a.m.,
 with a 24-second crossfade. Ambient is scheduled from 8 to 10 a.m. and 9 to
 11 p.m.; Casual / Featured is scheduled from 10 a.m. to 9 p.m.
-Ambient is reserved for cleared recordings with the Ambient tag, including
-eligible SPC sources after an MP3 broadcast master is prepared. The public
-stream returns HTTP 503 during an empty Ambient or Featured slot. The status
-endpoint still reports the scheduled program and its next handoff.
+The three generated SongWalker Ambient masters are in Ambient and provide
+the daytime Featured lineup until more recordings are ready. The generated
+Sleep playlist stays in the overnight slot. Example tracks stay excluded.
+Additional Ambient recordings must carry the Ambient tag and be provisioned
+as cleared broadcast masters. The public stream returns HTTP 503 if the
+scheduled program has no cleared recordings. Status still reports the next
+handoff.
 
 The game station remains configured with an empty [game catalog](radio-pilot/game-catalog.json)
 and its `game-on-air` marker absent. Both stations share the worker's listener
