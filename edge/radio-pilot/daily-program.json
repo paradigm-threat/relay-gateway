@@ -1,0 +1,56 @@
+{
+  "schema": "relay.radio-daily.v1",
+  "timezone": "America/New_York",
+  "slots": [
+    {
+      "start": "08:00",
+      "program": "ambient"
+    },
+    {
+      "start": "10:00",
+      "program": "featured"
+    },
+    {
+      "start": "21:00",
+      "program": "ambient"
+    },
+    {
+      "start": "23:00",
+      "program": "sleep"
+    }
+  ],
+  "programs": {
+    "sleep": {
+      "sources": [
+        "songwalker-sleep/basalt-quiet.mp3",
+        "songwalker-sleep/under-the-hill.mp3",
+        "songwalker-sleep/slack-tide.mp3",
+        "songwalker-sleep/a-distant-shore.mp3",
+        "songwalker-sleep/mica-layers.mp3",
+        "songwalker-sleep/porch-light.mp3",
+        "songwalker-sleep/shore-and-stillness-air.mp3",
+        "songwalker-sleep/shore-and-stillness-bare.mp3",
+        "songwalker-sleep/shore-and-stillness-color.mp3",
+        "songwalker-sleep/still-water.mp3",
+        "songwalker-sleep/blue-dusk.mp3",
+        "songwalker-sleep/moon-garden.mp3",
+        "songwalker-sleep/warm-tide.mp3",
+        "songwalker-sleep/notes-across-the-dark.mp3",
+        "songwalker-sleep/slowly-layering-harmonics.mp3"
+      ],
+      "crossfade_ms": 24000
+    },
+    "ambient": {
+      "sources": [
+        "songwalker-sleep/soft-aperture.mp3",
+        "songwalker-sleep/after-the-blue.mp3",
+        "songwalker-sleep/breathing-filter.mp3"
+      ],
+      "crossfade_ms": 3000
+    },
+    "featured": {
+      "sources": "featured",
+      "crossfade_ms": 3000
+    }
+  }
+}

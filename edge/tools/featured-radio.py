@@ -3,7 +3,9 @@
 
 import argparse
 from bisect import bisect_right
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime, time as local_time, timedelta
+from functools import lru_cache
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
@@ -18,6 +20,7 @@ from selectors import DefaultSelector, EVENT_READ
 import subprocess
 from threading import Event, Lock, Thread
 import time
+from zoneinfo import ZoneInfo
 
 
 MAX_METADATA = 8 * 1024 * 1024
@@ -119,11 +122,18 @@ class Rotation:
     def __post_init__(self):
         object.__setattr__(self, "duration", sum(track.duration_ms - self.crossfade_ms for track in self.tracks))
 
+    def _shuffle(self, cycle):
+        order = list(self.tracks)
+        # With two tracks, a shuffle can only alternate without a boundary repeat.
+        Random(f"{self.revision}:{0 if len(order) == 2 else cycle}").shuffle(order)
+        return order
+
     def _order(self, cycle):
         with self._lock:
             if cycle not in self._cycles:
-                order = list(self.tracks)
-                Random(f"{self.revision}:{cycle}").shuffle(order)
+                order = self._shuffle(cycle)
+                if cycle > 0 and len(order) > 2 and order[0] == self._shuffle(cycle - 1)[-1]:
+                    order[0], order[1] = order[1], order[0]
                 ends = []
                 for track in order:
                     ends.append((ends[-1] if ends else 0) + track.duration_ms - self.crossfade_ms)
@@ -145,6 +155,103 @@ class Rotation:
         if offset_ms >= self.crossfade_ms or now_ms - offset_ms <= self.anchor_ms:
             return None
         return self.view(now_ms - offset_ms - 1)[0]
+
+
+@dataclass(frozen=True)
+class Slot:
+    start: local_time
+    name: str
+    tracks: tuple
+    fade_ms: int
+
+
+def scheduled_slots(path, clearance, featured, default_fade):
+    config = read_json(path)
+    if not isinstance(config, dict) or config.get("schema") != "relay.radio-daily.v1":
+        raise ValueError("invalid daily radio schedule")
+    zone = ZoneInfo(config["timezone"])
+    programs = config["programs"]
+    slots = []
+    if not 1 <= len(config["slots"]) <= 48:
+        raise ValueError("invalid daily radio slot count")
+    for slot in config["slots"]:
+        start = slot["start"]
+        if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", start):
+            raise ValueError("invalid daily radio start")
+        name = slot["program"]
+        if not isinstance(name, str) or not ID.fullmatch(name):
+            raise ValueError("invalid daily radio program")
+        program = programs[name]
+        sources = program["sources"]
+        if sources == "featured":
+            tracks = featured
+        elif isinstance(sources, list) and all(isinstance(item, str) for item in sources):
+            tracks = tuple(dict.fromkeys(clearance[item] for item in sources if item in clearance))
+        else:
+            raise ValueError("invalid radio program sources")
+        fade = program.get("crossfade_ms", default_fade)
+        if type(fade) is not int or not 0 <= fade <= 30_000 or not tracks:
+            raise ValueError(f"missing cleared recordings or invalid crossfade for {name}")
+        fade = min(fade, min(track.duration_ms // 2 for track in tracks))
+        slots.append(Slot(local_time.fromisoformat(start), name, tracks, fade))
+    slots.sort(key=lambda slot: slot.start)
+    if len({slot.start for slot in slots}) != len(slots):
+        raise ValueError("duplicate daily radio start")
+    return zone, tuple(slots)
+
+
+@dataclass(frozen=True)
+class DailyRotation:
+    revision: str
+    anchor_ms: int
+    zone: ZoneInfo
+    slots: tuple
+
+    @property
+    def tracks(self):
+        return tuple(dict.fromkeys(track for slot in self.slots for track in slot.tracks))
+
+    @lru_cache(maxsize=32)
+    def _day(self, day):
+        return tuple(
+            (round(datetime.combine(day, slot.start, self.zone).timestamp() * 1000), slot)
+            for slot in self.slots
+        )
+
+    @lru_cache(maxsize=32)
+    def _rotation(self, start, slot):
+        return Rotation(f"{self.revision}:{slot.name}:{start}", start, slot.tracks, slot.fade_ms)
+
+    def program(self, now):
+        day = datetime.fromtimestamp(now / 1000, self.zone).date()
+        starts = self._day(day)
+        elapsed = [entry for entry in starts if entry[0] <= now]
+        future = [entry for entry in starts if entry[0] > now]
+        start, slot = elapsed[-1] if elapsed else self._day(day - timedelta(days=1))[-1]
+        end, next_slot = future[0] if future else self._day(day + timedelta(days=1))[0]
+        return start, slot, end, next_slot
+
+    def view(self, now):
+        start, slot, end, next_slot = self.program(now)
+        track, following, offset, next_change = self._rotation(start, slot).view(now)
+        if next_change >= end:
+            following = self._rotation(end, next_slot).view(end)[0]
+        return track, following, offset, min(next_change, end)
+
+    def mix(self, now, offset):
+        start, slot, _, _ = self.program(now)
+        rotation = self._rotation(start, slot)
+        if now - offset != start:
+            return rotation.outgoing(now, offset), slot.fade_ms
+        # A listener joining just after a program change hears the outgoing
+        # recording at the boundary position, even if it was cut short.
+        previous_start, previous_slot, _, _ = self.program(start - 1)
+        outgoing, _, previous_offset, _ = self._rotation(previous_start, previous_slot).view(start - 1)
+        fade = min(max(slot.fade_ms, previous_slot.fade_ms), outgoing.duration_ms - previous_offset - 1,
+                   min(track.duration_ms - slot.fade_ms for track in slot.tracks))
+        if offset >= fade:
+            return None, slot.fade_ms
+        return replace(outgoing, duration_ms=previous_offset + 1 + fade), fade
 
 
 def ffmpeg_command(ffmpeg, track, offset_ms, duration_ms, outgoing=None, crossfade_ms=0, encode=False):
@@ -209,6 +316,8 @@ class Station:
         snapshot = self.args.snapshot.resolve(strict=True)
         paths = [self.args.clearance, self.args.media, snapshot / "featured.json"]
         paths += sorted((snapshot / "playlists").glob("*.m3u"))
+        if getattr(self.args, "schedule", None) is not None:
+            paths.append(self.args.schedule)
         return tuple((str(path), info.st_ino, info.st_size, info.st_mtime_ns)
                      for path in paths for info in (path.stat(),))
 
@@ -235,22 +344,40 @@ class Station:
         tracks = tuple(unique[name] for name in sorted(unique))
         crossfade_ms = min(self.args.crossfade_ms, min(track.duration_ms // 2 for track in tracks)) if len(tracks) > 1 else 0
         digest = sha256(str(crossfade_ms).encode())
+        daily = None
+        if getattr(self.args, "schedule", None) is not None:
+            try:
+                daily = scheduled_slots(self.args.schedule, clearance, tracks, crossfade_ms)
+                zone, slots = daily
+                digest.update(str(zone).encode())
+                for slot in slots:
+                    digest.update(repr(slot).encode())
+                tracks = tuple(dict.fromkeys(track for slot in slots for track in slot.tracks))
+            except (OSError, KeyError, TypeError, ValueError) as error:
+                LOG.warning("Daily radio schedule unavailable: %s", error)
+                tracks = ()
         for track in tracks:
             digest.update(json.dumps((track.id, track.title, str(track.file), track.duration_ms)).encode())
-        self.loaded = (key, (set(clearance.values()), tracks, crossfade_ms, digest.hexdigest()))
+        self.loaded = (key, (set(clearance.values()), tracks, crossfade_ms, digest.hexdigest(), daily))
         return self.loaded[1]
 
     def refresh(self, anchor, revision):
         """Apply a validated revision at a track boundary; clearance removal is immediate."""
-        cleared_tracks, tracks, crossfade_ms, identity = self.load()
+        cleared_tracks, tracks, crossfade_ms, identity, daily = self.load()
         now = self.now()
+
+        def rotation(start):
+            if daily:
+                return DailyRotation(identity, start, *daily)
+            return Rotation(identity, start, tracks, crossfade_ms)
+
         with self.lock:
             old = self.accepted
             if not tracks:
                 self.accepted = None
                 self.candidate = None
             elif old is None or not cleared_tracks.issuperset(old.tracks):
-                self.accepted = Rotation(identity, anchor if revision == identity else now, tracks, crossfade_ms)
+                self.accepted = rotation(anchor if revision == identity else now)
                 self.candidate = None
             elif identity == old.revision:
                 self.candidate = None
@@ -258,7 +385,7 @@ class Station:
                 if self.candidate is None or self.candidate[0] != identity:
                     self.candidate = (identity, old.view(now)[3])
                 if now >= self.candidate[1]:
-                    self.accepted = Rotation(identity, self.candidate[1], tracks, crossfade_ms)
+                    self.accepted = rotation(self.candidate[1])
                     self.candidate = None
             self.air = self.args.on_air.is_file() and self.accepted is not None
             if not self.air:
@@ -286,10 +413,9 @@ class Station:
         with self.lock:
             return self.air and self.args.on_air.is_file() and listener in self.listeners
 
-    def pump(self, track, offset, rotation, end, refresh_at, outgoing):
-        duration_ms = track.duration_ms - rotation.crossfade_ms - offset
+    def pump(self, track, offset, rotation, end, refresh_at, outgoing, fade, duration_ms):
         command = ffmpeg_command(
-            self.args.ffmpeg, track, offset, duration_ms, outgoing, rotation.crossfade_ms, self.args.encode,
+            self.args.ffmpeg, track, offset, duration_ms, outgoing, fade, self.args.encode,
         )
         try:
             process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -340,18 +466,26 @@ class Station:
             if active is not None:
                 now = self.now()
                 track, _, offset, end = active.view(now)
-                self.pump(track, offset, active, end, refresh_at, active.outgoing(now, offset))
+                if isinstance(active, DailyRotation):
+                    outgoing, fade = active.mix(now, offset)
+                else:
+                    outgoing, fade = active.outgoing(now, offset), active.crossfade_ms
+                self.pump(track, offset, active, end, refresh_at, outgoing, fade, end - now)
                 delay = min(delay, max(0, end - self.now()) / 1000)
             self.changed.wait(delay)
 
     def status(self):
         with self.lock:
             active = self.accepted if self.air and self.args.on_air.is_file() else None
-            track, following, offset, _ = active.view(self.now()) if active else (None, None, 0, 0)
+            now = self.now()
+            track, following, offset, _ = active.view(now) if active else (None, None, 0, 0)
+            slot = active.program(now)[1] if isinstance(active, DailyRotation) else None
             return {
                 "on_air": active is not None, "listeners": len(self.listeners), "bytes_sent": self.bytes_sent,
                 "revision": active.revision if active else None, "now_playing": track.title if track else None,
-                "crossfade_ms": active.crossfade_ms if active else self.args.crossfade_ms,
+                "crossfade_ms": slot.fade_ms if slot else active.crossfade_ms if active else self.args.crossfade_ms,
+                "program": slot.name if slot else None,
+                "track_id": track.id if track else None,
                 "up_next": following.title if following else None, "position_ms": offset,
             }
 
@@ -428,6 +562,7 @@ def main():
     parser.add_argument("--port", type=int, default=19082)
     parser.add_argument("--max-listeners", type=int, default=10, choices=range(1, 101))
     parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--schedule", type=Path, help="daily program manifest with an IANA station timezone")
     parser.add_argument("--crossfade-ms", type=int, default=3000)
     parser.add_argument("--encode", action="store_true",
                         help="encode every song to 128 kbps 44.1 kHz stereo, for libraries with mixed formats")

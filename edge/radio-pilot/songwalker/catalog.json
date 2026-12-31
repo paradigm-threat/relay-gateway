@@ -1,0 +1,203 @@
+{
+  "tuning_a4": 432,
+  "tracks": [
+    {
+      "id": "basalt-quiet",
+      "title": "Basalt Quiet",
+      "program": "sleep",
+      "duration_ms": 1860000,
+      "file": "basalt-quiet.mp3",
+      "source": "basalt-quiet.sw",
+      "sha256": "7a4558ecfdd3c18dcb3536101609d90dceb95c90826f63b3732945e901d34f17",
+      "mean_dbfs": -29.5,
+      "peak_dbfs": -19.4
+    },
+    {
+      "id": "under-the-hill",
+      "title": "Under the Hill",
+      "program": "sleep",
+      "duration_ms": 2160000,
+      "file": "under-the-hill.mp3",
+      "source": "under-the-hill.sw",
+      "sha256": "9cd36b6e367663b6ec519cfcbd96baa51b52ee9b4f6eac6ebb1f955d7b940b4a",
+      "mean_dbfs": -29.4,
+      "peak_dbfs": -19.2
+    },
+    {
+      "id": "slack-tide",
+      "title": "Slack Tide",
+      "program": "sleep",
+      "duration_ms": 2520000,
+      "file": "slack-tide.mp3",
+      "source": "slack-tide.sw",
+      "sha256": "ebc5a8d886817cce93b1ac5cabe3af54c9819a3bd9bc31ccf666ca8be197aabc",
+      "mean_dbfs": -29.5,
+      "peak_dbfs": -19.5
+    },
+    {
+      "id": "a-distant-shore",
+      "title": "A Distant Shore",
+      "program": "sleep",
+      "duration_ms": 3000000,
+      "file": "a-distant-shore.mp3",
+      "source": "a-distant-shore.sw",
+      "sha256": "546ff14eeeecdc1c66328338828c1ae8865ea66396e45b9cb9b156128f598c05",
+      "mean_dbfs": -29.4,
+      "peak_dbfs": -19.1
+    },
+    {
+      "id": "mica-layers",
+      "title": "Mica Layers",
+      "program": "sleep",
+      "duration_ms": 2400000,
+      "file": "mica-layers.mp3",
+      "source": "mica-layers.sw",
+      "sha256": "cd983c2741a36099a19121a6ce6bb6a292e0521bbc6d19800820d73b20ce7b02",
+      "mean_dbfs": -29.4,
+      "peak_dbfs": -18.8
+    },
+    {
+      "id": "porch-light",
+      "title": "Porch Light",
+      "program": "sleep",
+      "duration_ms": 2280000,
+      "file": "porch-light.mp3",
+      "source": "porch-light.sw",
+      "sha256": "16a62f119e85120aa5cb93a39b40772741a6c6d07563b6692f597242d43e7bc9",
+      "mean_dbfs": -29.5,
+      "peak_dbfs": -19.2
+    },
+    {
+      "id": "soft-aperture",
+      "title": "Soft Aperture",
+      "program": "ambient",
+      "duration_ms": 2040000,
+      "file": "soft-aperture.mp3",
+      "source": "soft-aperture.sw",
+      "sha256": "6f7d9829c53687f4fc404f33879301d0b08775c0f74a3bf54f9d24600439e222",
+      "mean_dbfs": -29.4,
+      "peak_dbfs": -17.9
+    },
+    {
+      "id": "after-the-blue",
+      "title": "After the Blue",
+      "program": "ambient",
+      "duration_ms": 2820000,
+      "file": "after-the-blue.mp3",
+      "source": "after-the-blue.sw",
+      "sha256": "0fd307c979c5b93303425f69b820ec3a7c1b48c175199453850c2a52c8e928f2",
+      "mean_dbfs": -29.5,
+      "peak_dbfs": -17.7
+    },
+    {
+      "id": "shore-and-stillness-air",
+      "title": "Shore and Stillness \u2014 Air",
+      "program": "sleep",
+      "duration_ms": 2160000,
+      "file": "shore-and-stillness-air.mp3",
+      "source": "shore-and-stillness-air.sw",
+      "sha256": "a1772ceb4cb35b086b9ccc8addcc97d99494ba7c201a95e4cfc25f40d0713033",
+      "mean_dbfs": -29.7,
+      "peak_dbfs": -21.6
+    },
+    {
+      "id": "shore-and-stillness-bare",
+      "title": "Shore and Stillness \u2014 Bare",
+      "program": "sleep",
+      "duration_ms": 1500000,
+      "file": "shore-and-stillness-bare.mp3",
+      "source": "shore-and-stillness-bare.sw",
+      "sha256": "b16c7774b9187074b6ac410a1f292c1e6fea4780a5826dd9a80df84ddd69d199",
+      "mean_dbfs": -29.8,
+      "peak_dbfs": -22.4
+    },
+    {
+      "id": "shore-and-stillness-color",
+      "title": "Shore and Stillness \u2014 Color",
+      "program": "sleep",
+      "duration_ms": 2880000,
+      "file": "shore-and-stillness-color.mp3",
+      "source": "shore-and-stillness-color.sw",
+      "sha256": "a591df60ccb930e4ffdfb25672fc080db174eb23cdbe1712b4d754b65eede790",
+      "mean_dbfs": -29.7,
+      "peak_dbfs": -20.9
+    },
+    {
+      "id": "still-water",
+      "title": "Still Water",
+      "program": "sleep",
+      "duration_ms": 1800000,
+      "file": "still-water.mp3",
+      "source": "still-water.sw",
+      "sha256": "81971d892bce3c0344be681be1864ad12288e25bfac0195fa5b3b80e16bac2a3",
+      "mean_dbfs": -29.5,
+      "peak_dbfs": -17.7
+    },
+    {
+      "id": "blue-dusk",
+      "title": "Blue Dusk",
+      "program": "sleep",
+      "duration_ms": 2400000,
+      "file": "blue-dusk.mp3",
+      "source": "blue-dusk.sw",
+      "sha256": "07ffaeccffa70d2f256b17753381c9846cb854320de69184f820900e9e7f58db",
+      "mean_dbfs": -29.5,
+      "peak_dbfs": -17.5
+    },
+    {
+      "id": "moon-garden",
+      "title": "Moon Garden",
+      "program": "sleep",
+      "duration_ms": 3000000,
+      "file": "moon-garden.mp3",
+      "source": "moon-garden.sw",
+      "sha256": "564e5ea7fbbf733ef7c8cd180609840ce3dbba5ed1c70ea6e7552d02f9262648",
+      "mean_dbfs": -29.5,
+      "peak_dbfs": -17.9
+    },
+    {
+      "id": "warm-tide",
+      "title": "Warm Tide",
+      "program": "sleep",
+      "duration_ms": 2880000,
+      "file": "warm-tide.mp3",
+      "source": "warm-tide.sw",
+      "sha256": "e2ced0a9996840f89891a5d2db6c20413ad1156eaca4f3358a06faa49800af0d",
+      "mean_dbfs": -29.5,
+      "peak_dbfs": -18.4
+    },
+    {
+      "id": "notes-across-the-dark",
+      "title": "Notes Across the Dark",
+      "program": "sleep",
+      "duration_ms": 2640000,
+      "file": "notes-across-the-dark.mp3",
+      "source": "notes-across-the-dark.sw",
+      "sha256": "7721fd0fd7a719d91b2e8e84fc74a5757ad4555032182642fd2376ccfec3a210",
+      "mean_dbfs": -29.5,
+      "peak_dbfs": -22.2
+    },
+    {
+      "id": "slowly-layering-harmonics",
+      "title": "Slowly Layering Harmonics",
+      "program": "sleep",
+      "duration_ms": 2700000,
+      "file": "slowly-layering-harmonics.mp3",
+      "source": "slowly-layering-harmonics.sw",
+      "sha256": "848b973b6a5e0a801956e03f810673a815a5b33353b239af6be637e49750fd93",
+      "mean_dbfs": -29.5,
+      "peak_dbfs": -20.6
+    },
+    {
+      "id": "breathing-filter",
+      "title": "Breathing Filter",
+      "program": "ambient",
+      "duration_ms": 1980000,
+      "file": "breathing-filter.mp3",
+      "source": "breathing-filter.sw",
+      "sha256": "c19078475e5869ee412e07f9ca15801e123af3739c5b50346ad107ea59ff59e4",
+      "mean_dbfs": -29.5,
+      "peak_dbfs": -21.2
+    }
+  ]
+}

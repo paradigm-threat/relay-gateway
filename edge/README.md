@@ -136,7 +136,7 @@ On QNAP, install `tools/keep-relay-media.sh` and create an executable `bin/keep-
 
 ## Public featured radio pilot
 
-Run a supervised Relay Edge radio worker on a Linux host. It uses one shared, continuous shuffle with no time-of-day schedule. A worker can stay idle with its schedule clock running. FFmpeg starts only when a listener connects, feeds the same stream to all connected listeners, and mixes transitions with FFmpeg. Away from a transition, it can copy pre-encoded MP3 packets. No sound device is required.
+Run a supervised Relay Edge radio worker on a Linux host. It uses one shared, continuous shuffle by default. Pass an optional `--schedule` manifest to run daily programs in the station timezone. A worker can stay idle with its schedule clock running. FFmpeg starts only when a listener connects, feeds the same stream to all connected listeners, and mixes transitions with FFmpeg. Away from a transition, it can copy pre-encoded MP3 packets. No sound device is required.
 
 ### Refresh the latest curated playlists
 
@@ -184,6 +184,15 @@ python3 /opt/relay-edge/tools/featured-radio.py \
 ```
 
 The shared station clock includes a 3-second crossfade by default. Set `--crossfade-ms 0` to turn it off or choose up to 12000 milliseconds. Relay shortens the overlap for short tracks and skips crossfade when the rotation has one track. Listeners who tune in mid-transition hear the same crossfade at the current station position. The status response reports the effective overlap.
+
+The [pub1 daily schedule](radio-pilot/daily-program.json) uses America/New_York.
+Sleep starts at 11 p.m., Ambient runs from 8 to 10 a.m. and 9 to 11 p.m., and
+Casual / Featured runs between those Ambient blocks. Sleep uses a 24-second
+crossfade. The [source catalog](radio-pilot/songwalker/catalog.json) identifies
+the prepared SongWalker assets. Only media with an entry in the independent
+clearance file can play, including media named explicitly by the schedule.
+The service reads the local manifest and clearance file on change, and status
+reports the program and track ID. Keep the audio masters on the radio host.
 
 The worker listens on loopback. Configure the station HTTPS proxy to expose only `/listen.mp3` and `/status.json`, disable stream buffering and caching, and set reasonable connection and request limits. Add the HTTPS stream URL to Clevertree Music or open it with a radio player. Start with ten listeners only if the remaining Linode transfer pool supports it. At full use, ten 128 kbps listeners consume about 415 GB in 30 days before overhead. The status endpoint reports process-level audio bytes so operators can compare it with Cloud Manager.
 

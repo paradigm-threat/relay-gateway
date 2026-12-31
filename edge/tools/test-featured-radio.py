@@ -3,6 +3,8 @@
 import importlib.util
 import json
 from array import array
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from math import cos, pi, sin
 from pathlib import Path
 import shutil
@@ -143,6 +145,59 @@ class RadioTest(TestCase):
         self.assertEqual(len(set(cycles[0])), 12_000)
         self.assertEqual(set(cycles[0]), set(cycles[1]))
         self.assertNotEqual(cycles[0], cycles[1])
+
+    def test_daily_programs_follow_eastern_time_and_clearance(self):
+        self.clearance["tracks"]["two"]["duration_ms"] = 8500
+        self.write()
+        self.args.schedule = self.args.snapshot / "schedule.json"
+        self.args.schedule.write_text(json.dumps({
+            "schema": "relay.radio-daily.v1", "timezone": "America/New_York",
+            "slots": [{"start": start, "program": name} for start, name in (
+                ("08:00", "ambient"), ("10:00", "featured"), ("21:00", "ambient"), ("23:00", "sleep")
+            )],
+            "programs": {
+                "sleep": {"sources": ["private"], "crossfade_ms": 2000},
+                "ambient": {"sources": ["two"]},
+                "featured": {"sources": "featured"},
+            },
+        }))
+        eastern = ZoneInfo("America/New_York")
+
+        def instant(day, hour, minute, second=0, month=1):
+            return round(datetime(2026, month, day, hour, minute, second, tzinfo=eastern).timestamp()*1000)
+
+        station = radio.Station(self.args)
+        station.now = lambda: instant(2, 23, 0) - 100
+        station.refresh(0, "")
+        daily = station.accepted
+        self.assertEqual(station.status()["program"], "ambient")
+        self.assertEqual(daily.view(station.now())[1].id, "private")
+        station.now = lambda: instant(2, 23, 0, 1)
+        self.assertEqual(station.status()["program"], "sleep")
+        self.assertEqual(station.status()["track_id"], "private")
+        prior, fade = daily.mix(station.now(), 1000)
+        self.assertEqual(prior.id, "two")
+        self.assertGreater(fade, 1000)
+        station.now = lambda: instant(3, 8, 0)
+        self.assertEqual(station.status()["program"], "ambient")
+        self.assertEqual(daily.program(instant(8, 5, 0, month=3))[2] -
+                         daily.program(instant(8, 5, 0, month=3))[0], 8*3600000)
+        self.assertEqual(daily.program(instant(1, 5, 0, month=11))[2] -
+                         daily.program(instant(1, 5, 0, month=11))[0], 10*3600000)
+        self.clearance["tracks"].pop("private")
+        self.write()
+        station.refresh(0, "")
+        self.assertFalse(station.status()["on_air"])
+        self.assertIsNone(station.subscribe())
+
+    def test_shuffle_does_not_repeat_at_cycle_boundaries(self):
+        for size in (2, 3, 7):
+            tracks = tuple(radio.Track(str(i), str(i), Path("x.mp3"), 1000) for i in range(size))
+            rotation = radio.Rotation("revision", 0, tracks)
+            for cycle in range(1, 20):
+                last = rotation.view(cycle*size*1000-1)[0]
+                first = rotation.view(cycle*size*1000)[0]
+                self.assertNotEqual(last, first)
 
     def test_crossfade_clock_and_restart(self):
         self.args.crossfade_ms = 3000
