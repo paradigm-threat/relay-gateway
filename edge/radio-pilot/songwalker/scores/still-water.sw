@@ -1,6 +1,6 @@
 // 432 Hz | Cmaj9 – Am9 – Fmaj9 – G6sus4 | common tone E4
-track.beatsPerMinute = 40;
-track.tuningPitch = 432;
+song.beatsPerMinute = 40;
+song.tuningPitch = 432;
 song.endMode = 'release';
 const root = Oscillator({type: 'sine', attack: 2.9, decay: 2, sustain: 0.63, release: 3.6});
 const pad = Oscillator({type: 'sine', attack: 3.6, decay: 2.2, sustain: 0.65, release: 5.5});

@@ -1,6 +1,6 @@
 // Original Sleep study, A4 = 432 Hz.
-track.beatsPerMinute = 60;
-track.tuningPitch = 432;
+song.beatsPerMinute = 60;
+song.tuningPitch = 432;
 song.endMode = 'release';
 const heldVoice = Oscillator({type: 'sine', attack: 13, decay: 5, sustain: 0.74, release: 14});
 held(heldVoice);

@@ -1,6 +1,6 @@
 // After the Blue. Original SongWalker sleep study.
-track.beatsPerMinute = 48;
-track.tuningPitch = 432;
+song.beatsPerMinute = 48;
+song.tuningPitch = 432;
 song.endMode = 'release';
 
 const floorVoice = Oscillator({type: 'sine', attack: 7, decay: 5, sustain: 0.70, release: 10});

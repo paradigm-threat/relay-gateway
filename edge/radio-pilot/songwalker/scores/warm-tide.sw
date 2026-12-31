@@ -1,7 +1,7 @@
 // A4 = 432 Hz. Dmaj9 – Bm7 – Gmaj9 – A6sus4.
 // F# stays under the transitions. A low triangle adds quiet body to the sine pads.
-track.beatsPerMinute = 40;
-track.tuningPitch = 432;
+song.beatsPerMinute = 40;
+song.tuningPitch = 432;
 song.endMode = 'release';
 
 const low = Oscillator({type: 'sine', attack: 4.2, decay: 2, sustain: 0.73, release: 5.8});
