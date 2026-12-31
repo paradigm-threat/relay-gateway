@@ -129,9 +129,10 @@
       "duration_ms": 1800000,
       "file": "still-water.mp3",
       "source": "still-water.sw",
-      "sha256": "81971d892bce3c0344be681be1864ad12288e25bfac0195fa5b3b80e16bac2a3",
-      "mean_dbfs": -29.5,
-      "peak_dbfs": -17.7
+      "sha256": "56195c425d11c782894571822d16757ba9c8731e2d424ee32495a39263ecfe27",
+      "mean_dbfs": -31.9,
+      "peak_dbfs": -20.4,
+      "mastering": "8 dB high shelf reduction near 265 Hz"
     },
     {
       "id": "blue-dusk",
@@ -140,9 +141,10 @@
       "duration_ms": 2400000,
       "file": "blue-dusk.mp3",
       "source": "blue-dusk.sw",
-      "sha256": "07ffaeccffa70d2f256b17753381c9846cb854320de69184f820900e9e7f58db",
-      "mean_dbfs": -29.5,
-      "peak_dbfs": -17.5
+      "sha256": "0b4be9d02dd6764eb4c0a864ccf90eca49f933534877f1826975bee09aeaf6d4",
+      "mean_dbfs": -31.2,
+      "peak_dbfs": -19.6,
+      "mastering": "8 dB high shelf reduction near 265 Hz"
     },
     {
       "id": "moon-garden",
@@ -151,9 +153,10 @@
       "duration_ms": 3000000,
       "file": "moon-garden.mp3",
       "source": "moon-garden.sw",
-      "sha256": "564e5ea7fbbf733ef7c8cd180609840ce3dbba5ed1c70ea6e7552d02f9262648",
-      "mean_dbfs": -29.5,
-      "peak_dbfs": -17.9
+      "sha256": "e3ae9f0c8e7a4934aef60615cdeb3a4154b60ef3461a5c1a6c9aca608b552d1c",
+      "mean_dbfs": -31.9,
+      "peak_dbfs": -20.4,
+      "mastering": "8 dB high shelf reduction near 265 Hz"
     },
     {
       "id": "warm-tide",
@@ -162,9 +165,10 @@
       "duration_ms": 2880000,
       "file": "warm-tide.mp3",
       "source": "warm-tide.sw",
-      "sha256": "e2ced0a9996840f89891a5d2db6c20413ad1156eaca4f3358a06faa49800af0d",
-      "mean_dbfs": -29.5,
-      "peak_dbfs": -18.4
+      "sha256": "a98af67a8aac61387f9af969a7cbb5be8b0d6433a9e46ce787fcca442415d98d",
+      "mean_dbfs": -32.3,
+      "peak_dbfs": -21.8,
+      "mastering": "8 dB high shelf reduction near 265 Hz"
     },
     {
       "id": "notes-across-the-dark",
