@@ -11,6 +11,14 @@ use songwalker_core::package::SongPackage;
 const BLOCK: usize = 1024;
 const MAX_INPUT_BYTES: u64 = 5_000_000;
 
+pub(crate) const NSF_UNRESOLVED_STOP_MS: i64 = 600_000;
+
+pub(crate) fn is_nintendo_source(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("nsf") || ext.eq_ignore_ascii_case("nsfe")
+    })
+}
+
 pub fn is_source(path: &Path) -> bool {
     matches!(
         path.extension()
@@ -31,10 +39,18 @@ pub fn run() -> Result<(), String> {
     let subsong = i32::try_from(number(args.next())?).map_err(|e| e.to_string())?;
     let position = number(args.next())?;
     let duration = number(args.next())?;
+    let chip_fade_ms = args.next().map(|arg| number(Some(arg))).transpose()?;
     if args.next().is_some() || position >= duration || duration > 86_400_000 {
         return Err("invalid track bounds".into());
     }
     let path = Path::new(&path);
+    let nintendo = is_nintendo_source(path);
+    if chip_fade_ms.is_some_and(|fade| !nintendo || fade > duration) {
+        return Err("invalid Nintendo fade bounds".into());
+    }
+    if nintendo && duration >= NSF_UNRESOLVED_STOP_MS as u64 {
+        return Err("Nintendo source needs a verified playback duration".into());
+    }
     let mut bytes = Vec::new();
     File::open(path)
         .and_then(|file| file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes))
@@ -89,8 +105,21 @@ pub fn run() -> Result<(), String> {
         })
     } else {
         let mut source = super::chip::Chip::open(bytes, subsong, rate, position)?;
+        let mut remaining = frames;
+        let fade_frames = chip_fade_ms.unwrap_or_else(|| duration.min(5_000)) * u64::from(rate) / 1000;
         encode(&mut encoder, out, frames, |pcm, size| {
             source.fill(&mut pcm[..size * 2])?;
+            if nintendo {
+                for (index, pair) in pcm[..size * 2].chunks_exact_mut(2).enumerate() {
+                    let left = remaining - index as u64 - 1;
+                    if left < fade_frames {
+                        for sample in pair {
+                            *sample = (i64::from(*sample) * left as i64 / fade_frames as i64) as i16;
+                        }
+                    }
+                }
+            }
+            remaining -= size as u64;
             Ok(size)
         })
     }

@@ -94,6 +94,24 @@ class RadioTest(TestCase):
     def playlist(self, name, entries):
         (self.args.snapshot / "playlists" / (name + ".m3u")).write_text("#EXTM3U\n" + entries)
 
+    def test_stale_nintendo_render_is_held_back_without_capping_other_audio(self):
+        stale = "https://example.test/stale%2eNSF?format=raw#track=1"
+        ready = "https://example.test/ready.nsfe#track=2"
+        tracks = self.clearance["tracks"]
+        tracks[stale] = {**tracks.pop("one"), "duration_ms": 600_000}
+        tracks[ready] = {**tracks["two"], "id": "ready", "duration_ms": 25_000}
+        tracks["two"]["duration_ms"] = 1_800_000
+        self.write()
+        self.playlist("primary", "\n".join([stale, ready]))
+        station = radio.Station(self.args)
+        station.refresh(0, "")
+        rotation = station.accepted
+        self.assertEqual({t.id: t.duration_ms for t in rotation.tracks}, {"ready": 25_000, "two": 1_800_000})
+        first, second = rotation.view(rotation.anchor_ms)[0], rotation.view(
+            rotation.anchor_ms + rotation.view(rotation.anchor_ms)[0].duration_ms
+        )[0]
+        self.assertNotEqual(first.id, second.id)
+
     def test_featured_intersection_and_restart(self):
         station = radio.Station(self.args)
         station.refresh(0, "")

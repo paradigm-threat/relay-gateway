@@ -20,6 +20,7 @@ import re
 from selectors import DefaultSelector, EVENT_READ
 import subprocess
 from threading import Event, Lock, Thread
+from urllib.parse import unquote
 import time
 from zoneinfo import ZoneInfo
 
@@ -76,6 +77,10 @@ def approved_tracks(path, media_root):
         file = (root / relative).resolve()
         if root not in file.parents:
             raise ValueError("broadcast media escapes the approved root")
+        source_format = Path(unquote(source.partition("#")[0].partition("?")[0])).suffix.lower()
+        if source_format in {".nsf", ".nsfe"} and spec["duration_ms"] >= 600_000:
+            LOG.warning("Holding back %s because its Nintendo playback duration is unresolved", spec["id"])
+            continue
         track = Track(spec["id"], spec["title"], file, spec["duration_ms"])
         if ids.setdefault(track.id, track) != track:
             raise ValueError("conflicting broadcast track IDs")
