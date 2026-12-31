@@ -185,27 +185,16 @@ python3 /opt/relay-edge/tools/featured-radio.py \
 
 The shared station clock includes a 3-second crossfade by default. Set `--crossfade-ms 0` to turn it off or choose up to 12000 milliseconds. Relay shortens the overlap for short tracks and skips crossfade when the rotation has one track. Listeners who tune in mid-transition hear the same crossfade at the current station position. The status response reports the effective overlap.
 
-The [pub1 daily schedule](radio-pilot/daily-program.json) uses America/New_York.
-Sleep starts at 11 p.m., Ambient runs from 8 to 10 a.m. and 9 to 11 p.m., and
-Casual / Featured runs between those Ambient blocks. Sleep uses a 24-second
-crossfade. The [source catalog](radio-pilot/songwalker/catalog.json) identifies
-the prepared SongWalker assets. Only media with an entry in the independent
-clearance file can play, including media named explicitly by the schedule.
-The service reads the local manifest and clearance file on change, and status
-reports the program and track ID. Keep the audio masters on the radio host.
+The [pub1 daily schedule](radio-pilot/daily-program.json) currently keeps Georgia
+on the generated SongWalker Sleep playlist all day, with a 24-second crossfade.
+The [source catalog](radio-pilot/songwalker/catalog.json) identifies the prepared
+assets. Only recordings on the Sleep list belong in the live clearance file for
+this lineup. Keep the audio masters on the radio host.
 
-Pass `--game-catalog /etc/relay-radio/game-catalog.json` to add continuous
-Video Game Radio. Only entries also present in the local clearance file play.
-Identical asset hashes count once. Georgia's Featured program includes those
-game entries, and its Ambient program includes only game entries tagged
-`ambient`. The current audited source catalog covers 6,385 OC ReMix records
-and 5,817 VGMix records. Those counts are catalog metadata; the pilot game
-pool has two separately cleared SongWalker masters.
-
-Both programs share the worker's one listener cap. The game station has its
-own `game-on-air` marker and `game-state.json` in the existing state directory.
-Use the extensionless `/radio/stream` and `/radio/game/stream` HTTPS routes as
-live sources in Music and LANcast. The original Georgia HTTPS paths still work.
+The game station remains configured with an empty [game catalog](radio-pilot/game-catalog.json)
+and its `game-on-air` marker absent. Both stations share the worker's listener
+cap when enabled. The extensionless `/radio/stream` route remains Georgia's live
+source for Music and LANcast. The original Georgia HTTPS paths still work.
 
 The worker listens on loopback. Configure the station HTTPS proxy to expose only `/listen.mp3` and `/status.json`, disable stream buffering and caching, and set reasonable connection and request limits. Add the HTTPS stream URL to Clevertree Music or open it with a radio player. Start with ten listeners only if the remaining Linode transfer pool supports it. At full use, ten 128 kbps listeners consume about 415 GB in 30 days before overhead. The status endpoint reports process-level audio bytes so operators can compare it with Cloud Manager.
 
@@ -219,7 +208,7 @@ Run the offline test with `python3 edge/tools/test-featured-radio.py`. It uses s
 
 ### Stage on a Relay host
 
-The [off-air pilot files](radio-pilot/) seed named review playlists for Songwalker originals, Lobby Classical, NES/SNES, OC ReMix and VGMix. The Songwalker playlist points to two original pilot recordings. Each remaining playlist is empty until its exact audio entries are approved. They are local station inputs and have no effect on Music's public Featured directory. Keep approval for the source library separate from approval for each arrangement and recording.
+The [off-air pilot files](radio-pilot/) seed named review playlists for Songwalker originals, Lobby Classical, NES/SNES, OC ReMix and VGMix. The example SongWalker playlist is excluded from the public Featured rotation. The pilot genre playlists are empty until their exact audio entries are approved. They are local station inputs and have no effect on Music's public Featured directory. Keep approval for the source library separate from approval for each arrangement and recording.
 
 Copy the worker to `/opt/relay-radio/featured-radio.py`, the pilot config and featured tree to `/etc/relay-radio/`, and the unit to `/etc/systemd/system/`. Provide an empty `/srv/relay-radio/audio` directory. Use the bundled empty clearance file only for a fresh install. Preserve the live clearance file and operator state on updates. The unit has a dedicated identity and may only communicate on loopback. Leave the public reverse proxy and the on-air marker unset while staging.
 

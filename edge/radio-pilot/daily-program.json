@@ -3,19 +3,7 @@
   "timezone": "America/New_York",
   "slots": [
     {
-      "start": "08:00",
-      "program": "ambient"
-    },
-    {
-      "start": "10:00",
-      "program": "featured"
-    },
-    {
-      "start": "21:00",
-      "program": "ambient"
-    },
-    {
-      "start": "23:00",
+      "start": "00:00",
       "program": "sleep"
     }
   ],
@@ -39,19 +27,6 @@
         "songwalker-sleep/slowly-layering-harmonics.mp3"
       ],
       "crossfade_ms": 24000
-    },
-    "ambient": {
-      "sources": [
-        "songwalker-sleep/soft-aperture.mp3",
-        "songwalker-sleep/after-the-blue.mp3",
-        "songwalker-sleep/breathing-filter.mp3"
-      ],
-      "crossfade_ms": 3000,
-      "include_ambient_game": true
-    },
-    "featured": {
-      "sources": "featured",
-      "crossfade_ms": 3000
     }
   }
 }
