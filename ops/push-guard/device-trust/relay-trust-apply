@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Applies what Inbox left in the drop folder on the main server: suspensions first, then new device lists.
+# relay-trust checks every signature, so a file that doesn't belong is ignored and removed.
+set -uo pipefail
+conf="${RELAY_TRUST_DIR:-/etc/relay/push-guard}"
+drop="${RELAY_TRUST_DROP:-/var/lib/relay-trust/drop}"
+trust="${RELAY_TRUST_BIN:-/usr/local/bin/relay-trust}"
+shopt -s nullglob
+for file in "$drop"/*.suspend; do
+  id="$(basename "$file" .suspend)"
+  [[ "$id" =~ ^[a-f0-9]{16}$ ]] && "$trust" suspend "$conf" "$id"
+  rm -f -- "$file"
+done
+for file in "$drop"/*.list; do
+  [[ -f "$file" && ! -L "$file" ]] && "$trust" accept "$conf" "$file"
+  rm -f -- "$file"
+done
+exit 0

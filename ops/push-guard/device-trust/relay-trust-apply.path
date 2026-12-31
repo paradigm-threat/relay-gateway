@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for device list changes and suspensions
+
+[Path]
+DirectoryNotEmpty=/var/lib/relay-trust/drop
+
+[Install]
+WantedBy=multi-user.target

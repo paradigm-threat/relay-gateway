@@ -12,6 +12,8 @@
 #   allowed_signers            Known signing keys (ssh-keygen allowed-signers format).
 #   allowed_signers.d/<repo>   Extra keys trusted for that repo only, such as a server job's key.
 #   open_branches              "repo:branch" lines that accept unsigned posts.
+#   devices.json, suspended    Devices that can approve commits (see device-trust/README.md).
+#   follow                     Present on servers that copy the device list from another server.
 #
 # Published branches: main, master, release, park, users, the repo's HEAD, and publish_branch in the
 # catalog, unless listed in open_branches. They cannot be deleted or rewritten, and every new commit
@@ -20,6 +22,7 @@ set -uo pipefail
 conf="${RELAY_PUSH_GUARD_DIR:-/etc/relay/push-guard}"
 data="${RELAY_REPO_PATH:-/opt/relay/data}"
 next="${RELAY_PUSH_GUARD_NEXT:-/opt/relay/hooks-relay/pre-receive}"
+trust="${RELAY_TRUST_BIN:-/usr/local/bin/relay-trust}"
 hook="$(basename "$0")"
 zero=0000000000000000000000000000000000000000
 
@@ -30,7 +33,16 @@ signed() {
   for list in "$conf/allowed_signers" "$conf/allowed_signers.d/$repo"; do
     [[ -s "$list" ]] && signed_by "$1" "$list" && return 0
   done
-  return 1
+  approved "$1"
+}
+
+# A trusted device, such as the phone, approved this commit for this repo and branch.
+# A server that follows another one refuses these when it can't confirm the device list is current.
+approved() {
+  local when=--live
+  [[ -n "${branch:-}" && -s "$conf/devices.json" && -x "$trust" ]] || return 1
+  [[ -e "$conf/follow" ]] && when=--copy
+  git cat-file commit "$1" | "$trust" check-commit "$conf" "$repo" "$branch" "$when" >/dev/null 2>&1
 }
 
 signed_by() {

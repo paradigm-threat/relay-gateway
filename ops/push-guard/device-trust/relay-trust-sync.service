@@ -1,0 +1,11 @@
+[Unit]
+Description=Copy the trusted device list from the main server
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/relay-trust sync /etc/relay/push-guard
+ProtectSystem=strict
+ReadWritePaths=/etc/relay/push-guard
+ProtectHome=yes
+NoNewPrivileges=yes
