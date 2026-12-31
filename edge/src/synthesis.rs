@@ -102,6 +102,7 @@ impl Worker {
         subsong: u32,
         position: i64,
         duration: i64,
+        chip_fade_ms: Option<u32>,
     ) -> io::Result<Self> {
         let mut command = Command::new(std::env::current_exe()?);
         command
@@ -112,6 +113,9 @@ impl Worker {
             .arg(duration.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped());
+        if let Some(fade) = chip_fade_ms {
+            command.arg(fade.to_string());
+        }
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;

@@ -6,6 +6,12 @@ Archive (.swa) media. Keep the station fallback as ordinary local audio.
 Use the declared duration in milliseconds and an optional zero-based
 `subsong` on NSF or NSFE. A missing file is excluded from the draw.
 
+For Nintendo sources, enter the finite duration from the chip timing planner
+for that subsong. LANcast holds back NSF or NSFE entries of ten minutes or
+more, including the legacy decoder fallback. Set `chip_fade_ms` to the
+planner's fade duration, including zero for a natural ending. If omitted,
+LANcast fades the last five seconds by default.
+
 The station starts one decoder worker and sends 44.1 kHz stereo AAC
 frames to all approved receivers using the existing Live Audio
 announcement. Each receiver has a bounded in-memory delivery queue.

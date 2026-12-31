@@ -14,7 +14,7 @@ use ct_music_lan::{mono_ms, CastHub, Event, Link, Server};
 use serde::{Deserialize, Serialize};
 
 use crate::synthesis::{Broadcast, Worker};
-use crate::synthesis_worker::is_source;
+use crate::synthesis_worker::{is_nintendo_source, is_source, NSF_UNRESOLVED_STOP_MS};
 
 /// Matches `MAX_TRACKS` in `tools/featured-radio.py`.
 const MAX_PLAYLIST: usize = 20_000;
@@ -76,6 +76,8 @@ struct Media {
     duration_ms: i64,
     #[serde(default)]
     subsong: u32,
+    #[serde(default)]
+    chip_fade_ms: Option<u32>,
     /// The queue entry, built at load. Absent when this station cannot play the source.
     #[serde(skip)]
     track: Option<Track>,
@@ -256,6 +258,7 @@ pub struct Station {
     streams: Mutex<usize>,
     broadcast: Arc<Broadcast>,
     subsongs: BTreeMap<String, u32>,
+    chip_fades: BTreeMap<String, Option<u32>>,
     control: Mutex<Option<SyncSender<Control>>>,
     guide: Mutex<Guide>,
     time_zone: Option<String>,
@@ -374,6 +377,7 @@ impl Station {
         }
         let mut files = BTreeMap::new();
         let mut subsongs = BTreeMap::new();
+        let mut chip_fades = BTreeMap::new();
         for item in config
             .playlists
             .values()
@@ -388,8 +392,10 @@ impl Station {
                     && !(item.duration_ms == 0 && !config.media_receivers.is_empty())
                 || (media_type(&item.path).is_none() && !is_source(&item.path))
                 || (is_source(&item.path) && item.duration_ms == 0)
-                || (item.subsong != 0 && !item.path.extension().is_some_and(|ext|
-                    ext.eq_ignore_ascii_case("nsf") || ext.eq_ignore_ascii_case("nsfe")))
+                || (item.subsong != 0 && !is_nintendo_source(&item.path))
+                || item.chip_fade_ms.is_some_and(|fade| {
+                    !is_nintendo_source(&item.path) || i64::from(fade) > item.duration_ms
+                })
                 || !item
                     .path
                     .components()
@@ -399,10 +405,12 @@ impl Station {
             }
             let existing = files.insert(item.id.clone(), item.path.clone());
             let previous_subsong = subsongs.insert(item.id.clone(), item.subsong);
+            let previous_fade = chip_fades.insert(item.id.clone(), item.chip_fade_ms);
             if existing.is_some_and(|path| path != item.path)
                 || previous_subsong.is_some_and(|subsong| subsong != item.subsong)
+                || previous_fade.is_some_and(|fade| fade != item.chip_fade_ms)
             {
-                return Err(invalid("A media ID refers to different sources or subsongs"));
+                return Err(invalid("A media ID refers to different sources, subsongs, or fades"));
             }
         }
         if config.discovery_port == 0 || config.queue_port == 0 {
@@ -429,6 +437,10 @@ impl Station {
             .chain(config.scheduled_calendar.values_mut())
             .flatten()
         {
+            if is_nintendo_source(&row.path) && row.duration_ms >= NSF_UNRESOLVED_STOP_MS {
+                eprintln!("LANcast held back {}: Nintendo source needs a verified playback duration", row.id);
+                continue;
+            }
             row.track = row.queue_track(&origin, live).map(Arc::new);
         }
         let station = Self {
@@ -436,6 +448,7 @@ impl Station {
             schedule,
             files,
             subsongs,
+            chip_fades,
             streams: Mutex::new(0),
             broadcast: Arc::new(Broadcast::default()),
             control: Mutex::new(None),
@@ -1297,7 +1310,7 @@ impl Station {
                         stream_id = stream_id.wrapping_add(1);
                         render = self.path(source).and_then(|path| {
                             Worker::start(self.broadcast.clone(), stream_id, &path,
-                                self.subsongs[&track.id], pos, track.dur).map_err(|error| {
+                                self.subsongs[&track.id], pos, track.dur, self.chip_fades[&track.id]).map_err(|error| {
                                 eprintln!("LANcast could not start synthesis for {}: {error}", track.id);
                             }).ok()
                         }).map(|worker| (worker, track.id.clone(), tick, pos));
@@ -1969,6 +1982,27 @@ mod tests {
     }
 
     #[test]
+    fn stale_nintendo_duration_is_excluded_from_the_live_schedule() {
+        let (fixture, _) = guide_fixture(&calendar_date(clock(wall_ms()).0), 600_000);
+        let config_path = fixture.0.join("config.json");
+        let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+        config["live_synthesis"] = true.into();
+        config["playlists"]["nintendo"] = serde_json::json!([
+            {"id":"stale","title":"Stale","path":"stale.NSF","duration_ms":600_000},
+            {"id":"valid","title":"Valid","path":"valid.nsfe","duration_ms":42_000,"chip_fade_ms":2_000}
+        ]);
+        fs::write(fixture.0.join("stale.NSF"), []).unwrap();
+        fs::write(fixture.0.join("valid.nsfe"), []).unwrap();
+        fs::write(&config_path, config.to_string()).unwrap();
+        let station = Station::load(&config_path).unwrap();
+        let rows = &station.config.playlists["nintendo"];
+        assert!(rows[0].track.is_none());
+        assert_eq!(rows[1].track.as_ref().unwrap().dur, 42_000);
+        assert_eq!(station.chip_fades["valid"], Some(2_000));
+        assert_eq!(station.config.playlists["fallback"][0].track.as_ref().unwrap().dur, 600_000);
+    }
+
+    #[test]
     fn ambient_draw_keeps_playlists_separate_and_works_after_movies() {
         let day = clock(wall_ms()).0;
         let (fixture, _) = guide_fixture(&calendar_date(day), 90_000);
@@ -2331,6 +2365,7 @@ mod tests {
             schedule: Vec::new(),
             files: BTreeMap::new(),
             subsongs: BTreeMap::new(),
+            chip_fades: BTreeMap::new(),
             broadcast: Arc::new(Broadcast::default()),
             streams: Mutex::new(0),
             control: Mutex::new(None),
@@ -2390,6 +2425,7 @@ mod tests {
             ),
             files: BTreeMap::new(),
             subsongs: BTreeMap::new(),
+            chip_fades: BTreeMap::new(),
             broadcast: Arc::new(Broadcast::default()),
             streams: Mutex::new(0),
             control: Mutex::new(None),
