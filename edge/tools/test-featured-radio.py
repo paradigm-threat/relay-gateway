@@ -1,11 +1,15 @@
 """Synthetic, offline tests for the Relay Edge featured station."""
 
 import importlib.util
+from base64 import b64encode
+from hashlib import sha256
+from io import BytesIO
 import json
 from array import array
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from math import cos, pi, sin
+from random import Random
 from pathlib import Path
 import shutil
 from subprocess import run, check_output
@@ -58,6 +62,97 @@ class ExportTest(TestCase):
             exporter.publish(snapshot, next_manifest, playlists)
             self.assertNotEqual(snapshot.resolve(), old)
             self.assertTrue(old.is_dir())
+
+
+class PublisherStagingTest(TestCase):
+    def test_separate_station_grants_and_revocation(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "grants.json"
+            token = "fixture-credential-used-only-in-this-test"
+            header = "Basic " + b64encode(f"source:{token}".encode()).decode()
+            path.write_text(json.dumps({
+                "nobiserv": {"georgia": sha256(token.encode()).hexdigest()},
+            }))
+            self.assertEqual(radio.publisher_for(path, "georgia", header), "nobiserv")
+            self.assertIsNone(radio.publisher_for(path, "video-game", header))
+            self.assertIsNone(radio.publisher_for(path, "georgia", "Basic invalid"))
+            path.write_text("{}")
+            self.assertIsNone(radio.publisher_for(path, "georgia", header))
+
+    def test_authenticated_ingest_accepts_only_a_current_issuer_grant(self):
+        token = "ctmcp_" + "fixture" * 8
+        header = "Basic " + b64encode(f"source:{token}".encode()).decode()
+        active = {
+            "active": True, "scope": "radio.station.publish", "repo": "georgia",
+            "branch": "main", "tool": "publish_radio_source", "account": "clevertree",
+        }
+        with mock.patch.object(radio, "HTTPConnection") as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = json.dumps(active).encode()
+            self.assertEqual(radio.verified_radio_publisher(8790, "fixture", "georgia", header), "clevertree")
+            connection.assert_called_once_with("127.0.0.1", 8790, timeout=2)
+            self.assertEqual(connection.return_value.request.call_args.args[:2],
+                             ("POST", "/mcp/internal/radio-grant"))
+            self.assertIsNone(radio.verified_radio_publisher(8790, "fixture", "video-game", header))
+            for changes in ({"active": False}, {"branch": "staging"}, {"scope": "other"},
+                            {"repo": "video-game"}, {"tool": "other"}):
+                with self.subTest(changes=changes):
+                    response.read.return_value = json.dumps({**active, **changes}).encode()
+                    self.assertIsNone(radio.verified_radio_publisher(8790, "fixture", "georgia", header))
+            response.status = 500
+            self.assertIsNone(radio.verified_radio_publisher(8790, "fixture", "georgia", header))
+
+    def test_chunked_audio_is_bounded_and_requires_complete_frames(self):
+        body = BytesIO(b"4\r\nABCD\r\n2\r\nEF\r\n0\r\n\r\n")
+        self.assertEqual(list(radio.http_audio_chunks(body, True)), [b"ABCD", b"EF"])
+        for payload in (b"10001\r\n", b"4\r\nAB", b"junk\r\n"):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                list(radio.http_audio_chunks(BytesIO(payload), True))
+
+    def test_one_publisher_per_station_and_one_station_per_publisher(self):
+        pool = radio.ListenerPool(10)
+        georgia = radio.DefaultToneStation(SimpleNamespace(), pool, "georgia", ())
+        game = radio.DefaultToneStation(SimpleNamespace(), pool, "video-game", ())
+        self.assertTrue(georgia.reserve("nobiserv"))
+        self.assertFalse(georgia.reserve("other"))
+        self.assertFalse(game.reserve("nobiserv"))
+        georgia.release()
+        self.assertTrue(game.reserve("nobiserv"))
+        self.assertTrue(georgia.reserve("other"))
+
+    def test_bundled_tones_playlist_resolves_local_scores(self):
+        catalog = Path(__file__).parents[1] / "radio-pilot/songwalker/default-server-tones.json"
+        tracks = radio.default_tone_scores(catalog)
+        self.assertTrue(tracks)
+        self.assertTrue(all(track.file.parent == catalog.parent.joinpath("scores").resolve() for track in tracks))
+
+
+    def test_shuffle_spreads_narrated_scores_across_and_between_passes(self):
+        catalog = Path(__file__).parents[1] / "radio-pilot/songwalker/default-server-tones.json"
+        tracks = radio.default_tone_scores(catalog)
+        def draw(seed):
+            playlist = radio.ToneShuffle(tracks, Random(seed))
+            return [playlist.next() for _ in range(200)]
+        played = draw(41)
+        self.assertEqual(set(played), set(tracks))
+        self.assertNotEqual(played, draw(73))
+        self.assertFalse(any(a.announcement and b.announcement for a, b in zip(played, played[1:])))
+
+    def test_announcement_uses_only_station_and_optional_current_count(self):
+        message = radio.station_announcement("Georgia", "status", 8)
+        self.assertIn("Georgia", message)
+        self.assertIn("live feed is offline", message)
+        self.assertNotIn("8", message)
+        self.assertEqual(radio.station_announcement("Georgia", "listeners", None), message)
+        self.assertEqual(radio.station_announcement("Georgia", "listeners", -1), message)
+        self.assertIn("One listener is tuned in", radio.station_announcement("Georgia", "listeners", 1))
+        self.assertIn("4 listeners are tuned in", radio.station_announcement("Georgia", "listeners", 4))
+
+    def test_unavailable_local_voice_falls_back_to_instrumental(self):
+        self.assertIsNone(radio.speech_wav("/nonexistent/local-speaker", "Test."))
+        with mock.patch.object(radio.subprocess, "run", return_value=SimpleNamespace(stdout=b"invalid WAV")):
+            self.assertIsNone(radio.speech_wav("fixture", "Test."))
 
 
 class RadioTest(TestCase):

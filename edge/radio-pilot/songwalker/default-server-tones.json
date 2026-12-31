@@ -1,0 +1,48 @@
+{
+  "schema": "relay.default-server-tones.v1",
+  "title": "Default Server Tones",
+  "tracks": [
+    {
+      "id": "basalt-quiet",
+      "title": "Basalt Quiet",
+      "source": "basalt-quiet.sw"
+    },
+    {
+      "id": "under-the-hill",
+      "title": "Under the Hill",
+      "source": "under-the-hill.sw",
+      "announcement": "status"
+    },
+    {
+      "id": "slack-tide",
+      "title": "Slack Tide",
+      "source": "slack-tide.sw"
+    },
+    {
+      "id": "a-distant-shore",
+      "title": "A Distant Shore",
+      "source": "a-distant-shore.sw"
+    },
+    {
+      "id": "mica-layers",
+      "title": "Mica Layers",
+      "source": "mica-layers.sw",
+      "announcement": "listeners"
+    },
+    {
+      "id": "porch-light",
+      "title": "Porch Light",
+      "source": "porch-light.sw"
+    },
+    {
+      "id": "soft-aperture",
+      "title": "Soft Aperture",
+      "source": "soft-aperture.sw"
+    },
+    {
+      "id": "warm-tide",
+      "title": "Warm Tide",
+      "source": "warm-tide.sw"
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+# Import inside pub1's HTTPS site after the issuer-backed worker is verified.
+@georgia_radio_source {
+	host pub1.relaygateway.net
+	method PUT
+	path /radio/source.mp3
+}
+handle @georgia_radio_source {
+	rewrite * /source.mp3
+	reverse_proxy 127.0.0.1:19082
+}

@@ -2,12 +2,17 @@
 """Relay Edge public audio station. Media is pre-encoded and provisioned locally."""
 
 import argparse
+from io import BytesIO
+from base64 import b64decode
+from binascii import Error as Base64Error
 from bisect import bisect_right
 from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, time as local_time, timedelta
 from functools import lru_cache
 from hashlib import sha256
+from hmac import compare_digest
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 import json
@@ -18,10 +23,13 @@ from queue import Empty, Full, Queue
 from random import Random
 import re
 from selectors import DefaultSelector, EVENT_READ
+from socket import SHUT_RD
 import subprocess
 from threading import Event, Lock, Thread
+from typing import Optional
 from urllib.parse import unquote
 import time
+import wave
 from zoneinfo import ZoneInfo
 
 
@@ -329,6 +337,7 @@ class ListenerPool:
         self.limit = limit
         self.lock = Lock()
         self.stations = []
+        self.publishers = set()
 
     def count_locked(self):
         return sum(len(station.listeners) for station in self.stations)
@@ -486,6 +495,14 @@ class Station:
         with self.lock:
             return listener in self.listeners and self.can_stream(self.now())
 
+    def fanout(self, chunk):
+        """Send a chunk while holding the listener pool lock."""
+        for listener in tuple(self.listeners):
+            try:
+                listener.put_nowait(chunk)
+            except Full:
+                self.listeners.discard(listener)
+
     def pump(self, track, offset, rotation, end, refresh_at, outgoing, fade, duration_ms):
         command = ffmpeg_command(
             self.args.ffmpeg, track, offset, duration_ms, outgoing, fade, self.args.encode,
@@ -511,11 +528,7 @@ class Station:
                     if not chunk:
                         return
                     with self.lock:
-                        for listener in tuple(self.listeners):
-                            try:
-                                listener.put_nowait(chunk)
-                            except Full:
-                                self.listeners.discard(listener)
+                        self.fanout(chunk)
         finally:
             if process.poll() is None:
                 process.kill()
@@ -568,6 +581,362 @@ class Station:
             }
 
 
+@dataclass(frozen=True)
+class DefaultTone:
+    id: str
+    title: str
+    file: Path
+    announcement: Optional[str] = None
+
+
+def default_tone_scores(catalog):
+    """Load a dedicated, bundled playlist without consulting the Sleep program."""
+    bundle = catalog.parent.joinpath("scores").resolve(strict=True)
+    data = read_json(catalog)
+    if data.get("schema") != "relay.default-server-tones.v1":
+        raise ValueError("invalid Default Server Tones playlist")
+    entries = data["tracks"]
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 128:
+        raise ValueError("invalid Default Server Tones playlist size")
+    tracks = []
+    ids = set()
+    for spec in entries:
+        source = spec["source"]
+        if Path(source).name != source or Path(source).suffix != ".sw":
+            raise ValueError("invalid bundled tone score name")
+        path = bundle.joinpath(source).resolve(strict=True)
+        if path.parent != bundle or not path.is_file():
+            raise ValueError("tone score must be a bundled file")
+        track_id, title, announcement = spec["id"], spec["title"], spec.get("announcement")
+        if (not ID.fullmatch(track_id) or track_id in ids or not isinstance(title, str) or not title
+                or announcement not in (None, "status", "listeners")):
+            raise ValueError("invalid bundled tone entry")
+        tracks.append(DefaultTone(track_id, title, path, announcement))
+        ids.add(track_id)
+    if not any(track.announcement is None for track in tracks):
+        raise ValueError("the default playlist must contain instrumental tones")
+    return tuple(tracks)
+
+
+class ToneShuffle:
+    def __init__(self, tracks, rng=None):
+        self.tracks = tracks
+        self.remaining = []
+        self.previous = None
+        self.rng = rng or Random()
+
+    def next(self):
+        if not self.remaining:
+            self.remaining = list(self.tracks)
+            self.rng.shuffle(self.remaining)
+        allowed = [entry for entry in self.remaining if not (
+            self.previous and self.previous.announcement and entry.announcement
+        )]
+        if allowed:
+            entry = next((item for item in allowed if item != self.previous), allowed[0])
+            self.remaining.remove(entry)
+        else:
+            # A narrated-only tail needs one instrumental before the next draw.
+            entry = self.rng.choice([item for item in self.tracks if not item.announcement])
+        self.previous = entry
+        return entry
+
+
+def station_announcement(station_name, kind, listener_count):
+    message = f"You’re listening to {station_name} on the Relay fleet. The live feed is offline, so you’re hearing default tones."
+    if kind == "listeners" and type(listener_count) is int and listener_count >= 0:
+        if listener_count == 1:
+            message += " One listener is tuned in."
+        else:
+            message += f" {listener_count} listeners are tuned in."
+    return message
+
+
+def speech_wav(command, phrase):
+    if not command:
+        return None
+    try:
+        audio = subprocess.run([command, "--stdout", "--stdin"], input=phrase.encode(),
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               check=True, timeout=3).stdout
+        if len(audio) > 2 * 1024 * 1024:
+            return None
+        with wave.open(BytesIO(audio), "rb") as stream:
+            if not stream.getnframes() or not 8000 <= stream.getframerate() <= 48000:
+                return None
+        return audio
+    except (OSError, subprocess.SubprocessError, wave.Error, EOFError):
+        LOG.warning("Local radio speech unavailable; playing tones alone")
+        return None
+
+
+def pipe_speech(fd, voice):
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(voice)
+    except BrokenPipeError:
+        pass
+
+
+class DefaultToneStation(Station):
+    """Play the bundled fallback playlist without a media directory or rendered files."""
+
+    def __init__(self, args, pool, name, tracks):
+        super().__init__(args, pool, name)
+        self.shuffle = ToneShuffle(tracks)
+        self.current = None
+        self.publisher = None
+        self.live = False
+
+    def can_stream(self, now):
+        return self.args.on_air.is_file()
+
+    def run(self):
+        while True:
+            self.changed.clear()
+            with self.lock:
+                if self.listeners and not self.live and self.can_stream(self.now()):
+                    track = self.current = self.shuffle.next()
+                else:
+                    track = self.current = None
+            if track is not None:
+                self.play_score(track)
+            self.changed.wait(0.1)
+
+    def play_score(self, track):
+        voice = None
+        if track.announcement:
+            label = {"georgia": "Georgia", "video-game": "Video Game Music"}[self.name]
+            with self.lock:
+                listener_count = len(self.listeners)
+            voice = speech_wav(self.args.speech_command,
+                               station_announcement(label, track.announcement, listener_count))
+        with self.lock:
+            if self.live or not self.listeners:
+                return
+        read_fd, write_fd = os.pipe()
+        voice_read = voice_write = None
+        renderer = encoder = voice_writer = None
+        try:
+            renderer = subprocess.Popen(
+                [self.args.songwalker, str(track.file), f"/dev/fd/{write_fd}"],
+                pass_fds=(write_fd,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            os.close(write_fd)
+            write_fd = None
+            inputs = ["-f", "wav", "-i", "pipe:0"]
+            mix = []
+            if voice:
+                voice_read, voice_write = os.pipe()
+                inputs += ["-f", "wav", "-i", f"pipe:{voice_read}"]
+                mix = ["-filter_complex",
+                       "[1:a]aresample=44100,aformat=channel_layouts=stereo,volume=0.36,"
+                       "adelay=1500:all=1,apad,asplit[voice][key];"
+                       "[0:a][key]sidechaincompress=threshold=0.02:ratio=5:attack=60:release=450[bed];"
+                       "[bed][voice]amix=inputs=2:duration=first:normalize=0,"
+                       "alimiter=limit=0.9:level=false[out]", "-map", "[out]"]
+            encoder = subprocess.Popen(
+                [self.args.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-re",
+                 *inputs, *mix, "-ar", "44100", "-ac", "2", "-c:a", "libmp3lame", "-b:a", "128k",
+                 "-write_xing", "0", "-id3v2_version", "0", "-flush_packets", "1", "-f", "mp3", "pipe:1"],
+                stdin=read_fd, pass_fds=(voice_read,) if voice else (),
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+            if voice:
+                os.close(voice_read)
+                voice_read = None
+                voice_writer = Thread(target=pipe_speech, args=(voice_write, voice), daemon=True)
+                voice_writer.start()
+                voice_write = None
+            with DefaultSelector() as selector:
+                selector.register(encoder.stdout, EVENT_READ)
+                while self.can_stream(self.now()):
+                    with self.lock:
+                        if not self.listeners or self.live:
+                            return
+                    if not selector.select(0.25):
+                        continue
+                    chunk = os.read(encoder.stdout.fileno(), 4096)
+                    if not chunk:
+                        if renderer.wait(timeout=3) or encoder.wait(timeout=3):
+                            LOG.error("Bundled default tone could not be played: %s", track.id)
+                        return
+                    with self.lock:
+                        if self.live:
+                            return
+                        self.fanout(chunk)
+        except (OSError, subprocess.TimeoutExpired):
+            LOG.exception("Could not play the bundled default tone")
+        finally:
+            for fd in (read_fd, write_fd, voice_read, voice_write):
+                if fd is not None:
+                    os.close(fd)
+            for process in (encoder, renderer):
+                if process is not None:
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait()
+                    if process.stdout:
+                        process.stdout.close()
+            if voice_writer:
+                voice_writer.join(timeout=1)
+
+    def reserve(self, publisher):
+        with self.lock:
+            if self.publisher is not None or publisher in self.pool.publishers:
+                return False
+            self.publisher = publisher
+            self.pool.publishers.add(publisher)
+            return True
+
+    def release(self):
+        with self.lock:
+            self.pool.publishers.discard(self.publisher)
+            self.publisher = None
+            self.live = False
+            self.changed.set()
+
+    def broadcast_live(self, chunks, still_authorized, interrupt):
+        process = subprocess.Popen(
+            [self.args.ffmpeg, "-hide_banner", "-loglevel", "error",
+             "-re", "-f", "mp3", "-probesize", "4096", "-analyzeduration", "0", "-i", "pipe:0",
+             "-ar", "44100", "-ac", "2", "-c:a", "libmp3lame", "-b:a", "128k",
+             "-write_xing", "0", "-id3v2_version", "0", "-flush_packets", "1", "-f", "mp3", "pipe:1"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        done = Event()
+
+        def feed_decoder():
+            try:
+                with process.stdin:
+                    for chunk in chunks:
+                        process.stdin.write(chunk)
+                        process.stdin.flush()
+            except (OSError, ValueError):
+                pass
+            finally:
+                done.set()
+
+        writer = Thread(target=feed_decoder, daemon=True)
+        writer.start()
+        last_audio = time.monotonic()
+        next_grant_check = last_audio + 1
+        try:
+            with DefaultSelector() as selector:
+                selector.register(process.stdout, EVENT_READ)
+                while self.can_stream(self.now()):
+                    now = time.monotonic()
+                    if now >= next_grant_check:
+                        if not still_authorized():
+                            break
+                        next_grant_check = now + 1
+                    if now - last_audio > 5:
+                        break
+                    if not selector.select(0.2):
+                        if done.is_set() and process.poll() is not None:
+                            break
+                        continue
+                    chunk = os.read(process.stdout.fileno(), 4096)
+                    if not chunk:
+                        break
+                    last_audio = time.monotonic()
+                    with self.lock:
+                        self.live = True
+                        self.fanout(chunk)
+        finally:
+            if not done.is_set():
+                interrupt()
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+            process.stdout.close()
+            writer.join(timeout=1)
+
+    def status(self):
+        with self.lock:
+            active = self.can_stream(self.now())
+            track = self.current
+            return {
+                "on_air": active, "source": ("live" if self.live else "fallback") if active else "off-air",
+                "station": self.name, "listeners": len(self.listeners), "bytes_sent": self.bytes_sent,
+                "shared_listeners": self.pool.count_locked(), "shared_limit": self.pool.limit,
+                "program": ("Live" if self.live else "Default Server Tones") if active else None,
+                "now_playing": track.title if track and active and not self.live else None,
+                "track_id": track.id if track and active and not self.live else None,
+            }
+
+
+def publisher_for(path, station, authorization):
+    """Read private staging grants. Values are SHA-256 hashes of random tokens."""
+    if not path or not authorization or not authorization.startswith("Basic "):
+        return None
+    try:
+        name, token = b64decode(authorization[6:], validate=True).split(b":", 1)
+        if name != b"source" or not 32 <= len(token) <= 256:
+            return None
+        presented = sha256(token).hexdigest()
+        for publisher, stations in read_json(path).items():
+            expected = stations.get(station)
+            if isinstance(expected, str) and compare_digest(presented, expected):
+                return publisher
+    except (Base64Error, UnicodeError, OSError, TypeError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def verified_radio_publisher(port, key, station, authorization):
+    """Validate the station bearer with the colocated Clevertree issuer."""
+    if not key or station != "georgia" or not authorization or not authorization.startswith("Basic "):
+        return None
+    try:
+        name, token = b64decode(authorization[6:], validate=True).split(b":", 1)
+        if name != b"source" or not token.startswith(b"ctmcp_") or not 32 <= len(token) <= 256:
+            return None
+        body = json.dumps({"token": token.decode("ascii"), "repo": station})
+    except (Base64Error, UnicodeError, ValueError):
+        return None
+    conn = HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request("POST", "/mcp/internal/radio-grant", body=body,
+                     headers={"Content-Type": "application/json", "X-Relay-Grant-Key": key})
+        response = conn.getresponse()
+        if response.status != 200:
+            return None
+        grant = json.loads(response.read(4096))
+        if not isinstance(grant, dict) or not (
+            grant.get("active") is True and grant.get("scope") == "radio.station.publish"
+            and grant.get("repo") == station and grant.get("branch") == "main"
+            and grant.get("tool") == "publish_radio_source"
+        ):
+            return None
+        who = grant.get("account")
+        return who if isinstance(who, str) and ID.fullmatch(who) else None
+    except (OSError, HTTPException, ValueError):
+        return None
+    finally:
+        conn.close()
+
+
+def http_audio_chunks(stream, chunked):
+    if not chunked:
+        while chunk := stream.read1(8192):
+            yield chunk
+        return
+    while True:
+        line = stream.readline(128)
+        if not re.fullmatch(rb"[0-9a-fA-F]{1,8}\r\n", line):
+            raise ValueError("invalid streaming chunk size")
+        size = int(line, 16)
+        if size == 0:
+            return
+        if size > 64 * 1024:
+            raise ValueError("streaming chunk exceeds 64 KiB")
+        chunk = stream.read(size)
+        if len(chunk) != size or stream.read(2) != b"\r\n":
+            raise ValueError("incomplete audio chunk")
+        yield chunk
+
+
 def handler_for(georgia, game=None):
     class RadioHandler(BaseHTTPRequestHandler):
         def setup(self):
@@ -581,6 +950,52 @@ def handler_for(georgia, game=None):
             if self.path.startswith("/game/") and game:
                 return game, self.path.removeprefix("/game")
             return georgia, self.path
+
+        def do_PUT(self):
+            station, path = self.route()
+            grants = getattr(station.args, "staging_publishers", None)
+            issuer_port = getattr(station.args, "radio_issuer_port", None)
+            if path != "/source.mp3" or not isinstance(station, DefaultToneStation) or not (grants or issuer_port):
+                self.send_error(404)
+                return
+            authorization = self.headers.get("Authorization")
+
+            def authenticate():
+                if issuer_port:
+                    return verified_radio_publisher(issuer_port, os.environ.get("RELAY_RADIO_GRANT_KEY"),
+                                                    station.name, authorization)
+                return publisher_for(grants, station.name, authorization)
+
+            publisher = authenticate()
+            if publisher is None:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Basic realm="Relay radio"')
+                self.end_headers()
+                return
+            encoding = self.headers.get("Transfer-Encoding", "").lower()
+            if self.headers.get_content_type() != "audio/mpeg" or encoding not in ("", "chunked") or self.headers.get("Content-Length"):
+                self.send_error(415, "Expected a streaming MP3 body")
+                return
+            if not station.can_stream(station.now()):
+                self.send_error(503, "Station unavailable")
+                return
+            if not station.reserve(publisher):
+                self.send_error(409, "Station or publisher busy")
+                return
+            try:
+                if self.headers.get("Expect", "").lower() == "100-continue":
+                    self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                station.broadcast_live(
+                    http_audio_chunks(self.rfile, encoding == "chunked"),
+                    lambda: authenticate() == publisher,
+                    lambda: self.connection.shutdown(SHUT_RD),
+                )
+                self.send_response(200)
+                self.end_headers()
+            except OSError:
+                pass
+            finally:
+                station.release()
 
         def do_HEAD(self):
             station, path = self.route()
@@ -654,6 +1069,14 @@ def main():
     parser.add_argument("--crossfade-ms", type=int, default=3000)
     parser.add_argument("--encode", action="store_true",
                         help="encode every song to 128 kbps 44.1 kHz stereo, for libraries with mixed formats")
+    parser.add_argument("--default-tones", type=Path,
+                        help="private staging mode using the bundled Default Server Tones playlist")
+    parser.add_argument("--speech-command", default="espeak-ng",
+                        help="local speech command with --stdout --stdin support")
+    approval = parser.add_mutually_exclusive_group()
+    approval.add_argument("--staging-publishers", type=Path, help="private local staging grant digests")
+    approval.add_argument("--radio-issuer-port", type=int, help="port of the colocated Clevertree radio grant issuer")
+    parser.add_argument("--songwalker", default="songwalker_cli", help="SongWalker renderer command")
     args = parser.parse_args()
     if not 0 <= args.crossfade_ms <= 12000:
         parser.error("--crossfade-ms must be between 0 and 12000")
@@ -663,11 +1086,22 @@ def main():
         parser.error("--bind must be an IP address")
     if not address.is_private or address.is_unspecified:
         parser.error("--bind must be a loopback or private LAN address")
+    if args.staging_publishers is not None and (args.default_tones is None or not address.is_loopback):
+        parser.error("staging publisher intake requires the bundled Default Server Tones playlist and a loopback bind")
+    if args.radio_issuer_port is not None and (
+        not 1 <= args.radio_issuer_port <= 65535 or not address.is_loopback
+        or args.default_tones is None or not os.environ.get("RELAY_RADIO_GRANT_KEY")
+    ):
+        parser.error("radio grant intake requires a loopback worker and a private issuer key")
     logging.basicConfig(level=logging.INFO)
     pool = ListenerPool(args.max_listeners)
-    station = Station(args, pool)
+    try:
+        scores = default_tone_scores(args.default_tones) if args.default_tones is not None else None
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        parser.error(f"invalid Default Server Tones playlist: {error}")
+    station = DefaultToneStation(args, pool, "georgia", scores) if scores else Station(args, pool)
     game = None
-    if args.game_catalog is not None:
+    if args.game_catalog is not None or scores:
         game_args = copy(args)
         game_args.game_only = True
         game_args.schedule = None
@@ -675,7 +1109,7 @@ def main():
         game_args.on_air = args.on_air.with_name("game-on-air")
         if args.state == game_args.state or args.on_air == game_args.on_air:
             parser.error("state and air paths for the two stations must be distinct")
-        game = Station(game_args, pool, "video-game")
+        game = DefaultToneStation(game_args, pool, "video-game", scores) if scores else Station(game_args, pool, "video-game")
     with ThreadingHTTPServer((args.bind, args.port), handler_for(station, game)) as server:
         for worker in pool.stations:
             Thread(target=worker.run, daemon=True).start()
