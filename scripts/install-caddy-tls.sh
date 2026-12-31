@@ -157,6 +157,38 @@ https:// {
 	handle /chat/* {
 		reverse_proxy 127.0.0.1:8098
 	}
+	# These make a server pull or create repos without a login. Only fleet peers may call them.
+	@server_control {
+		path_regexp (?i)^/+(git-pull|hooks/.*|internal/.*|api/+git/.*)\$
+		not remote_ip 172.234.148.70 172.237.134.22 172.236.146.220 127.0.0.1 ::1
+		# Public page code: plain GET/HEAD of /hooks/client/<file>. Matched on the raw request line, so
+		# any percent-encoding, backslash, dot segment, doubled slash or odd case stays blocked.
+		not {
+			method GET HEAD
+			vars_regexp {http.request.orig_uri} ^/hooks/client(/[A-Za-z0-9_@~+-][A-Za-z0-9._@~+-]*)+([?].*)?\$
+		}
+	}
+	handle @server_control {
+		respond "Not available here." 403
+	}
+	# ClevOS computer-control tools (files, git, packages, power) have no login. Never public.
+	@os_tools path_regexp (?i)^/+api/+mcp/+clevos-os(/.*)?\$
+	handle @os_tools {
+		respond "Not available here." 403
+	}
+	# The gateway commits anonymous PUT/DELETE to any repo that allows unsigned commits. Refuse them here.
+	# fan-edits accepts posts to its comments and dev branches only, never main.
+	@anonymous_write {
+		method PUT DELETE
+		not path /api/*
+		not {
+			host flashbackrepository.org www.flashbackrepository.org fan-edits.pub1.relaygateway.net
+			vars {http.request.header.X-Relay-Branch} comments dev
+		}
+	}
+	handle @anonymous_write {
+		respond "Uploads are not accepted here." 403
+	}
 	handle {
 		reverse_proxy 127.0.0.1:${UPSTREAM} {
 			transport http {

@@ -782,6 +782,17 @@ install_binaries() {
   for h in pre-receive post-receive post-update update; do
     ln -sf "$INSTALL/bin/relay-hook-handler" "$INSTALL/hooks/$h"
   done
+  link_push_guard
+}
+
+# A redeploy must keep the push guard (ops/push-guard) in front of relay-hook-handler.
+PUSH_GUARD=/etc/relay/push-guard/hooks
+link_push_guard() {
+  [[ -x "$PUSH_GUARD/pre-receive" ]] || return 0
+  install -d -m 755 "$INSTALL/hooks-relay"
+  ln -sfn "$INSTALL/bin/relay-hook-handler" "$INSTALL/hooks-relay/pre-receive"
+  ln -sfn "$PUSH_GUARD/pre-receive" "$INSTALL/hooks/pre-receive"
+  ln -sfn "$PUSH_GUARD/reference-transaction" "$INSTALL/hooks/reference-transaction"
 }
 
 # The chat stack (Ergo, chat-edge) runs as relay-chat with /opt/relay/chat as its only
@@ -793,8 +804,10 @@ restore_chat_owner() {
 }
 
 write_gitconfig_hooks() {
-  git config --file /etc/gitconfig core.hooksPath "$INSTALL/hooks" 2>/dev/null || \
-    printf '[core]\n\thooksPath = %s\n' "$INSTALL/hooks" >>/etc/gitconfig
+  local hooks="$INSTALL/hooks"
+  [[ -x "$PUSH_GUARD/pre-receive" ]] && hooks="$PUSH_GUARD"
+  git config --file /etc/gitconfig core.hooksPath "$hooks" 2>/dev/null || \
+    printf '[core]\n\thooksPath = %s\n' "$hooks" >>/etc/gitconfig
   # Belt-and-suspenders: anonymous receive-pack matches --enable=receive-pack on git daemon.
   git config --file /etc/gitconfig daemon.receivepack true 2>/dev/null || \
     printf '\n[daemon]\n\treceivepack = true\n' >>/etc/gitconfig
@@ -2018,7 +2031,8 @@ maybe_validate_deploy_ssh_key() {
 maybe_ufw() {
   command -v ufw >/dev/null || return 0
   ufw allow 22/tcp 2>/dev/null || true
-  ufw allow "$HTTP_PORT/tcp" 2>/dev/null || true
+  # With the push guard on, the gateway port is limited to fleet peers; sites use Caddy on 80/443.
+  [[ -x "$PUSH_GUARD/pre-receive" ]] || ufw allow "$HTTP_PORT/tcp" 2>/dev/null || true
   ufw allow "$GIT_PORT/tcp" 2>/dev/null || true
   local piper_en
   piper_en="$(jq -r '.features.piper_tts.enabled // false' "$FEATURES_JSON" 2>/dev/null || echo false)"

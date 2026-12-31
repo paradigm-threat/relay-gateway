@@ -1,0 +1,3 @@
+# Known signing keys for every fleet repo. Root-owned; edit on each server.
+relay-catalog-signing namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILanag4UriR/4IatVhRxv59gG6/5xEt6ccg/jzINE3R9
+paradigm-threat-signing namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIACk5sziqzdeqWPlUGoXxNvQ4lVqmo0mqBHSJO2C7cQ8
