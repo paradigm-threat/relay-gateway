@@ -1,0 +1,11 @@
+[Unit]
+Description=Apply device list changes and suspensions from Inbox
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/relay-trust/relay-trust-apply
+ProtectSystem=strict
+ReadWritePaths=/etc/relay/push-guard /var/lib/relay-trust
+ProtectHome=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
