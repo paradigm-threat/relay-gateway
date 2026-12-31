@@ -10,7 +10,7 @@ here="$(cd "$(dirname "$0")" && pwd)"; conf=/etc/relay/push-guard
 install -d /usr/local/lib/relay-trust; install -d -m 700 /var/lib/relay-trust /var/lib/relay-trust/drop
 put() { install -m "$1" "$2" "$3.new"; mv -f "$3.new" "$3"; }
 put 755 "$here/relay-trust" /usr/local/bin/relay-trust
-/usr/local/bin/relay-trust 2>&1 | grep -q '^relay-trust' || { echo "relay-trust does not run here" >&2; exit 1; }
+[[ "$(/usr/local/bin/relay-trust 2>&1 || true)" == relay-trust:* ]] || { echo "relay-trust does not run here" >&2; exit 1; }
 [[ -s "$conf/root_signers" ]] || put 644 "$here/root_signers" "$conf/root_signers"
 cp -p "$conf/push-guard" "$conf/push-guard.bak"
 if [[ "$role" == main ]]; then
