@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 use tracing::{error, info, warn};
 
+use crate::catalog_policy::CatalogRepoRecord;
 use crate::git::hooks::HookContext;
 use crate::git::{branch_operation_mutex, ensure_indexed, read_relay_config};
 use crate::notify;
@@ -48,6 +49,30 @@ fn read_catalog_at(repo_path: &Path, commit: &str) -> Option<CatalogFile> {
         return None;
     }
     serde_json::from_slice(&out.stdout).ok()
+}
+
+fn repo_policy_at(
+    master: &git2::Repository,
+    revision: &str,
+    slug: &str,
+) -> Result<Option<CatalogRepoRecord>, String> {
+    crate::peer_hook::validate_repo_slug(slug).map_err(|e| e.to_string())?;
+    let object = master.revparse_single(revision).map_err(|e| e.to_string())?;
+    let tree = object.peel_to_tree().map_err(|e| e.to_string())?;
+    let path = format!("catalog/repos/{slug}.json");
+    let entry = match tree.get_path(Path::new(&path)) {
+        Ok(entry) => entry,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let blob = entry.to_object(master).and_then(|object| object.peel_to_blob())
+        .map_err(|e| e.to_string())?;
+    let record: CatalogRepoRecord = serde_json::from_slice(blob.content())
+        .map_err(|e| format!("invalid {path}: {e}"))?;
+    if record.repo != slug {
+        return Err(format!("repo policy {path} names a different repo"));
+    }
+    Ok(Some(record))
 }
 
 fn bare_path(root: &Path, slug: &str) -> PathBuf {
@@ -114,7 +139,7 @@ fn bare_is_shallow(bare: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn clone_bare(url: &str, dest: &Path, depth: Option<u32>) -> Result<(), String> {
+fn clone_bare(url: &str, dest: &Path, depth: Option<u32>, no_tags: bool) -> Result<(), String> {
     if dest.exists() {
         std::fs::remove_dir_all(dest).map_err(|e| format!("rm before clone: {}", e))?;
     }
@@ -123,6 +148,9 @@ fn clone_bare(url: &str, dest: &Path, depth: Option<u32>) -> Result<(), String> 
     }
     let mut cmd = Command::new("git");
     cmd.arg("clone").arg("--bare");
+    if no_tags {
+        cmd.arg("--no-tags");
+    }
     if let Some(d) = depth.filter(|&x| x > 0) {
         cmd.arg("--depth").arg(d.to_string());
     }
@@ -211,6 +239,7 @@ fn replace_bare_transactionally(
     slug: &str,
     entry: &CatalogRepoEntry,
     depth: Option<u32>,
+    catalog: Option<&CatalogRepoRecord>,
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(root).map_err(|e| format!("mkdir data root: {e}"))?;
     let dest = bare_path(root, slug);
@@ -218,8 +247,17 @@ fn replace_bare_transactionally(
     let backup = sidecar_path(root, slug, "backup");
 
     let prepare = (|| {
-        clone_bare(&entry.url, &staging, depth)?;
+        let signed = catalog.filter(|record| record.require_signed_history);
+        if let Some(record) = signed {
+            if record.publish_branch != entry.branch || record.relay_root_commit != entry.relay_root_commit {
+                return Err("catalog entry and signed-history policy disagree".into());
+            }
+        }
+        clone_bare(&entry.url, &staging, if signed.is_some() { None } else { depth }, signed.is_some())?;
         deepen_and_verify_root(&staging, &entry.branch, &entry.relay_root_commit)?;
+        if let Some(record) = signed {
+            crate::git::enforce_catalog_admission(&staging, record)?;
+        }
         set_symbolic_head(&staging, &entry.branch)?;
         Ok::<(), String>(())
     })();
@@ -300,6 +338,7 @@ pub fn apply_catalog_tip_change(
         .and_then(|s| s.parse().ok())
         .or(Some(1u32));
 
+    let master = git2::Repository::open_bare(relay_master_bare).map_err(|e| e.to_string())?;
     let mut touched = Vec::new();
 
     for slug in old_cat.repos.keys() {
@@ -318,7 +357,8 @@ pub fn apply_catalog_tip_change(
             continue;
         }
         info!(%slug, url = %entry.url, "catalog apply: preparing replacement bare");
-        let dest = replace_bare_transactionally(&root, slug, entry, depth)?;
+        let policy = repo_policy_at(&master, new_commit, slug)?;
+        let dest = replace_bare_transactionally(&root, slug, entry, depth, policy.as_ref())?;
         warm_index_if_needed(&dest, &entry.branch, &entry.relay_root_commit);
         touched.push(slug.clone());
     }
@@ -588,7 +628,7 @@ mod tests {
         std::fs::create_dir_all(&data_root).unwrap();
         let (source_path, source_tip) = source_bare_with_main_commit(workspace.path());
         let dest = bare_path(&data_root, "fixture-repo");
-        clone_bare(&format!("file://{}", source_path.display()), &dest, Some(0)).unwrap();
+        clone_bare(&format!("file://{}", source_path.display()), &dest, Some(0), false).unwrap();
 
         let bad_entry = CatalogRepoEntry {
             url: format!(
@@ -598,7 +638,7 @@ mod tests {
             relay_root_commit: source_tip.clone(),
             branch: "main".into(),
         };
-        let err = replace_bare_transactionally(&data_root, "fixture-repo", &bad_entry, Some(0))
+        let err = replace_bare_transactionally(&data_root, "fixture-repo", &bad_entry, Some(0), None)
             .unwrap_err();
         assert!(err.contains("git clone failed"), "{err}");
 
@@ -640,7 +680,7 @@ mod tests {
         };
 
         let dest =
-            replace_bare_transactionally(&data_root, "fixture-repo", &entry, Some(0)).unwrap();
+            replace_bare_transactionally(&data_root, "fixture-repo", &entry, Some(0), None).unwrap();
         let actual_tip = Command::new("git")
             .args([
                 "--git-dir",

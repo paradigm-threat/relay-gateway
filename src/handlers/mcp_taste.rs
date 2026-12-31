@@ -450,6 +450,103 @@ fn find_batch_receipt(
     Err(other("batch history is temporarily too large to check safely"))
 }
 
+const RATINGS_REPO: &str = "clevos-music-taste";
+
+/// Accept the authenticated account's batch without advancing any Git refs.
+fn queue_signed_feedback(
+    root: &std::path::Path,
+    store: &GitStore,
+    repo: &str,
+    branch: &str,
+    args: &Value,
+    caller: &McpCaller,
+    now: u64,
+) -> ToolResult {
+    if repo != RATINGS_REPO || !caller.gateway_grant.as_ref().is_some_and(|grant| {
+        grant.allows(repo, branch, "batch_feedback", "taste_write", "batch_feedback")
+    }) {
+        return Err(other("a scoped Music ratings grant is required"));
+    }
+    let user = arg_user(args, caller)?;
+    let (_, _, digest) = scoped_batch_receipt(&user, args, now)?;
+    let id = args["batch_id"].as_str().ok_or_else(|| other("batch_id is required"))?;
+    let entries = args["entries"].as_array().filter(|entries| !entries.is_empty())
+        .ok_or_else(|| other("a ratings batch must contain entries"))?;
+    if entries.iter().any(|entry| !entry.as_object().is_some_and(|fields| {
+        fields.keys().all(|key| matches!(key.as_str(), "ref" | "thumb" | "stars" | "review"))
+            && fields.keys().any(|key| matches!(key.as_str(), "thumb" | "stars" | "review"))
+    })) {
+        return Err(other("invalid rating fields"));
+    }
+    let update = normalize_op("batch_feedback", args)?;
+    plan_update(&user, &update, store, now)?;
+    let payload = args["entries"].to_string();
+    if payload.len() > 256 * 1024 {
+        return Err(other("ratings batch exceeds 256 KiB"));
+    }
+
+    let queue_dir = root.join(".relay-music-feedback");
+    let mut directory = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    match directory.create(&queue_dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(other("ratings queue is unavailable")),
+    }
+    let metadata = std::fs::symlink_metadata(&queue_dir)
+        .map_err(|_| other("ratings queue is unavailable"))?;
+    if !metadata.is_dir() {
+        return Err(other("ratings queue path must be a private directory"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(other("ratings queue directory permissions are too broad"));
+        }
+    }
+    let mut db = rusqlite::Connection::open(queue_dir.join("queue.sqlite3"))
+        .map_err(|_| other("ratings queue is unavailable"))?;
+    db.busy_timeout(std::time::Duration::from_secs(3))
+        .map_err(|_| other("ratings queue is unavailable"))?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS pending_feedback (
+        repo TEXT NOT NULL, branch TEXT NOT NULL, account TEXT NOT NULL, batch_id TEXT NOT NULL,
+        digest TEXT NOT NULL, entries TEXT NOT NULL, received_at INTEGER NOT NULL,
+        PRIMARY KEY(repo, branch, account, batch_id)
+    ) WITHOUT ROWID;").map_err(|_| other("ratings queue is unavailable"))?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|_| other("ratings queue is unavailable"))?;
+    let old_digest = tx.query_row(
+        "SELECT digest FROM pending_feedback WHERE repo=?1 AND branch=?2 AND account=?3 AND batch_id=?4",
+        rusqlite::params![repo, branch, user, id], |row| row.get::<_, String>(0),
+    );
+    match old_digest {
+        Ok(old_digest) if old_digest == digest => {
+            return Ok(json!({"status":"queued", "batch_id":id, "duplicate":true}));
+        }
+        Ok(_) => return Err(other("batch_id was already used with different ratings")),
+        Err(rusqlite::Error::QueryReturnedNoRows) => {}
+        Err(_) => return Err(other("ratings queue is unavailable")),
+    }
+    let pending: i64 = tx.query_row(
+        "SELECT count(*) FROM pending_feedback WHERE repo=?1 AND branch=?2 AND account=?3",
+        rusqlite::params![repo, branch, user], |row| row.get(0),
+    ).map_err(|_| other("ratings queue is unavailable"))?;
+    if pending >= 100 {
+        return Err(other("this account has too many batches waiting for publication"));
+    }
+    tx.execute(
+        "INSERT INTO pending_feedback (repo, branch, account, batch_id, digest, entries, received_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        rusqlite::params![repo, branch, user, id, digest, payload, now],
+    ).and_then(|_| tx.commit()).map_err(|_| other("could not save the ratings batch"))?;
+    Ok(json!({"status":"queued", "batch_id":id, "duplicate":false}))
+}
+
 pub fn taste_write(state: &AppState, repo: &str, branch: &str, op: &str, args: &Value, caller: &McpCaller) -> ToolResult {
     require_write(caller)?;
     if caller.gateway_grant.is_some() {
@@ -460,9 +557,14 @@ pub fn taste_write(state: &AppState, repo: &str, branch: &str, op: &str, args: &
         repo_full: state.repo_path.join(format!("{repo}.git")),
         branch: branch.to_string(),
     };
+    let now = now_secs();
+    if repo == RATINGS_REPO && op == "batch_feedback"
+        && crate::git::catalog_requires_signed_history(&store.repo_full)
+    {
+        return queue_signed_feedback(&state.repo_path, &store, repo, branch, args, caller, now);
+    }
     let limiter = CommitLimiter::for_repos_root(&state.repo_path);
     let _guard = TASTE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let now = now_secs();
     let receipt = if caller.gateway_grant.is_some() {
         let (since, prefix, digest) = scoped_batch_receipt(&caller.user, args, now)?;
         if let Some(commit) = find_batch_receipt(&store.repo_full, branch, since, &prefix, &digest)? {
@@ -838,6 +940,39 @@ mod tests {
         assert!(stale.downcast_ref::<crate::handlers::write::RefAdvanced>().is_some());
         assert_eq!(repo.refname_to_id("refs/heads/main").unwrap(), tip.id());
         assert_eq!(tip_file(tmp.path(), song::REPO, "data/fixture/fixture.spc").unwrap(), "fixture sentinel asset");
+    }
+
+    #[test]
+    fn signed_feedback_intake_queues_without_a_git_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let name = RATINGS_REPO;
+        init_repo(temp.path(), name, &[("README.md".into(), b"fixture".to_vec())]);
+        let store = GitStore { repo_full: temp.path().join(format!("{name}.git")), branch: "main".into() };
+        let repo = Repository::open_bare(&store.repo_full).unwrap();
+        let tip = repo.refname_to_id("refs/heads/main").unwrap();
+        let mut caller = McpCaller::anonymous();
+        caller.apply_gateway_grant(name, GatewayGrant {
+            active: true, account: "fixture".into(), repo: name.into(), branch: "main".into(),
+            tool: "batch_feedback".into(), tools: vec![], scope: "music.ratings.write".into(),
+        });
+        let now = now_secs();
+        let args = json!({
+            "batch_id": format!("{now}.0123456789abcdef0123456789abcdef"),
+            "entries": [{"ref":"clevos-music:9","thumb":"down"}],
+        });
+        let queue = |branch, args, caller| queue_signed_feedback(temp.path(), &store, name, branch, args, caller, now);
+        let anonymous = McpCaller::anonymous();
+        assert!(queue("main", &args, &anonymous).is_err());
+        assert!(queue("other", &args, &caller).is_err());
+        assert_eq!(queue("main", &args, &caller).unwrap()["status"], "queued");
+        assert_eq!(queue("main", &args, &caller).unwrap()["duplicate"], true);
+        let mut different = args.clone();
+        different["entries"][0]["thumb"] = json!("up");
+        assert!(queue("main", &different, &caller).is_err());
+        let mut private = args.clone();
+        private["entries"][0]["listening_seconds"] = json!(600);
+        assert!(queue("main", &private, &caller).is_err());
+        assert_eq!(repo.refname_to_id("refs/heads/main").unwrap(), tip);
     }
 
     #[test]

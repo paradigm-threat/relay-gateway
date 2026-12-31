@@ -234,6 +234,16 @@ pub fn validate_anchor(
     repo_name: &str,
     cfg: &AuthorizedReposFile,
 ) -> Result<(), String> {
+    validate_anchor_with_candidate(repo, repo_name, cfg, None)
+}
+
+/// Verify a proposed tip without exposing it under a published ref.
+pub fn validate_anchor_with_candidate(
+    repo: &git2::Repository,
+    repo_name: &str,
+    cfg: &AuthorizedReposFile,
+    candidate: Option<(&str, git2::Oid)>,
+) -> Result<(), String> {
     let anchor = cfg
         .repos
         .get(repo_name)
@@ -247,9 +257,12 @@ pub fn validate_anchor(
         return Ok(());
     }
     let refname = format!("refs/heads/{}", anchor.branch);
-    let head_oid = repo
-        .refname_to_id(&refname)
-        .map_err(|_| format!("{}:{} missing after pull", repo_name, anchor.branch))?;
+    let head_oid = match candidate {
+        Some((branch, oid)) if branch == anchor.branch => oid,
+        _ => repo
+            .refname_to_id(&refname)
+            .map_err(|_| format!("{}:{} missing after pull", repo_name, anchor.branch))?,
+    };
     let base = repo
         .merge_base(anchor_oid, head_oid)
         .map_err(|e| format!("merge-base: {}", e))?;

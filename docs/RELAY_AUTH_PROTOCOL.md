@@ -9,7 +9,7 @@ For ref updates to `refs/heads/*`, policy is read from **`.relay.yaml` at each c
 ## Policy I vs II
 
 - **Policy I (implemented):** Verify every commit **newly introduced** by the push (`old..new`). Unsigned objects already reachable from `old` are not re-checked.
-- **Policy II (not default):** Require every commit reachable from the tip to be signed — incompatible with merging legacy unsigned history without rewrite.
+- **Policy II (catalog opt-in):** Set `require_signed_history: true` with active `signing_keys`, `signing_keys_source: catalog`, and a parentless `relay_root_commit`. Admission checks the full reachable history. Strict repositories need complete clones. Explicit catalog branch features still govern unsigned exceptions.
 
 ## Signing technology
 
@@ -21,8 +21,9 @@ Same branch rules as `git push`: server-created unsigned commits are allowed onl
 
 ## Ingest
 
-- **Forge / catalog `url` fetch:** May introduce commits without per-commit relay signing checks; trust is TLS + forge ACL + `relayRootCommit` / anchor validation where configured.
-- **Peer `git://` fetch:** Same signing policy as push (see `fetch_from_peer_url`); refspec is **fast-forward only** (no `+` force fetch).
+- **Catalog replacement:** Strict repositories use full staging clones and the same signature checks before promotion. Other catalog entries retain their existing anchor checks.
+- **Peer `git://` fetch:** Stage the candidate in a private ref, verify the catalog anchor and signing policy, then compare and advance the published ref only on a fast-forward.
+- **Startup sync:** Install `relay-branch-policy-check` alongside Gateway before enabling the strict flag. The Relay Master startup script uses its `admit` command on a full staging clone.
 
 ## Fast-forward only
 
@@ -35,3 +36,9 @@ Changes to allowed key lines in `.relay.yaml` must be **signed by a key already 
 ## Local parity
 
 Use [scripts/verify-push-range.sh](../scripts/verify-push-range.sh) as a quick client check; for full allowlist parity, mirror server `allowedKeys` materialization.
+
+## Music ratings intake
+
+When the taste repository uses the strict catalog policy, the scoped `batch_feedback` tool saves a validated batch in the Gateway's private ratings queue. Reusing an identical batch ID returns the original queued status. An edited request using the same ID is rejected. The response includes a batch ID and never claims Git publication.
+
+The strict-mode intake accepts feedback fields only. Listening metrics require a separate account-private store and a host-authorized station aggregate path. Enable the Music policy after the local review and signing publisher can consume the pending queue and reconcile the resulting signed commits. Direct signed Git pushes use the same catalog verification path.

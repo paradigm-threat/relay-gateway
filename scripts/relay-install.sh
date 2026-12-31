@@ -704,6 +704,10 @@ install_binaries() {
   _copy_bin_if_needed "$gw_src" "$INSTALL/bin/$RELAY_HTTP_BIN"
   _copy_bin_if_needed "$src/relay-hook-handler" "$INSTALL/bin/relay-hook-handler"
   _copy_bin_if_needed "$src/relay-git-proxy" "$INSTALL/bin/relay-git-proxy"
+  if [[ -f "$src/relay-branch-policy-check" ]]; then
+    _copy_bin_if_needed "$src/relay-branch-policy-check" "$INSTALL/bin/relay-branch-policy-check"
+    chmod +x "$INSTALL/bin/relay-branch-policy-check"
+  fi
   if [[ -d "$src/www" ]]; then
     # Keep recent content-hashed chunks from the previous deploy: a browser still holding the
     # old embed.js imports them by name until it revalidates. Everything else is replaced;

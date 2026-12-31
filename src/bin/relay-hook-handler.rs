@@ -384,6 +384,9 @@ fn handle_update_hook(git_dir: &Path, args: &[String]) {
 
 fn enforce_branch_rules(ctx: &HookContext) -> anyhow::Result<()> {
     if !ctx.refname.starts_with("refs/heads/") {
+        if ctx.new_commit != ZERO_OID && relay_server::git::catalog_requires_signed_history(&ctx.repo_path) {
+            anyhow::bail!("signed catalog repositories only publish branch refs");
+        }
         return Ok(());
     }
     relay_server::git::enforce_push_range(
