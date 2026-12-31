@@ -397,6 +397,52 @@ fn require_write(cfg: &UserBatchConfig, caller: &McpCaller) -> Result<(), ToolFa
     Ok(())
 }
 
+/// The QuizGate authority owns installation retirement. Only its legacy telemetry
+/// writer consults this local socket, after normal authentication.
+fn check_quizgate_upload(repo: &str, tool: &str, user: &str, socket: Option<&Path>) -> Result<(), ToolFailure> {
+    if repo != "quizgate-users" || tool != "batch_stats" {
+        return Ok(());
+    }
+    let Some(path) = socket else {
+        return Ok(());
+    };
+    if !valid_uuid_v4(user) {
+        return Err(other("invalid user key"));
+    }
+    match quizgate_upload_allowed(path, user) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(other("device_retired_or_managed")),
+        Err(_) => Err(ToolFailure::RateLimited { retry_after_secs: 60 }),
+    }
+}
+
+#[cfg(unix)]
+fn quizgate_upload_allowed(path: &Path, user: &str) -> std::io::Result<bool> {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let mut socket = UnixStream::connect(path)?;
+    let timeout = Some(Duration::from_millis(500));
+    socket.set_read_timeout(timeout)?;
+    socket.set_write_timeout(timeout)?;
+    socket.write_all(user.as_bytes())?;
+    socket.shutdown(Shutdown::Write)?;
+    let mut response = Vec::with_capacity(2);
+    socket.take(2).read_to_end(&mut response)?;
+    match response.as_slice() {
+        b"1" => Ok(true),
+        b"0" => Ok(false),
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid QuizGate policy reply")),
+    }
+}
+
+#[cfg(not(unix))]
+fn quizgate_upload_allowed(_path: &Path, _user: &str) -> std::io::Result<bool> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "QuizGate policy requires a Unix socket"))
+}
+
 /// Hour-bucket counter of first-ever users per repo.
 struct NewUserLimiter {
     path: std::path::PathBuf,
@@ -493,6 +539,8 @@ pub fn user_batch(
             content: content.clone().map(String::into_bytes),
         })
         .collect();
+    let retirement_socket = std::env::var_os("RELAY_QUIZGATE_RETIREMENT_SOCKET");
+    check_quizgate_upload(repo, tool, &user, retirement_socket.as_deref().map(Path::new))?;
     let (commit, branch) = write_files_to_repo_as(state, repo, &branch, &changes, &plan.message, caller.account.as_deref())?;
     if interval > 0 {
         limiter.record(&limiter_key, &user, now).map_err(|e| {
@@ -645,6 +693,39 @@ collections:
 "#,
         )
         .unwrap()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn quizgate_retirement_gate_checks_only_legacy_telemetry_and_fails_closed() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("policy.sock");
+        assert!(check_quizgate_upload("music", "batch_stats", UUID, Some(&path)).is_ok());
+        assert!(check_quizgate_upload("quizgate-users", "admin_put_profile", UUID, Some(&path)).is_ok());
+        assert!(check_quizgate_upload("quizgate-users", "batch_stats", UUID, None).is_ok());
+        assert!(matches!(
+            check_quizgate_upload("quizgate-users", "batch_stats", UUID, Some(&path)),
+            Err(ToolFailure::RateLimited { retry_after_secs: 60 })
+        ));
+
+        let listener = UnixListener::bind(&path).unwrap();
+        let authority = std::thread::spawn(move || {
+            for response in [b"1".as_slice(), b"0", b"1x"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut user = String::new();
+                stream.read_to_string(&mut user).unwrap();
+                assert_eq!(user, UUID);
+                stream.write_all(response).unwrap();
+            }
+        });
+        let check = || check_quizgate_upload("quizgate-users", "batch_stats", UUID, Some(&path));
+        assert!(check().is_ok());
+        assert!(matches!(check(), Err(ToolFailure::Other(err)) if err.to_string() == "device_retired_or_managed"));
+        assert!(matches!(check(), Err(ToolFailure::RateLimited { .. })));
+        authority.join().unwrap();
     }
 
     #[test]
