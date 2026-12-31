@@ -1507,8 +1507,36 @@ struct WebAuthnLoginFinishBody {
 
 #[derive(Deserialize)]
 struct TotpVerifyBody {
-    irc_account: String,
+    /// From the first sign-in step. A code by itself never signs anyone in.
+    #[serde(default)]
+    step_token: String,
     code: String,
+}
+
+/// Current code, for changes that a session alone can't make.
+#[derive(Deserialize, Default)]
+struct FreshCheckBody {
+    #[serde(default)]
+    code: Option<String>,
+}
+
+fn code_error(error: &str) -> Response {
+    let (status, hint) = match error {
+        "too_many_codes" => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many wrong codes. Wait 15 minutes, or use a passkey.",
+        ),
+        "first_step_required" => (
+            StatusCode::UNAUTHORIZED,
+            "Sign in with a passkey or IRC approval first, then enter the code.",
+        ),
+        "fresh_check_required" => (
+            StatusCode::FORBIDDEN,
+            "Enter your current authenticator code, or sign in again with a passkey.",
+        ),
+        _ => (StatusCode::UNAUTHORIZED, "That code was not accepted. Each code works once."),
+    };
+    (status, Json(serde_json::json!({"error": error, "hint": hint}))).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1581,7 +1609,7 @@ async fn auth_token(headers: axum::http::HeaderMap) -> Response {
     let Ok(store) = relay_server::clevos_auth::AuthStore::global().lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    let access_token = store.sign_session(&sess.irc_account, 900);
+    let access_token = store.sign_session_with(&sess.irc_account, 900, sess.passkey_at);
     Json(serde_json::json!({
         "ok": true,
         "irc_account": sess.irc_account,
@@ -1608,14 +1636,21 @@ fn auth_required() -> Response {
         .into_response()
 }
 
-/// Adding a passkey requires an existing session; the account comes from that session.
-async fn auth_webauthn_register_start(headers: axum::http::HeaderMap) -> Response {
+/// Adding a passkey requires an existing session and a fresh check; the account comes from that session.
+async fn auth_webauthn_register_start(
+    headers: axum::http::HeaderMap,
+    body: Option<Json<FreshCheckBody>>,
+) -> Response {
     let Some(sess) = relay_server::clevos_auth::session_from_headers(&headers) else {
         return auth_required();
     };
     let Ok(mut store) = relay_server::clevos_auth::AuthStore::global().lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    let code = body.and_then(|Json(b)| b.code);
+    if let Err(e) = store.check_fresh(&sess, code.as_deref()) {
+        return code_error(e);
+    }
     let ch = store.start_webauthn(&sess.irc_account, "register");
     Json(serde_json::json!({
         "challenge": ch.challenge_b64,
@@ -1685,7 +1720,8 @@ async fn auth_webauthn_login_finish(Json(body): Json<WebAuthnLoginFinishBody>) -
         &body.signature,
     ) {
         Ok(acct) => {
-            let tok = store.sign_session(&acct, 60 * 60 * 24 * 30);
+            let now = relay_server::clevos_auth::now_secs();
+            let tok = store.sign_session_with(&acct, 60 * 60 * 24 * 30, Some(now));
             respond_with_session(&acct, &tok)
         }
         Err(e) => (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": e}))).into_response(),
@@ -1693,13 +1729,21 @@ async fn auth_webauthn_login_finish(Json(body): Json<WebAuthnLoginFinishBody>) -
 }
 
 /// (Re)enrolling TOTP requires an existing session; the account comes from that session.
-async fn auth_totp_enroll(headers: axum::http::HeaderMap) -> Response {
+/// Replacing one also needs a fresh passkey sign-in or the current code.
+async fn auth_totp_enroll(
+    headers: axum::http::HeaderMap,
+    body: Option<Json<FreshCheckBody>>,
+) -> Response {
     let Some(sess) = relay_server::clevos_auth::session_from_headers(&headers) else {
         return auth_required();
     };
     let Ok(mut store) = relay_server::clevos_auth::AuthStore::global().lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    let code = body.and_then(|Json(b)| b.code);
+    if let Err(e) = store.check_fresh(&sess, code.as_deref()) {
+        return code_error(e);
+    }
     let acct = sess.irc_account.clone();
     let (secret_b32, recovery_codes) = store.enroll_totp(&acct);
     let otpauth_uri = format!(
@@ -1719,16 +1763,12 @@ async fn auth_totp_verify(Json(body): Json<TotpVerifyBody>) -> Response {
     let Ok(mut store) = relay_server::clevos_auth::AuthStore::global().lock() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    if store.verify_totp_or_recovery(&body.irc_account, &body.code) {
-        let acct = body.irc_account.trim().to_ascii_lowercase();
-        let tok = store.sign_session(&acct, 60 * 60 * 24 * 30);
-        respond_with_session(&acct, &tok)
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({"error": "invalid_totp_code"})),
-        )
-            .into_response()
+    match store.finish_code_step(&body.step_token, &body.code) {
+        Ok(acct) => {
+            let tok = store.sign_session(&acct, 60 * 60 * 24 * 30);
+            respond_with_session(&acct, &tok)
+        }
+        Err(e) => code_error(e),
     }
 }
 
@@ -1752,6 +1792,15 @@ async fn auth_irc_challenge_poll(Json(body): Json<IrcChallengePollBody>) -> Resp
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     if let Some(acct) = store.consume_approved_irc_challenge(&body.code) {
+        if store.has_totp(&acct) {
+            let step_token = store.begin_code_step(&acct);
+            return Json(serde_json::json!({
+                "approved": true,
+                "code_required": true,
+                "step_token": step_token,
+            }))
+            .into_response();
+        }
         let tok = store.sign_session(&acct, 60 * 60 * 24 * 30);
         respond_with_session(&acct, &tok)
     } else {

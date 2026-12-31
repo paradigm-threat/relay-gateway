@@ -47,6 +47,12 @@ pub struct AccountRecord {
     pub totp_secret_b32: Option<String>,
     #[serde(default)]
     pub recovery_codes_sha256: Vec<String>,
+    /// Time step of the last accepted authenticator code, so a code works once.
+    #[serde(default)]
+    pub totp_last_step: Option<u64>,
+    /// When recent wrong codes were entered. Saved, so a restart doesn't reset the limit.
+    #[serde(default)]
+    pub code_failures: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +61,23 @@ pub struct SessionInfo {
     pub roles: Vec<String>,
     pub issued_at: u64,
     pub expires_at: u64,
+    /// When the person last used a passkey. Renewed tokens keep the original time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey_at: Option<u64>,
+}
+
+/// Wrong codes allowed per window: 5 in 15 minutes, 20 in a day.
+const CODE_LIMITS: [(u64, usize); 2] = [(15 * 60, 5), (24 * 60 * 60, 20)];
+/// How recent a passkey sign-in must be to change how the account signs in.
+const FRESH_SIGN_IN_S: u64 = 5 * 60;
+const FIRST_STEP_TTL_S: u64 = 5 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeCheck {
+    Accepted,
+    Rejected,
+    /// Too many wrong codes recently. Passkeys still work.
+    Limited,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,9 +118,11 @@ pub struct AuthStore {
     irc_challenges: HashMap<String, IrcChallenge>,
     webauthn_challenges: HashMap<String, WebAuthnChallenge>,
     pkce_codes: HashMap<String, PkceAuthCode>,
+    /// Sign-ins that passed a first step and still need a code: token -> (account, expiry).
+    first_steps: HashMap<String, (String, u64)>,
 }
 
-pub(crate) fn now_secs() -> u64 {
+pub fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -326,20 +351,18 @@ fn base32_decode(s: &str) -> Option<Vec<u8>> {
 }
 
 /// RFC 6238 TOTP (6 digits, 30s step, HMAC-SHA1 — what authenticator apps actually compute)
-/// with +/-1 step clock skew tolerance.
-pub fn verify_totp_code(secret_b32: &str, code: &str) -> bool {
+/// with +/-1 step clock skew tolerance. Returns the matching step, which must be newer than
+/// `last_step` so that a code can't be used twice.
+fn matching_totp_step(secret_b32: &str, code: &str, last_step: Option<u64>, now: u64) -> Option<u64> {
     let clean = code.trim();
     if clean.len() != 6 || !clean.chars().all(|c| c.is_ascii_digit()) {
-        return false;
+        return None;
     }
-    let Some(key) = base32_decode(secret_b32) else {
-        return false;
-    };
-    let step = now_secs() / 30;
-    [-1i64, 0, 1].iter().any(|delta| {
-        let ctr = (step as i64 + delta).max(0) as u64;
-        totp_code(&key, ctr) == clean
-    })
+    let key = base32_decode(secret_b32)?;
+    let step = now / 30;
+    (step.saturating_sub(1)..=step + 1)
+        .filter(|ctr| last_step.is_none_or(|last| *ctr > last))
+        .find(|ctr| totp_code(&key, *ctr) == clean)
 }
 
 fn totp_code(key: &[u8], counter: u64) -> String {
@@ -380,6 +403,7 @@ impl AuthStore {
             irc_challenges: HashMap::new(),
             webauthn_challenges: HashMap::new(),
             pkce_codes: HashMap::new(),
+            first_steps: HashMap::new(),
         }
     }
 
@@ -405,6 +429,10 @@ impl AuthStore {
     }
 
     pub fn sign_session(&self, irc_account: &str, ttl_secs: u64) -> String {
+        self.sign_session_with(irc_account, ttl_secs, None)
+    }
+
+    pub fn sign_session_with(&self, irc_account: &str, ttl_secs: u64, passkey_at: Option<u64>) -> String {
         let key = irc_account.trim().to_ascii_lowercase();
         let roles = self
             .state
@@ -418,6 +446,7 @@ impl AuthStore {
             roles,
             issued_at: now,
             expires_at: now + ttl_secs,
+            passkey_at,
         };
         let payload = serde_json::to_vec(&info).unwrap_or_default();
         let p_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&payload);
@@ -582,6 +611,57 @@ impl AuthStore {
         Ok(irc_account)
     }
 
+    pub fn has_totp(&self, irc_account: &str) -> bool {
+        let key = irc_account.trim().to_ascii_lowercase();
+        self.state.accounts.get(&key).is_some_and(|a| a.totp_secret_b32.is_some())
+    }
+
+    /// Changing how an account signs in needs more than a session: a passkey sign-in from the
+    /// last few minutes, or the current code. The first setup on a new account needs neither.
+    pub fn check_fresh(&mut self, sess: &SessionInfo, code: Option<&str>) -> Result<(), &'static str> {
+        if sess.passkey_at.is_some_and(|at| now_secs().saturating_sub(at) <= FRESH_SIGN_IN_S) {
+            return Ok(());
+        }
+        let has_totp = self.has_totp(&sess.irc_account);
+        if !has_totp && self.credential_ids(&sess.irc_account).is_empty() {
+            return Ok(());
+        }
+        match code.map(str::trim).filter(|c| has_totp && !c.is_empty()) {
+            Some(code) => match self.verify_totp_or_recovery(&sess.irc_account, code) {
+                CodeCheck::Accepted => Ok(()),
+                CodeCheck::Rejected => Err("invalid_totp_code"),
+                CodeCheck::Limited => Err("too_many_codes"),
+            },
+            None => Err("fresh_check_required"),
+        }
+    }
+
+    /// Remember that `irc_account` passed a first step. The token only unlocks the code step.
+    pub fn begin_code_step(&mut self, irc_account: &str) -> String {
+        let now = now_secs();
+        self.first_steps.retain(|_, (_, expires)| *expires >= now);
+        let token = hex::encode(&random_bytes(32));
+        self.first_steps
+            .insert(token.clone(), (irc_account.trim().to_ascii_lowercase(), now + FIRST_STEP_TTL_S));
+        token
+    }
+
+    /// Finish a sign-in that already passed a first step. A code is never enough by itself.
+    pub fn finish_code_step(&mut self, step_token: &str, code: &str) -> Result<String, &'static str> {
+        let account = match self.first_steps.get(step_token.trim()) {
+            Some((account, expires)) if *expires >= now_secs() => account.clone(),
+            _ => return Err("first_step_required"),
+        };
+        match self.verify_totp_or_recovery(&account, code) {
+            CodeCheck::Accepted => {
+                self.first_steps.remove(step_token.trim());
+                Ok(account)
+            }
+            CodeCheck::Rejected => Err("invalid_totp_code"),
+            CodeCheck::Limited => Err("too_many_codes"),
+        }
+    }
+
     pub fn enroll_totp(&mut self, irc_account: &str) -> (String, Vec<String>) {
         let secret_b32 = base32_encode(&random_bytes(20));
         let mut recovery_plain = Vec::new();
@@ -595,27 +675,46 @@ impl AuthStore {
         let acct = self.ensure_account(irc_account);
         acct.totp_secret_b32 = Some(secret_b32.clone());
         acct.recovery_codes_sha256 = recovery_hashed;
+        acct.totp_last_step = None;
+        acct.code_failures.clear();
         self.save();
         (secret_b32, recovery_plain)
     }
 
-    pub fn verify_totp_or_recovery(&mut self, irc_account: &str, code: &str) -> bool {
+    pub fn verify_totp_or_recovery(&mut self, irc_account: &str, code: &str) -> CodeCheck {
+        self.verify_code_at(irc_account, code, now_secs())
+    }
+
+    fn verify_code_at(&mut self, irc_account: &str, code: &str, now: u64) -> CodeCheck {
         let key = irc_account.trim().to_ascii_lowercase();
         let Some(acct) = self.state.accounts.get_mut(&key) else {
-            return false;
+            return CodeCheck::Rejected;
         };
-        if let Some(ref secret) = acct.totp_secret_b32 {
-            if verify_totp_code(secret, code) {
-                return true;
-            }
+        acct.code_failures.retain(|at| now.saturating_sub(*at) < CODE_LIMITS[1].0);
+        let recent = |window| acct.code_failures.iter().filter(|at| now.saturating_sub(**at) < window).count();
+        if CODE_LIMITS.iter().any(|(window, max)| recent(*window) >= *max) {
+            return CodeCheck::Limited;
         }
+        let step = acct
+            .totp_secret_b32
+            .as_deref()
+            .and_then(|secret| matching_totp_step(secret, code, acct.totp_last_step, now));
         let hash = hex::encode(Sha256::digest(code.trim().as_bytes()));
-        if let Some(pos) = acct.recovery_codes_sha256.iter().position(|h| h == &hash) {
+        let result = if let Some(step) = step {
+            acct.totp_last_step = Some(step);
+            CodeCheck::Accepted
+        } else if let Some(pos) = acct.recovery_codes_sha256.iter().position(|h| h == &hash) {
             acct.recovery_codes_sha256.remove(pos);
-            self.save();
-            return true;
+            CodeCheck::Accepted
+        } else {
+            acct.code_failures.push(now);
+            CodeCheck::Rejected
+        };
+        if result == CodeCheck::Accepted {
+            acct.code_failures.clear();
         }
-        false
+        self.save();
+        result
     }
 
     pub fn start_irc_challenge(&mut self, irc_account: &str) -> IrcChallenge {
@@ -885,5 +984,79 @@ mod tests {
         assert!(store.verify_session(&tok).is_some());
         let (p, _) = tok.split_once('.').unwrap();
         assert!(store.verify_session(&format!("{p}.AAAA")).is_none());
+    }
+
+    fn code_for(store: &AuthStore, account: &str, now: u64) -> String {
+        let secret = store.state.accounts[account].totp_secret_b32.clone().unwrap();
+        totp_code(&base32_decode(&secret).unwrap(), now / 30)
+    }
+
+    #[test]
+    fn authenticator_code_works_once() {
+        let mut store = temp_store("totp-once");
+        store.enroll_totp("ari");
+        let now = now_secs();
+        let code = code_for(&store, "ari", now);
+        assert_eq!(store.verify_code_at("ari", &code, now), CodeCheck::Accepted);
+        assert_eq!(store.verify_code_at("ari", &code, now), CodeCheck::Rejected);
+        let next = code_for(&store, "ari", now + 30);
+        assert_eq!(store.verify_code_at("ari", &next, now + 30), CodeCheck::Accepted);
+    }
+
+    #[test]
+    fn wrong_codes_are_limited_across_restarts() {
+        let mut store = temp_store("totp-limit");
+        let (_, recovery) = store.enroll_totp("ari");
+        let now = now_secs();
+        for _ in 0..CODE_LIMITS[0].1 {
+            assert_eq!(store.verify_code_at("ari", "not-a-code", now), CodeCheck::Rejected);
+        }
+        let mut store = AuthStore::open(store.state_path.clone(), store.signing_secret.clone());
+        let code = code_for(&store, "ari", now);
+        assert_eq!(store.verify_code_at("ari", &code, now), CodeCheck::Limited);
+        assert_eq!(store.verify_code_at("ari", &recovery[0], now), CodeCheck::Limited);
+        for window in 1..4 {
+            for _ in 0..CODE_LIMITS[0].1 {
+                let at = now + window * CODE_LIMITS[0].0;
+                assert_eq!(store.verify_code_at("ari", "not-a-code", at), CodeCheck::Rejected);
+            }
+        }
+        let at = now + 4 * CODE_LIMITS[0].0;
+        let code = code_for(&store, "ari", at);
+        assert_eq!(store.verify_code_at("ari", &code, at), CodeCheck::Limited, "daily limit");
+        let at = now + CODE_LIMITS[1].0 + 4 * CODE_LIMITS[0].0;
+        let code = code_for(&store, "ari", at);
+        assert_eq!(store.verify_code_at("ari", &code, at), CodeCheck::Accepted);
+    }
+
+    #[test]
+    fn code_needs_a_first_step() {
+        let mut store = temp_store("totp-first-step");
+        let (_, recovery) = store.enroll_totp("ari");
+        assert_eq!(store.finish_code_step("", &recovery[0]), Err("first_step_required"));
+        assert_eq!(store.finish_code_step("made-up", &recovery[0]), Err("first_step_required"));
+        let step = store.begin_code_step("Ari");
+        assert!(store.verify_session(&step).is_none(), "the step token must not work as a session");
+        assert_eq!(store.finish_code_step(&step, "wrong"), Err("invalid_totp_code"));
+        assert_eq!(store.finish_code_step(&step, &recovery[0]), Ok("ari".to_string()));
+        assert_eq!(store.finish_code_step(&step, &recovery[1]), Err("first_step_required"));
+    }
+
+    #[test]
+    fn a_session_alone_cannot_replace_sign_in_methods() {
+        let mut store = temp_store("fresh-check");
+        let session = |store: &AuthStore, passkey_at| {
+            store.verify_session(&store.sign_session_with("ari", 3600, passkey_at)).unwrap()
+        };
+        let plain = session(&store, None);
+        assert_eq!(store.check_fresh(&plain, None), Ok(()), "first setup");
+        let (_, recovery) = store.enroll_totp("ari");
+        assert_eq!(store.check_fresh(&plain, None), Err("fresh_check_required"));
+        assert_eq!(store.check_fresh(&plain, Some("wrong")), Err("invalid_totp_code"));
+        assert_eq!(store.check_fresh(&plain, Some(&recovery[0])), Ok(()));
+        let passkey = session(&store, Some(now_secs()));
+        assert_eq!(store.check_fresh(&passkey, None), Ok(()));
+        let old = session(&store, Some(now_secs() - FRESH_SIGN_IN_S - 1));
+        assert_eq!(store.check_fresh(&old, None), Err("fresh_check_required"));
     }
 }
