@@ -161,6 +161,12 @@ https:// {
 	@server_control {
 		path_regexp (?i)^/+(git-pull|hooks/.*|internal/.*|api/+git/.*)\$
 		not remote_ip 172.234.148.70 172.237.134.22 172.236.146.220 127.0.0.1 ::1
+		# Public page code: plain GET/HEAD of /hooks/client/<file>. Matched on the raw request line, so
+		# any percent-encoding, backslash, dot segment, doubled slash or odd case stays blocked.
+		not {
+			method GET HEAD
+			vars_regexp {http.request.orig_uri} ^/hooks/client(/[A-Za-z0-9_@~+-][A-Za-z0-9._@~+-]*)+([?].*)?\$
+		}
 	}
 	handle @server_control {
 		respond "Not available here." 403
