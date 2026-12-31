@@ -1,9 +1,19 @@
 {
   "featured": [
-    {"id": "songwalker-originals"},
-    {"id": "lobby-classical"},
-    {"id": "nes-snes"},
-    {"id": "ocremix"},
-    {"id": "vgmix"}
+    {
+      "id": "songwalker-ambient"
+    },
+    {
+      "id": "lobby-classical"
+    },
+    {
+      "id": "nes-snes"
+    },
+    {
+      "id": "ocremix"
+    },
+    {
+      "id": "vgmix"
+    }
   ]
 }

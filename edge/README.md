@@ -136,7 +136,7 @@ On QNAP, install `tools/keep-relay-media.sh` and create an executable `bin/keep-
 
 ## Public featured radio pilot
 
-Run a supervised Relay Edge radio worker on a Linux host. It uses one shared, continuous shuffle with no time-of-day schedule. A worker can stay idle with its schedule clock running. FFmpeg starts only when a listener connects, feeds the same stream to all connected listeners, and mixes transitions with FFmpeg. Away from a transition, it can copy pre-encoded MP3 packets. No sound device is required.
+Run a supervised Relay Edge radio worker on a Linux host. It uses one shared, continuous shuffle by default. Pass an optional `--schedule` manifest to run daily programs in the station timezone. A worker can stay idle with its schedule clock running. FFmpeg starts only when a listener connects, feeds the same stream to all connected listeners, and mixes transitions with FFmpeg. Away from a transition, it can copy pre-encoded MP3 packets. No sound device is required.
 
 ### Refresh the latest curated playlists
 
@@ -185,6 +185,23 @@ python3 /opt/relay-edge/tools/featured-radio.py \
 
 The shared station clock includes a 3-second crossfade by default. Set `--crossfade-ms 0` to turn it off or choose up to 12000 milliseconds. Relay shortens the overlap for short tracks and skips crossfade when the rotation has one track. Listeners who tune in mid-transition hear the same crossfade at the current station position. The status response reports the effective overlap.
 
+The [pub1 daily schedule](radio-pilot/daily-program.json) uses Eastern time.
+Georgia plays the generated SongWalker Sleep playlist from 11 p.m. to 8 a.m.,
+with a 24-second crossfade. Ambient is scheduled from 8 to 10 a.m. and 9 to
+11 p.m.; Casual / Featured is scheduled from 10 a.m. to 9 p.m.
+The three generated SongWalker Ambient masters are in Ambient and provide
+the daytime Featured lineup until more recordings are ready. The generated
+Sleep playlist stays in the overnight slot. Example tracks stay excluded.
+Additional Ambient recordings must carry the Ambient tag and be provisioned
+as cleared broadcast masters. The public stream returns HTTP 503 if the
+scheduled program has no cleared recordings. Status still reports the next
+handoff.
+
+The game station remains configured with an empty [game catalog](radio-pilot/game-catalog.json)
+and its `game-on-air` marker absent. Both stations share the worker's listener
+cap when enabled. The extensionless `/radio/stream` route remains Georgia's live
+source for Music and LANcast. The original Georgia HTTPS paths still work.
+
 The worker listens on loopback. Configure the station HTTPS proxy to expose only `/listen.mp3` and `/status.json`, disable stream buffering and caching, and set reasonable connection and request limits. Add the HTTPS stream URL to Clevertree Music or open it with a radio player. Start with ten listeners only if the remaining Linode transfer pool supports it. At full use, ten 128 kbps listeners consume about 415 GB in 30 days before overhead. The status endpoint reports process-level audio bytes so operators can compare it with Cloud Manager.
 
 For a station on the home network, set `--bind` to the host's private address. Public addresses are refused. Add `--encode` when the recordings have mixed sample rates or bit rates, so the stream keeps one format. The worker needs Python 3.7 or later.
@@ -197,7 +214,7 @@ Run the offline test with `python3 edge/tools/test-featured-radio.py`. It uses s
 
 ### Stage on a Relay host
 
-The [off-air pilot files](radio-pilot/) seed named review playlists for Songwalker originals, Lobby Classical, NES/SNES, OC ReMix and VGMix. The Songwalker playlist points to two original pilot recordings. Each remaining playlist is empty until its exact audio entries are approved. They are local station inputs and have no effect on Music's public Featured directory. Keep approval for the source library separate from approval for each arrangement and recording.
+The [off-air pilot files](radio-pilot/) seed named review playlists for Songwalker originals, Lobby Classical, NES/SNES, OC ReMix and VGMix. The example SongWalker playlist is excluded from the public Featured rotation. The pilot genre playlists are empty until their exact audio entries are approved. They are local station inputs and have no effect on Music's public Featured directory. Keep approval for the source library separate from approval for each arrangement and recording.
 
 Copy the worker to `/opt/relay-radio/featured-radio.py`, the pilot config and featured tree to `/etc/relay-radio/`, and the unit to `/etc/systemd/system/`. Provide an empty `/srv/relay-radio/audio` directory. Use the bundled empty clearance file only for a fresh install. Preserve the live clearance file and operator state on updates. The unit has a dedicated identity and may only communicate on loopback. Leave the public reverse proxy and the on-air marker unset while staging.
 
@@ -209,3 +226,9 @@ The pub1 pilot playlist contains **Chiptune March** and **Synth Waves** from the
 | --- | ---: | --- |
 | `chiptune-march.mp3` | 12.035 s | `b01b0b7b9f1f5f5834d362c92a82b045b8f67e6749bd30a7875a17d95fbfce7a` |
 | `synth-waves.mp3` | 17.463 s | `f6caf9e75f50a5fdea58b63f55b76a2d8d25d13eeded7916743b0a506c485357` |
+
+### Public endpoint on pub1
+
+Import [the station's Caddy routes](radio-pilot/Caddyfile.pub1-radio) inside the existing HTTPS catch-all site on pub1. They match only the public pub1 hostname and route the two read endpoints to the loopback worker. Validate the full Caddy configuration before reloading. Check that the public stream endpoint returns HTTP 503 with the on-air marker absent.
+
+After verifying the cleared playlist and available transfer, create the existing station marker. Confirm that the [listen URL](https://pub1.relaygateway.net/radio/listen.mp3) responds with `audio/mpeg` and that [status](https://pub1.relaygateway.net/radio/status.json) shows the approved track and effective crossfade. Remove `/var/lib/relay-radio/on-air` to disconnect listeners and return the stream to HTTP 503. Keep the raw media outside the public proxy.
