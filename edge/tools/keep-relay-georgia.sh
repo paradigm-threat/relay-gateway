@@ -66,8 +66,35 @@ if ! awk 'NR==1 {ok=($2=="basalt-quiet.mp3")} NR==2 {ok=ok&&($2=="under-the-hill
     exit 1
 fi
 
+renew_credential() {
+    # The renewal secret is a separate line and is never passed in an argument.
+    {
+        IFS= read -r ignored_expiry
+        IFS= read -r ignored_bearer
+        IFS= read -r renewal
+    } < credential || return 1
+    case "$renewal" in ctradio_*) ;; *) return 1 ;; esac
+    case "$renewal" in *[!A-Za-z0-9_-]*) return 1 ;; esac
+    [ "${#renewal}" -eq 51 ] || return 1
+    response=$(printf '{"credential":"%s"}' "$renewal" |
+        curl -fsS --max-time 6 --header 'Content-Type: application/json' \
+            --data-binary @- https://api.clevertree.chat/mcp/radio/renew 2>/dev/null) || return 1
+    expiry=$(printf '%s' "$response" | sed -n 's/.*"expires_epoch":[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+    bearer=$(printf '%s' "$response" | sed -n 's/.*"access_token":[[:space:]]*"\(ctmcp_[A-Za-z0-9_-]*\)".*/\1/p')
+    case "$expiry" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$expiry" -gt "$(date +%s)" ] && [ "${#bearer}" -eq 49 ] || return 1
+    tmp=$(mktemp "$directory/.credential.XXXXXXXX") || return 1
+    if ! printf '%s\n' "$expiry" "$bearer" "$renewal" > "$tmp" || ! mv -f "$tmp" credential; then
+        rm -f "$tmp"
+        return 1
+    fi
+    expires=$expiry
+    return 0
+}
+
 last_listener=0
 retry_at=0
+next_renewal=0
 delay=5
 while :; do
     now=$(date +%s)
@@ -76,6 +103,14 @@ while :; do
         IFS= read -r expires < credential || expires=0
     fi
     case "$expires" in ''|*[!0-9]*) expires=0 ;; esac
+    if [ ! -e paused ] && [ -r credential ] && [ ! -L credential ] &&
+       [ "$now" -ge "$next_renewal" ] && [ "$((expires - now))" -le 600 ]; then
+        next_renewal=$((now + 60))
+        if renew_credential; then
+            stop_publisher
+            retry_at=0
+        fi
+    fi
     if [ -e paused ] || [ "$expires" -le "$now" ]; then
         stop_publisher
         if [ -e paused ]; then state paused; else state approval_required; fi
