@@ -58,3 +58,10 @@ If validation is enabled and the fingerprint is missing from **`authorized_keys`
 - **Deploy flow:** **[`DEPLOY_LINODE.md`](./DEPLOY_LINODE.md)** (including § Secrets / OpenBao–style futures).
 - **Mesh roles and secrets:** **[`RELAY_MESH_NETWORKING_PLAN.md`](./RELAY_MESH_NETWORKING_PLAN.md)**.
 - **Slack:** **[`SLACK_MESH_NOTIFY.md`](./SLACK_MESH_NOTIFY.md)**.
+
+## Server login keys
+
+- Each computer has its own login key. Never copy a computer's key to a server.
+- relay-ops on pub1 uses `/root/.ssh/id_ed25519_pub1_observer`, set with `RELAY_SSH_IDENTITY` in `/opt/relay/ops/relay-ops.env`.
+- On the mesh servers that key is limited to pub1's address and to `scripts/relay-observer-gate.py`, installed as `/usr/local/sbin/relay-observer-gate`. It allows the reachability check, the ownership check and resync. Run repair, updates and installs from a trusted computer.
+- After changing `sync_remote.sh` or the ownership check, run `scripts/test-observer-gate.py`, update the checksum and reinstall the gate on the mesh servers before deploying relay-ops.
