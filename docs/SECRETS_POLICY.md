@@ -28,7 +28,7 @@ After writing **`/opt/relay/relay.env`**, ensure ownership is usable by systemd 
 
 ## 3. Shared deploy SSH key (validation on install)
 
-- **One** operator/deploy **Ed25519** (or agreed) key pair is **standard across all** Relay servers for automation and agents (e.g. **`~/.ssh/id_ed25519_relay_gateway`** locally, **`ari`**’s **`authorized_keys`** on the node). Avoid per-server deploy keys unless you have a separate inventory story.
+- Each trusted computer has its own **Ed25519** login key at **`~/.ssh/id_ed25519_relay_gateway`**, listed in **`authorized_keys`** on every node. Keys aren't shared between computers or copied to servers (see [Server login keys](#server-login-keys)).
 - **`install.sh`** can **enforce** that the deploy user’s **`authorized_keys`** contains an expected **SHA256** fingerprint (see below). Use this on **first boot** or **repair** so a rebuilt VM does not go to production without the correct key.
 
 ### Enabling install-time check
@@ -39,7 +39,7 @@ Set before **`./install.sh install`** or **`repair`** (non-interactive friendly)
 |----------|--------|
 | **`RELAY_VALIDATE_DEPLOY_SSH_KEY=1`** | Run the check (any other non-empty value like **`yes`** also works). |
 | **`RELAY_DEPLOY_SSH_USER`** | UNIX user whose **`~/.ssh/authorized_keys`** is inspected (default **`ari`**). |
-| **`RELAY_DEPLOY_SSH_KEY_FINGERPRINT`** | Substring that must appear in **`ssh-keygen -lf`** output for that file (e.g. **`SHA256:uOAz78YRoCa6JeexYTEIeU0Qg6gbdpVkQ6NEhFmN/ME`** from **`ssh-keygen -lf -E sha256 ~/.ssh/id_ed25519_relay_gateway.pub`**). |
+| **`RELAY_DEPLOY_SSH_KEY_FINGERPRINT`** | Substring that must appear in **`ssh-keygen -lf`** output for that file (e.g. **`SHA256:jNLemsMm7wKLgQvCdF9V8ypAveoiIML7Gk+BMDkhFKU`** from **`ssh-keygen -lf -E sha256 ~/.ssh/id_ed25519_relay_gateway.pub`**). |
 
 If validation is enabled and the fingerprint is missing from **`authorized_keys`**, **install aborts** with a clear error. Implemented in **`scripts/relay-install.sh`** (shipped as **`install.sh`** **`install`** / **`repair`**).
 
