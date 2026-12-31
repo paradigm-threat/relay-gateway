@@ -3,7 +3,19 @@
   "timezone": "America/New_York",
   "slots": [
     {
-      "start": "00:00",
+      "start": "08:00",
+      "program": "ambient"
+    },
+    {
+      "start": "10:00",
+      "program": "featured"
+    },
+    {
+      "start": "21:00",
+      "program": "ambient"
+    },
+    {
+      "start": "23:00",
       "program": "sleep"
     }
   ],
@@ -27,6 +39,17 @@
         "songwalker-sleep/slowly-layering-harmonics.mp3"
       ],
       "crossfade_ms": 24000
+    },
+    "ambient": {
+      "sources": [],
+      "include_ambient_game": true,
+      "allow_empty": true,
+      "crossfade_ms": 3000
+    },
+    "featured": {
+      "sources": "featured",
+      "allow_empty": true,
+      "crossfade_ms": 3000
     }
   }
 }

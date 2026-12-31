@@ -185,11 +185,14 @@ python3 /opt/relay-edge/tools/featured-radio.py \
 
 The shared station clock includes a 3-second crossfade by default. Set `--crossfade-ms 0` to turn it off or choose up to 12000 milliseconds. Relay shortens the overlap for short tracks and skips crossfade when the rotation has one track. Listeners who tune in mid-transition hear the same crossfade at the current station position. The status response reports the effective overlap.
 
-The [pub1 daily schedule](radio-pilot/daily-program.json) currently keeps Georgia
-on the generated SongWalker Sleep playlist all day, with a 24-second crossfade.
-The [source catalog](radio-pilot/songwalker/catalog.json) identifies the prepared
-assets. Only recordings on the Sleep list belong in the live clearance file for
-this lineup. Keep the audio masters on the radio host.
+The [pub1 daily schedule](radio-pilot/daily-program.json) uses Eastern time.
+Georgia plays the generated SongWalker Sleep playlist from 11 p.m. to 8 a.m.,
+with a 24-second crossfade. Ambient is scheduled from 8 to 10 a.m. and 9 to
+11 p.m.; Casual / Featured is scheduled from 10 a.m. to 9 p.m.
+Ambient is reserved for cleared recordings with the Ambient tag, including
+eligible SPC sources after an MP3 broadcast master is prepared. The public
+stream returns HTTP 503 during an empty Ambient or Featured slot. The status
+endpoint still reports the scheduled program and its next handoff.
 
 The game station remains configured with an empty [game catalog](radio-pilot/game-catalog.json)
 and its `game-on-air` marker absent. Both stations share the worker's listener

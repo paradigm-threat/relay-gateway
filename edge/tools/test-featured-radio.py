@@ -190,6 +190,48 @@ class RadioTest(TestCase):
         self.assertFalse(station.status()["on_air"])
         self.assertIsNone(station.subscribe())
 
+    def test_unfilled_daytime_slots_preserve_overnight_sleep(self):
+        self.args.schedule = self.args.snapshot / "schedule.json"
+        self.args.schedule.write_text(json.dumps({
+            "schema": "relay.radio-daily.v1", "timezone": "America/New_York",
+            "slots": [{"start": start, "program": name} for start, name in (
+                ("08:00", "ambient"), ("10:00", "featured"), ("21:00", "ambient"), ("23:00", "sleep")
+            )],
+            "programs": {
+                "sleep": {"sources": ["one"], "crossfade_ms": 2000},
+                "ambient": {"sources": ["not-cleared"], "allow_empty": True},
+                "featured": {"sources": [], "allow_empty": True},
+            },
+        }))
+        eastern = ZoneInfo("America/New_York")
+
+        def instant(day, hour, minute, second=0):
+            return round(datetime(2026, 1, day, hour, minute, second, tzinfo=eastern).timestamp()*1000)
+
+        station = radio.Station(self.args)
+        station.now = lambda: instant(2, 20, 0)
+        station.refresh(0, "")
+        self.assertEqual(station.status()["program"], "featured")
+        self.assertFalse(station.status()["on_air"])
+        self.assertIsNone(station.subscribe())
+        station.now = lambda: instant(2, 22, 0)
+        self.assertEqual(station.status()["program"], "ambient")
+        self.assertEqual(station.status()["next_program"], "sleep")
+        self.assertEqual(station.status()["program_ends_at"], "2026-01-02T23:00:00-05:00")
+        self.assertFalse(station.status()["on_air"])
+        station.now = lambda: instant(2, 23, 0, 1)
+        self.assertEqual(station.status()["program"], "sleep")
+        self.assertEqual(station.status()["track_id"], "one")
+        self.assertEqual(station.accepted.mix(station.now(), 1000), (None, 2000))
+        listener = station.subscribe()
+        self.assertIsNotNone(listener)
+        station.now = lambda: instant(3, 8, 0)
+        self.assertFalse(station.connected(listener))
+        station.refresh(0, "")
+        self.assertFalse(station.status()["on_air"])
+        self.assertEqual(station.status()["listeners"], 0)
+        self.assertEqual(station.status()["program"], "ambient")
+
     def test_game_playlist_deduplicates_audio_and_filters_ambient(self):
         self.args.game_catalog = self.args.snapshot / "game.json"
         self.args.game_catalog.write_text(json.dumps({

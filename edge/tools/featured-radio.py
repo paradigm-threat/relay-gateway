@@ -193,9 +193,11 @@ def scheduled_slots(path, clearance, featured, default_fade, ambient_game=()):
         if program.get("include_ambient_game") is True:
             tracks = tuple(dict.fromkeys((*tracks, *ambient_game)))
         fade = program.get("crossfade_ms", default_fade)
-        if type(fade) is not int or not 0 <= fade <= 30_000 or not tracks:
-            raise ValueError(f"missing cleared recordings or invalid crossfade for {name}")
-        fade = min(fade, min(track.duration_ms // 2 for track in tracks))
+        if type(fade) is not int or not 0 <= fade <= 30_000:
+            raise ValueError(f"invalid crossfade for {name}")
+        if not tracks and program.get("allow_empty") is not True:
+            raise ValueError(f"missing cleared recordings for {name}")
+        fade = min(fade, min((track.duration_ms // 2 for track in tracks), default=0))
         slots.append(Slot(local_time.fromisoformat(start), name, tracks, fade))
     slots.sort(key=lambda slot: slot.start)
     if len({slot.start for slot in slots}) != len(slots):
@@ -236,9 +238,11 @@ class DailyRotation:
 
     def view(self, now):
         start, slot, end, next_slot = self.program(now)
+        if not slot.tracks:
+            return None, None, 0, end
         track, following, offset, next_change = self._rotation(start, slot).view(now)
         if next_change >= end:
-            following = self._rotation(end, next_slot).view(end)[0]
+            following = self._rotation(end, next_slot).view(end)[0] if next_slot.tracks else None
         return track, following, offset, min(next_change, end)
 
     def mix(self, now, offset):
@@ -249,6 +253,8 @@ class DailyRotation:
         # A listener joining just after a program change hears the outgoing
         # recording at the boundary position, even if it was cut short.
         previous_start, previous_slot, _, _ = self.program(start - 1)
+        if not previous_slot.tracks:
+            return None, slot.fade_ms
         outgoing, _, previous_offset, _ = self._rotation(previous_start, previous_slot).view(start - 1)
         fade = min(max(slot.fade_ms, previous_slot.fade_ms), outgoing.duration_ms - previous_offset - 1,
                    min(track.duration_ms - slot.fade_ms for track in slot.tracks))
@@ -437,12 +443,13 @@ class Station:
                 self.candidate = None
             else:
                 if self.candidate is None or self.candidate[0] != identity:
-                    self.candidate = (identity, old.view(now)[3])
+                    track, _, _, boundary = old.view(now)
+                    self.candidate = (identity, boundary if track is not None else now)
                 if now >= self.candidate[1]:
                     self.accepted = rotation(self.candidate[1])
                     self.candidate = None
             self.air = self.args.on_air.is_file() and self.accepted is not None
-            if not self.air:
+            if not self.can_stream(now):
                 self.listeners.clear()
             active = self.accepted
         if active and active != old:
@@ -454,9 +461,16 @@ class Station:
                 os.fsync(stream.fileno())
             os.replace(temp, self.args.state)
 
+    def can_stream(self, now):
+        if not self.air or not self.args.on_air.is_file():
+            return False
+        if isinstance(self.accepted, DailyRotation):
+            return bool(self.accepted.program(now)[1].tracks)
+        return self.accepted is not None
+
     def subscribe(self):
         with self.lock:
-            if not self.air or not self.args.on_air.is_file() or self.pool.count_locked() >= self.pool.limit:
+            if not self.can_stream(self.now()) or self.pool.count_locked() >= self.pool.limit:
                 return None
             listener = Queue(maxsize=16)
             self.listeners.add(listener)
@@ -465,7 +479,7 @@ class Station:
 
     def connected(self, listener):
         with self.lock:
-            return self.air and self.args.on_air.is_file() and listener in self.listeners
+            return listener in self.listeners and self.can_stream(self.now())
 
     def pump(self, track, offset, rotation, end, refresh_at, outgoing, fade, duration_ms):
         command = ffmpeg_command(
@@ -514,11 +528,11 @@ class Station:
                 except OSError:
                     LOG.exception("Could not persist station state")
                 refresh_at = time.monotonic() + 2
+            now = self.now()
             with self.lock:
-                active = self.accepted if self.air and self.listeners else None
+                active = self.accepted if self.listeners and self.can_stream(now) else None
             delay = 0.25
             if active is not None:
-                now = self.now()
                 track, _, offset, end = active.view(now)
                 if isinstance(active, DailyRotation):
                     outgoing, fade = active.mix(now, offset)
@@ -533,9 +547,12 @@ class Station:
             active = self.accepted if self.air and self.args.on_air.is_file() else None
             now = self.now()
             track, following, offset, _ = active.view(now) if active else (None, None, 0, 0)
-            slot = active.program(now)[1] if isinstance(active, DailyRotation) else None
+            daily = active.program(now) if isinstance(active, DailyRotation) else None
+            slot = daily[1] if daily else None
             return {
-                "on_air": active is not None, "listeners": len(self.listeners), "bytes_sent": self.bytes_sent,
+                "on_air": track is not None, "listeners": len(self.listeners), "bytes_sent": self.bytes_sent,
+                "next_program": daily[3].name if daily else None,
+                "program_ends_at": datetime.fromtimestamp(daily[2] / 1000, active.zone).isoformat() if daily else None,
                 "revision": active.revision if active else None, "now_playing": track.title if track else None,
                 "crossfade_ms": slot.fade_ms if slot else active.crossfade_ms if active else self.args.crossfade_ms,
                 "program": slot.name if slot else self.name if self.name == "video-game" else None,
