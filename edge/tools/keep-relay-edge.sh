@@ -13,6 +13,10 @@ hub="${CLEVOS_HUB_ROOT:-$HOME/clevos-hub}"
 if [ -x "$hub/bin/keep-relay-private-media" ]; then
     "$hub/bin/keep-relay-private-media" || echo 'Private Relay media watchdog failed.' >&2
 fi
+# Private Storage replica (port 18953). Exits at once when it is already running.
+if [ -x "$HOME/.relay-storage/start-replica.sh" ]; then
+    "$HOME/.relay-storage/start-replica.sh" || echo "Storage replica watchdog failed." >&2
+fi
 exe="$hub/bin/clevos-blobd"
 state="$hub/state"
 pidfile="$state/blobd.pid"
