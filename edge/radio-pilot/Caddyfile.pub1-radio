@@ -43,3 +43,16 @@ handle @pub1_game_radio_status {
 	rewrite * /game/status.json
 	reverse_proxy 127.0.0.1:19082
 }
+
+@pub1_clevertree_playlist {
+	host pub1.relaygateway.net
+	method GET HEAD
+	path /radio/clevertree.m3u
+}
+handle @pub1_clevertree_playlist {
+	rewrite * /clevertree-radio.m3u
+	root * /etc/relay-radio/public
+	header Content-Type "audio/x-mpegurl"
+	header Access-Control-Allow-Origin "*"
+	file_server
+}
