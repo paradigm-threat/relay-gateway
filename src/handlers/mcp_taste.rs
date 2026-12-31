@@ -470,20 +470,10 @@ fn queue_signed_feedback(
     let user = arg_user(args, caller)?;
     let (_, _, digest) = scoped_batch_receipt(&user, args, now)?;
     let id = args["batch_id"].as_str().ok_or_else(|| other("batch_id is required"))?;
-    let entries = args["entries"].as_array().filter(|entries| !entries.is_empty())
-        .ok_or_else(|| other("a ratings batch must contain entries"))?;
-    if entries.iter().any(|entry| !entry.as_object().is_some_and(|fields| {
-        fields.keys().all(|key| matches!(key.as_str(), "ref" | "thumb" | "stars" | "review"))
-            && fields.keys().any(|key| matches!(key.as_str(), "thumb" | "stars" | "review"))
-    })) {
-        return Err(other("invalid rating fields"));
-    }
-    let update = normalize_op("batch_feedback", args)?;
-    plan_update(&user, &update, store, now)?;
-    let payload = args["entries"].to_string();
-    if payload.len() > 256 * 1024 {
-        return Err(other("ratings batch exceeds 256 KiB"));
-    }
+    let entries = &args["entries"];
+    taste::validate_queued_feedback(entries)?;
+    taste::plan_queued_feedback(&user, entries, store, now)?;
+    let payload = entries.to_string();
 
     let queue_dir = root.join(".relay-music-feedback");
     let mut directory = std::fs::DirBuilder::new();
@@ -514,18 +504,23 @@ fn queue_signed_feedback(
     db.busy_timeout(std::time::Duration::from_secs(3))
         .map_err(|_| other("ratings queue is unavailable"))?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS pending_feedback (
+        sequence INTEGER PRIMARY KEY AUTOINCREMENT,
         repo TEXT NOT NULL, branch TEXT NOT NULL, account TEXT NOT NULL, batch_id TEXT NOT NULL,
         digest TEXT NOT NULL, entries TEXT NOT NULL, received_at INTEGER NOT NULL,
-        PRIMARY KEY(repo, branch, account, batch_id)
-    ) WITHOUT ROWID;").map_err(|_| other("ratings queue is unavailable"))?;
+        published_commit TEXT,
+        UNIQUE(repo, branch, account, batch_id)
+    );").map_err(|_| other("ratings queue is unavailable"))?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|_| other("ratings queue is unavailable"))?;
-    let old_digest = tx.query_row(
-        "SELECT digest FROM pending_feedback WHERE repo=?1 AND branch=?2 AND account=?3 AND batch_id=?4",
-        rusqlite::params![repo, branch, user, id], |row| row.get::<_, String>(0),
+    let existing = tx.query_row(
+        "SELECT digest, published_commit FROM pending_feedback WHERE repo=?1 AND branch=?2 AND account=?3 AND batch_id=?4",
+        rusqlite::params![repo, branch, user, id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
     );
-    match old_digest {
-        Ok(old_digest) if old_digest == digest => {
+    match existing {
+        Ok((old_digest, published)) if old_digest == digest => {
+            if let Some(commit) = published {
+                return Ok(json!({"status":"published", "batch_id":id, "duplicate":true, "commit":commit}));
+            }
             return Ok(json!({"status":"queued", "batch_id":id, "duplicate":true}));
         }
         Ok(_) => return Err(other("batch_id was already used with different ratings")),
@@ -533,7 +528,7 @@ fn queue_signed_feedback(
         Err(_) => return Err(other("ratings queue is unavailable")),
     }
     let pending: i64 = tx.query_row(
-        "SELECT count(*) FROM pending_feedback WHERE repo=?1 AND branch=?2 AND account=?3",
+        "SELECT count(*) FROM pending_feedback WHERE repo=?1 AND branch=?2 AND account=?3 AND published_commit IS NULL",
         rusqlite::params![repo, branch, user], |row| row.get(0),
     ).map_err(|_| other("ratings queue is unavailable"))?;
     if pending >= 100 {
@@ -972,6 +967,12 @@ mod tests {
         let mut private = args.clone();
         private["entries"][0]["listening_seconds"] = json!(600);
         assert!(queue("main", &private, &caller).is_err());
+        let db = rusqlite::Connection::open(temp.path().join(".relay-music-feedback/queue.sqlite3")).unwrap();
+        db.execute("UPDATE pending_feedback SET published_commit=?1", [tip.to_string()]).unwrap();
+        let retry = queue("main", &args, &caller).unwrap();
+        assert_eq!(retry["status"], "published");
+        assert_eq!(retry["commit"], tip.to_string());
+        assert!(queue("main", &different, &caller).is_err());
         assert_eq!(repo.refname_to_id("refs/heads/main").unwrap(), tip);
     }
 
