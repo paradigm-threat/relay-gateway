@@ -1,0 +1,10 @@
+[workspace]
+
+[package]
+name = "nobiserv-receiver-check"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ct-music-core = { git = "https://gitlab.com/clevertree/clevertree-components.git", rev = "e60de7ca096f5773f44b18f7fb027f9d9cf6abc8" }
+libc = "0.2"
