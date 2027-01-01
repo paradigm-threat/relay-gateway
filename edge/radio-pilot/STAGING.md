@@ -19,3 +19,14 @@ For an issuer-backed pilot, use `--radio-issuer-port` instead of `--staging-publ
 Use a verified, signed Relay Master catalog revision containing `radio-georgia-publish`. Begin its normal Clevertree approval, approve on the Relay approval page, then redeem privately. The encoder's username is `source` and its password is the redeemed, expiring bearer. The account, station, and gateway scope are checked independently of the public listener route. The signed owner entry currently names `clevertree`. This pilot grants access to Georgia only.
 
 Deploy the publisher proxy rule only after the issuer, fallback renderer, and cleared NobiServ lineup pass staging. Expose only `PUT /radio/source.mp3` over HTTPS and proxy it to the dedicated loopback radio worker. Keep the existing public listener routes and their listener cap. Verify authenticated upload, wrong-station denial, expiry or revocation, and live-to-fallback transitions with an active listener before exposing the publisher route publicly.
+
+## Operator handoff
+
+The publisher boot hook is enabled only where `keep-relay-georgia.sh` has been installed beside the existing Relay watchdog. The process polls the public listener count every five seconds. After 60 seconds without listeners it stops the upstream audio and keeps polling. The worker can play Default Server Tones without NobiServ. A private `paused` file in the Georgia lineup directory prevents broadcasting during maintenance.
+
+- For a fresh grant, use `edge/tools/pair-georgia-radio.py` with an output file in an owner-only directory. Use `--remember-radio` when the operator approves automatic Georgia-only renewal for 30 days. The approval code belongs on the Clevertree approval page.
+- To verify a bounded takeover, pass the NobiServ host and private session JSON to `edge/tools/verify-georgia-radio.py`. Pause the supervisor for this manual test to keep it from competing for the same station.
+- The watchdog reads `credential` from the private Georgia lineup directory. Install it atomically with mode 600. Its lines are the bearer expiry in Unix seconds, the bearer, and the optional radio renewal credential. The watchdog requests a new bearer ten minutes before expiry when renewal is configured. A new Clevertree approval is needed when the renewal window closes.
+- On a Mac staging machine, compile `edge/tools/radio-stage-speech.swift` with `swiftc` and pass the resulting binary as `--speech-command`. It sends a WAV to standard output for the local FFmpeg worker.
+
+Keep account grants, pairing proofs, and media artifacts out of Git.
