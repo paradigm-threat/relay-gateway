@@ -704,6 +704,13 @@ install_binaries() {
   _copy_bin_if_needed "$gw_src" "$INSTALL/bin/$RELAY_HTTP_BIN"
   _copy_bin_if_needed "$src/relay-hook-handler" "$INSTALL/bin/relay-hook-handler"
   _copy_bin_if_needed "$src/relay-git-proxy" "$INSTALL/bin/relay-git-proxy"
+  local optional_bin
+  for optional_bin in relay-branch-policy-check relay-music-batches; do
+    if [[ -f "$src/$optional_bin" ]]; then
+      _copy_bin_if_needed "$src/$optional_bin" "$INSTALL/bin/$optional_bin"
+      chmod +x "$INSTALL/bin/$optional_bin"
+    fi
+  done
   if [[ -d "$src/www" ]]; then
     # Keep recent content-hashed chunks from the previous deploy: a browser still holding the
     # old embed.js imports them by name until it revalidates. Everything else is replaced;

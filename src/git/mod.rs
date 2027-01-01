@@ -51,8 +51,8 @@ pub mod worktree;
 mod tests;
 
 pub use branch_policy::{
-    branch_requires_signature, catalog_publish_origin, enforce_all_commits_on_branch, publish_origin_record, enforce_publish_origin_fence,
-    enforce_push_range, enforce_push_range_with_catalog, enforce_single_commit,
+    branch_requires_signature, catalog_publish_origin, catalog_requires_signed_history, enforce_all_commits_on_branch, publish_origin_record, enforce_publish_origin_fence,
+    enforce_catalog_admission, enforce_push_range, enforce_push_range_with_catalog, enforce_single_commit,
     enforce_unsigned_http_allowed, publish_origin_push_gate, resolve_branch_rule,
 };
 pub use get_hook_http::get_hook_json_to_response;

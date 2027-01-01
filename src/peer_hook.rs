@@ -252,67 +252,63 @@ fn fetch_from_peer_url_inner(
 
     // libgit2 does not enforce fast-forward on its own, so fetch into a private ref first
     // and only advance `refs/heads/{branch}` after proving the update is a strict fast-forward.
-    let tmp_ref = format!("refs/relay-peer/{}", branch);
+    static FETCH_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = FETCH_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_ref = format!("refs/relay-peer/{}-{}", std::process::id(), id);
     let tmp_spec = format!("+refs/heads/{}:{}", branch, tmp_ref);
-    remote
-        .fetch(&[tmp_spec.as_str()], None, None)
-        .map_err(|e| PeerFetchError::Other(format!("fetch: {}", e)))?;
-    let remote_tip = repo
-        .refname_to_id(&tmp_ref)
-        .map_err(|e| PeerFetchError::Other(format!("peer has no branch {}: {}", branch, e)))?;
-
-    if let Some(local_str) = before.as_deref() {
-        if let Ok(local) = git2::Oid::from_str(local_str) {
-            if local != remote_tip {
-                let is_ff = repo.graph_descendant_of(remote_tip, local).unwrap_or(false);
-                if !is_ff {
-                    let replica_ahead = repo.graph_descendant_of(local, remote_tip).unwrap_or(false);
-                    if let Ok(mut r) = repo.find_reference(&tmp_ref) {
-                        let _ = r.delete();
-                    }
-                    return Err(PeerFetchError::Other(format!(
-                        "non-fast-forward ({}): local {} vs peer {}",
-                        if replica_ahead { "replica_ahead" } else { "diverged" },
-                        &local_str[..12.min(local_str.len())],
-                        &remote_tip.to_string()[..12],
-                    )));
-                }
+    let result = (|| {
+        let mut options = git2::FetchOptions::new();
+        if crate::git::catalog_requires_signed_history(bare_path) {
+            options.download_tags(git2::AutotagOption::None);
+        }
+        remote
+            .fetch(&[tmp_spec.as_str()], Some(&mut options), None)
+            .map_err(|e| PeerFetchError::Other(format!("fetch: {}", e)))?;
+        let remote_tip = repo
+            .refname_to_id(&tmp_ref)
+            .map_err(|e| PeerFetchError::Other(format!("peer has no branch {}: {}", branch, e)))?;
+        let old = before.as_deref().map(git2::Oid::from_str).transpose()
+            .map_err(|e| PeerFetchError::Other(format!("invalid local tip: {e}")))?;
+        if let Some(local) = old {
+            if local != remote_tip && !repo.graph_descendant_of(remote_tip, local).unwrap_or(false) {
+                let status = if repo.graph_descendant_of(local, remote_tip).unwrap_or(false) {
+                    "replica_ahead"
+                } else {
+                    "diverged"
+                };
+                return Err(PeerFetchError::Other(format!(
+                    "non-fast-forward ({status}): local {local} vs peer {remote_tip}"
+                )));
             }
         }
-    }
-    repo.reference(&refname, remote_tip, true, "relay peer fast-forward")
-        .map_err(|e| PeerFetchError::Other(format!("advance {}: {}", refname, e)))?;
+        let candidate = remote_tip.to_string();
+        if let Some(c) = cfg {
+            if let Err(message) = authorized_repos::validate_anchor_with_candidate(
+                &repo, repo_name, c, Some((branch, remote_tip)),
+            ) {
+                return Err(PeerFetchError::PullPolicyValidation {
+                    repo: repo_name.to_string(),
+                    branch: branch.to_string(),
+                    message,
+                    after_tip: Some(candidate),
+                    trigger_peer: None,
+                });
+            }
+        }
+        let old_sid = before.as_deref().unwrap_or("0000000000000000000000000000000000000000");
+        crate::git::enforce_push_range(bare_path, old_sid, &candidate, branch)
+            .map_err(|e| PeerFetchError::Other(format!("peer fetch signing policy: {e}")))?;
+
+        match old {
+            Some(expected) => repo.reference_matching(&refname, remote_tip, true, expected, "relay peer fast-forward"),
+            None => repo.reference(&refname, remote_tip, false, "relay peer first tip"),
+        }.map_err(|e| PeerFetchError::Other(format!("advance {refname}: {e}")))?;
+        Ok(Some(candidate))
+    })();
     if let Ok(mut r) = repo.find_reference(&tmp_ref) {
         let _ = r.delete();
     }
-
-    let after = repo.refname_to_id(&refname).ok().map(|o| o.to_string());
-
-    if let Some(ref c) = cfg {
-        if let Err(msg) = authorized_repos::validate_anchor(&repo, repo_name, c) {
-            authorized_repos::rollback_branch(&repo, branch, before.as_deref());
-            return Err(PeerFetchError::PullPolicyValidation {
-                repo: repo_name.to_string(),
-                branch: branch.to_string(),
-                message: msg,
-                after_tip: after,
-                trigger_peer: None,
-            });
-        }
-    }
-
-    if let Some(ref a) = after {
-        let old_sid = before
-            .as_deref()
-            .unwrap_or("0000000000000000000000000000000000000000");
-        if let Err(msg) = crate::git::enforce_push_range(bare_path, old_sid, a, branch) {
-            authorized_repos::rollback_branch(&repo, branch, before.as_deref());
-            return Err(PeerFetchError::Other(format!(
-                "peer fetch signing policy: {}",
-                msg
-            )));
-        }
-    }
+    let after = result?;
 
     Ok(PeerHookResponse {
         ok: true,

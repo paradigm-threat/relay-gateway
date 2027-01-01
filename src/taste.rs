@@ -586,8 +586,37 @@ pub fn normalize_op(op: &str, args: &Value) -> Result<Value> {
     })
 }
 
+/// Verify the ratings-only shape before a batch is queued or processed by a signer.
+pub fn validate_queued_feedback(entries: &Value) -> Result<()> {
+    let entries = entries.as_array().filter(|entries| !entries.is_empty())
+        .ok_or_else(|| anyhow!("a ratings batch must contain entries"))?;
+    if entries.iter().any(|entry| !entry.as_object().is_some_and(|fields| {
+        fields.keys().all(|key| matches!(key.as_str(), "ref" | "thumb" | "stars" | "review"))
+            && fields.keys().any(|key| matches!(key.as_str(), "thumb" | "stars" | "review"))
+    })) {
+        bail!("invalid rating fields");
+    }
+    if serde_json::to_vec(entries)?.len() > 256 * 1024 {
+        bail!("ratings batch exceeds 256 KiB");
+    }
+    Ok(())
+}
+
+/// A queued rating can have become a no-op by the time it reaches the signer.
+pub fn plan_queued_feedback(
+    user: &str, entries: &Value, store: &dyn TasteStore, now_unix: u64,
+) -> Result<Plan> {
+    plan_update_inner(user, &json!({ "feedback": entries }), store, now_unix, true)
+}
+
 /// Turn batch_update arguments into file changes against the current tip.
 pub fn plan_update(user: &str, update: &Value, store: &dyn TasteStore, now_unix: u64) -> Result<Plan> {
+    plan_update_inner(user, update, store, now_unix, false)
+}
+
+fn plan_update_inner(
+    user: &str, update: &Value, store: &dyn TasteStore, now_unix: u64, allow_noop: bool,
+) -> Result<Plan> {
     if !valid_key(user, 40) {
         bail!("bad user key {user:?}");
     }
@@ -689,7 +718,7 @@ pub fn plan_update(user: &str, update: &Value, store: &dyn TasteStore, now_unix:
         }
         plan.changes.push((path, new));
     }
-    if plan.changes.is_empty() {
+    if plan.changes.is_empty() && !allow_noop {
         bail!("nothing to change: the tip already has these values");
     }
     // Recount from the surviving changes so the message is accurate.

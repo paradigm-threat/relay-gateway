@@ -405,6 +405,44 @@ pub async fn post_git_pull(State(state): State<AppState>, headers: HeaderMap) ->
         }
     };
 
+    if git::catalog_requires_signed_history(&bare_path) {
+        let fetched = remote.url().ok_or_else(|| "origin has no URL".to_string())
+            .and_then(|url| {
+                crate::peer_hook::fetch_from_peer_url(
+                    &bare_path, url, &repo_label, &track_branch, state.authorized_repos.as_deref(),
+                ).map_err(|error| error.to_string())
+            });
+        return match fetched {
+            Ok(response) => {
+                let updated = response.before != response.after;
+                if let Some(after) = response.after.as_ref().filter(|_| updated) {
+                    notify::spawn_commit_update_notify(
+                        "git_pull", repo_label.clone(), track_branch.clone(), after.clone(),
+                        state.relay_server_id.clone(), state.node_fqdn.clone(),
+                    );
+                }
+                (StatusCode::OK, Json(GitPullResponse {
+                    success: true,
+                    message: "Fetched and verified signed history".into(),
+                    updated,
+                    repo: Some(repo_label),
+                    before_commit: response.before,
+                    after_commit: response.after,
+                    error: None,
+                }))
+            }
+            Err(error) => (StatusCode::FORBIDDEN, Json(GitPullResponse {
+                success: false,
+                message: "Signed history could not be imported".into(),
+                updated: false,
+                repo: Some(repo_label),
+                before_commit,
+                after_commit: None,
+                error: Some(error),
+            })),
+        };
+    }
+
     let fetch_specs = ["+refs/heads/*:refs/heads/*"];
     let fetch_res = remote.fetch(&fetch_specs, None, None);
     if let Err(e) = fetch_res {
@@ -788,6 +826,10 @@ pub async fn post_github_hook(
             format!("Repository {}.git not found", repo_name),
         )
             .into_response();
+    }
+
+    if git::catalog_requires_signed_history(&full_repo_path) {
+        return (StatusCode::FORBIDDEN, "Use the verified repository import path").into_response();
     }
 
     // Identify if GitHub hooks are enabled in .relay.yaml

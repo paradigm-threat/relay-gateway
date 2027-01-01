@@ -53,6 +53,10 @@ fn catalog_record_for_repo(repo_path: &Path) -> Option<CatalogRepoRecord> {
     }
 }
 
+pub fn catalog_requires_signed_history(repo_path: &Path) -> bool {
+    catalog_record_for_repo(repo_path).is_some_and(|record| record.require_signed_history)
+}
+
 /// Reject client `receive-pack` / HTTP PUT/DELETE when this node is not catalog `publish_origin`.
 ///
 /// Empty or omitted `publish_origin` = no fence (compat). Do **not** call this from peer-fetch.
@@ -240,12 +244,16 @@ pub fn rev_list_range(
     } else {
         format!("{}..{}", old_oid, new_oid)
     };
+    rev_list(repo_path, &range_arg)
+}
+
+fn rev_list(repo_path: &Path, revision: &str) -> Result<Vec<String>, String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_path)
         .arg("rev-list")
         .arg("--reverse")
-        .arg(&range_arg)
+        .arg(revision)
         .output()
         .map_err(|e| format!("git rev-list: {}", e))?;
     if !out.status.success() {
@@ -312,25 +320,15 @@ fn allowed_signers_body_from_lines(key_lines: &[String]) -> Result<String, Strin
         if t.is_empty() {
             continue;
         }
-        if t.contains("ssh-ed25519")
-            || t.contains("ssh-rsa")
-            || t.contains("ecdsa-sha2")
-            || t.contains("sk-ssh")
-        {
-            if t.contains('@') || t.starts_with('*') {
-                buf.push_str(t);
-            } else {
-                buf.push('*');
-                buf.push(' ');
-                buf.push_str(t);
-            }
-            buf.push('\n');
-        } else {
-            buf.push('*');
-            buf.push(' ');
-            buf.push_str(t);
-            buf.push('\n');
+        let is_ssh_key = |word: &str| {
+            word.starts_with("ssh-") || word.starts_with("ecdsa-sha2-") || word.starts_with("sk-")
+        };
+        let first_is_key = t.split_whitespace().next().is_some_and(is_ssh_key);
+        if first_is_key || !t.split_whitespace().any(is_ssh_key) {
+            buf.push_str("* ");
         }
+        buf.push_str(t);
+        buf.push('\n');
     }
     if buf.is_empty() {
         return Err("allowedKeys had no usable SSH public key lines".into());
@@ -404,14 +402,12 @@ fn apply_catalog_branch_flags(
 ) -> BranchRule {
     let mut r = rule.clone();
     if let Some(rec) = catalog {
-        if let Some(allow_unsigned) = rec.branch_feature_allows_unsigned(branch) {
-            if allow_unsigned {
-                r.allow_unsigned = Some(true);
-                r.require_signed = Some(false);
-            } else {
-                r.allow_unsigned = Some(false);
-                r.require_signed = Some(true);
-            }
+        let allows_unsigned = rec
+            .branch_feature_allows_unsigned(branch)
+            .or_else(|| rec.require_signed_history.then_some(false));
+        if let Some(allows_unsigned) = allows_unsigned {
+            r.allow_unsigned = Some(allows_unsigned);
+            r.require_signed = Some(!allows_unsigned);
         }
     }
     r
@@ -576,11 +572,15 @@ fn verify_commit_for_rule(
     if !branch_requires_signature(rule) {
         return Ok(());
     }
-    let keys = effective_allowed_keys_for_verify(rule, catalog)?;
+    let strict = catalog.filter(|record| record.require_signed_history);
+    let keys = match strict {
+        Some(record) => record.authorize_key_lines(),
+        None => effective_allowed_keys_for_verify(rule, catalog)?,
+    };
     let body = allowed_signers_body_from_lines(&keys)?;
     git_verify_commit_with_allowed_signers(repo_path, commit, &body)?;
     if let Some(rec) = catalog {
-        if rec.uses_catalog_signing() {
+        if strict.is_none() && rec.uses_catalog_signing() {
             authorize_catalog_signer(repo_path, commit, rec)?;
         }
     }
@@ -607,9 +607,55 @@ pub fn enforce_push_range_with_catalog(
     if new_oid == ZERO_OID {
         return Ok(());
     }
-    let commits = rev_list_range(repo_path, old_oid, new_oid)?;
+    if let Some(rec) = catalog.filter(|rec| rec.require_signed_history) {
+        if rec.signing_keys_source != SigningKeysSource::Catalog || rec.authorize_key_lines().is_empty() {
+            return Err("signed history requires active catalog signing keys".into());
+        }
+        let repo = git2::Repository::open(repo_path).map_err(|e| e.to_string())?;
+        if repo.is_shallow() {
+            return Err("signed history requires a complete repository".into());
+        }
+        let root = git2::Oid::from_str(&rec.relay_root_commit).map_err(|e| e.to_string())?;
+        let candidate = git2::Oid::from_str(new_oid).map_err(|e| e.to_string())?;
+        // Git's CLI sees receive-pack's quarantine and alternate object directories.
+        let roots = Command::new("git").arg("-C").arg(repo_path)
+            .args(["rev-list", "--max-parents=0", &candidate.to_string()])
+            .output().map_err(|e| e.to_string())?;
+        if !roots.status.success() || String::from_utf8_lossy(&roots.stdout).trim() != root.to_string() {
+            return Err("incoming history must have the catalog signing root as its only root commit".into());
+        }
+    }
+    let commits = if old_oid == ZERO_OID && catalog.is_some_and(|rec| rec.require_signed_history) {
+        rev_list(repo_path, new_oid)?
+    } else {
+        rev_list_range(repo_path, old_oid, new_oid)?
+    };
     for commit in commits {
         enforce_single_commit_with_catalog(repo_path, &commit, branch, catalog)?;
+    }
+    Ok(())
+}
+
+/// Check every exposed branch of a new signed repository before publishing any of its refs.
+pub fn enforce_catalog_admission(
+    repo_path: &Path,
+    record: &CatalogRepoRecord,
+) -> Result<(), String> {
+    if !record.require_signed_history {
+        return Err("catalog record does not require signed history".into());
+    }
+    let repo = git2::Repository::open_bare(repo_path).map_err(|e| e.to_string())?;
+    repo.find_reference(&format!("refs/heads/{}", record.publish_branch))
+        .map_err(|e| format!("candidate publish branch is missing: {e}"))?;
+    if repo.references_glob("refs/tags/*").map_err(|e| e.to_string())?.next().is_some() {
+        return Err("signed catalog repositories only publish branch refs".into());
+    }
+    for reference in repo.references_glob("refs/heads/*").map_err(|e| e.to_string())? {
+        let reference = reference.map_err(|e| e.to_string())?;
+        let branch = reference.name().and_then(|name| name.strip_prefix("refs/heads/"))
+            .ok_or("candidate has an invalid branch ref")?;
+        let tip = reference.target().ok_or("candidate branch has no tip")?;
+        enforce_push_range_with_catalog(repo_path, ZERO_OID, &tip.to_string(), branch, Some(record))?;
     }
     Ok(())
 }
@@ -788,6 +834,8 @@ pub fn enforce_unsigned_http_allowed(
         )
     })?;
 
+    let catalog = catalog_record_for_repo(repo_path);
+    let rule = apply_catalog_branch_flags(&rule, catalog.as_ref(), branch);
     if branch_requires_signature(&rule) {
         return Err(
             "HTTP write would create an unsigned commit on a branch that requires signed commits"
@@ -810,6 +858,55 @@ mod tests {
             allowed_key_fingerprints: None,
             allow_unsigned: uns,
         }
+    }
+
+    #[test]
+    fn signed_catalog_history_overrides_repo_unsigned_rule() {
+        let local = rule(Some(false), Some(true));
+        let mut record = rec_with_origin(None);
+        assert!(!branch_requires_signature(&apply_catalog_branch_flags(&local, Some(&record), "main")));
+        record.require_signed_history = true;
+        assert!(branch_requires_signature(&apply_catalog_branch_flags(&local, Some(&record), "main")));
+    }
+
+    #[test]
+    fn catalog_admission_verifies_a_signed_root_and_every_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("fixture.git");
+        let key = dir.path().join("test-key");
+        let run = |program: &str, args: &[&str]| {
+            let output = Command::new(program).args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        run("ssh-keygen", &["-q", "-t", "ed25519", "-N", "", "-C", "fixture@example.test", "-f", key.to_str().unwrap()]);
+        run("git", &["init", "--bare", repo.to_str().unwrap()]);
+        let repo = git2::Repository::open_bare(repo).unwrap();
+        let policy = repo.blob(b"git:\n  branchRules:\n    default: { requireSigned: false, allowUnsigned: true }\n").unwrap();
+        let mut builder = repo.treebuilder(None).unwrap();
+        builder.insert(".relay.yaml", policy, 0o100644).unwrap();
+        let tree_oid = builder.write().unwrap();
+        let git_dir = repo.path().to_str().unwrap();
+        let tree_id = tree_oid.to_string();
+        let root = run("git", &[
+            "-C", git_dir, "-c", "user.name=Relay Fixture", "-c", "user.email=relay@example.test",
+            "-c", "gpg.format=ssh", "-c", &format!("user.signingkey={}", key.display()),
+            "commit-tree", "-S", &tree_id, "-m", "signed root",
+        ]);
+        let root_oid = git2::Oid::from_str(&root).unwrap();
+        repo.reference("refs/heads/main", root_oid, false, "test").unwrap();
+        let mut record = rec_with_origin(None);
+        record.require_signed_history = true;
+        record.relay_root_commit = root;
+        record.allowed_keys = vec![std::fs::read_to_string(key.with_extension("pub")).unwrap().trim().into()];
+        enforce_catalog_admission(repo.path(), &record).unwrap();
+
+        let signature = git2::Signature::now("Relay Fixture", "relay@example.test").unwrap();
+        let root_commit = repo.find_commit(root_oid).unwrap();
+        let tree = repo.find_tree(tree_oid).unwrap();
+        let unsigned = repo.commit(None, &signature, &signature, "unsigned child", &tree, &[&root_commit]).unwrap();
+        repo.reference("refs/heads/unsigned", unsigned, false, "test").unwrap();
+        assert!(enforce_catalog_admission(repo.path(), &record).unwrap_err().contains("verify-commit"));
     }
 
     #[test]
@@ -861,6 +958,7 @@ mod tests {
             signing_keys: vec![],
             allowed_keys: vec![],
             signing_keys_source: crate::catalog_policy::SigningKeysSource::Catalog,
+            require_signed_history: false,
             domains: vec![],
             branch_features: None,
             limits: None,

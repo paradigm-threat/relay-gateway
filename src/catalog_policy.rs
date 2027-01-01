@@ -194,6 +194,9 @@ pub struct CatalogRepoRecord {
     pub allowed_keys: Vec<String>,
     #[serde(default)]
     pub signing_keys_source: SigningKeysSource,
+    /// Require a signed history anchored at a catalog-owned root.
+    #[serde(default)]
+    pub require_signed_history: bool,
     /// Parked apex/host domains this repo answers on (e.g. `clevertree.net`, `www.clevertree.net`).
     /// Matched case-insensitively against the request `Host`. Globally unique across the catalog.
     #[serde(default)]
@@ -931,6 +934,7 @@ mod tests {
             ],
             allowed_keys: vec![],
             signing_keys_source: SigningKeysSource::Catalog,
+            require_signed_history: false,
             domains: vec![],
             branch_features: None,
             limits: None,
@@ -959,6 +963,7 @@ mod tests {
             signing_keys: vec![],
             allowed_keys: vec![],
             signing_keys_source: SigningKeysSource::Repo,
+            require_signed_history: false,
             domains: domains.iter().map(|s| s.to_string()).collect(),
             branch_features: None,
             limits: None,
