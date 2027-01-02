@@ -67,6 +67,10 @@ impl GatewayGrant {
         }
         self.tool == tool && matches!(
                 (self.scope.as_str(), handler, op),
+                ("si.staging.smoke.write", "user_batch", "record_assistant_smoke")
+                        if repo == "clevos-si-staging" && branch == "assistant-smoke"
+            ) || self.tool == tool && matches!(
+                (self.scope.as_str(), handler, op),
                 ("music.ratings.write", "taste_write", "batch_feedback")
                     | ("music.index.write", "music_add_track", "add_track")
             )

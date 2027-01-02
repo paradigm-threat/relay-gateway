@@ -565,6 +565,19 @@ fn call_tool(
         });
     }
 
+    if repo_name == "clevos-si-staging" {
+        let fixture = json!({"checks": [{"id": "assistant-mcp-smoke", "result": "verified"}]});
+        if std::env::var("RELAY_MUSIC_STAGING").as_deref() != Ok("1")
+            || branch != "assistant-smoke" || canonical != "record_assistant_smoke"
+            || via != "user_batch" || *arguments != fixture
+            || !caller.gateway_grant.as_ref().is_some_and(|grant| {
+                grant.allows(repo_name, branch, canonical, via, canonical)
+            })
+        {
+            return json_tool_error("a scoped assistant staging grant and the approved fixture are required");
+        }
+    }
+
     if via == "music_import" {
         if !caller.gateway_grant.as_ref().is_some_and(|grant| grant.allows(repo_name, branch, canonical, via, canonical))
             || caller.require_role(repo_name, crate::access::RepoRole::Write).is_err()
