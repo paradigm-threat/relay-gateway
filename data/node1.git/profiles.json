@@ -1,0 +1,58 @@
+{
+  "profiles": [
+    {
+      "id": "ISR-4092",
+      "domain": "1.0_PROFILES",
+      "userProxyId": "ISR-4092",
+      "category": "ANCHOR",
+      "subCategory": "IDENTITY",
+      "typeTag": "MOTHER_NODE",
+      "uniqueId": "FIL-4092-M0",
+      "narrativeCell": "38, Tel Aviv, Divorced, 2 Kids, BJJ 7.2",
+      "age": 38,
+      "city": "Tel Aviv",
+      "relationshipStatus": "Divorced",
+      "children": "2 Kids",
+      "interest": "BJJ",
+      "interestScore": 7.2,
+      "votes": 0,
+      "vote_history": []
+    },
+    {
+      "id": "ISR-8821",
+      "domain": "1.0_PROFILES",
+      "userProxyId": "ISR-8821",
+      "category": "ANCHOR",
+      "subCategory": "IDENTITY",
+      "typeTag": "MOTHER_NODE",
+      "uniqueId": "FIL-8821-M0",
+      "narrativeCell": "42, Herzliya, Single, No Kids, Surf 8.2",
+      "age": 42,
+      "city": "Herzliya",
+      "relationshipStatus": "Single",
+      "children": "No Kids",
+      "interest": "Surf",
+      "interestScore": 8.2,
+      "votes": 0,
+      "vote_history": []
+    },
+    {
+      "id": "ISR-1440",
+      "domain": "1.0_PROFILES",
+      "userProxyId": "ISR-1440",
+      "category": "ANCHOR",
+      "subCategory": "IDENTITY",
+      "typeTag": "MOTHER_NODE",
+      "uniqueId": "FIL-1440-M0",
+      "narrativeCell": "36, Jerusalem, Single, No Kids, Cooking 8.5",
+      "age": 36,
+      "city": "Jerusalem",
+      "relationshipStatus": "Single",
+      "children": "No Kids",
+      "interest": "Cooking",
+      "interestScore": 8.5,
+      "votes": 0,
+      "vote_history": []
+    }
+  ]
+}

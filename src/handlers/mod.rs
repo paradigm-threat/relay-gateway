@@ -21,6 +21,7 @@ pub mod query_response;
 pub mod rum;
 pub mod si_cache;
 pub mod status;
+pub mod vote;
 pub mod write;
 
 pub use crate::mesh_events::post_mesh_event;

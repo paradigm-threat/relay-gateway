@@ -94,29 +94,43 @@ pub fn parse_query_options(
 }
 
 /// Resolve repo for QUERY:
-/// - `{repo}.{node}` Host → that repo; full path is optional query text
+/// - `{repo}.{node}` Host (optional `--` branch) → that repo; full path is optional query text
 /// - parked catalog domain Host → that repo (same as GET/SSR)
 /// - apex `{node}` Host + first path segment matching a bare repo → that repo (like `/api/mcp/:repo`)
 /// - else apex default repo (`RELAY_DEFAULT_REPO` / `relay-master`)
 ///
-/// Unknown Hosts (when a parked map is configured) resolve to `None` — same as GET.
+/// Unmatched or malformed node subdomains do not fall through to the apex default.
 fn resolve_query_repo_and_path(
     state: &AppState,
     headers: &axum::http::HeaderMap,
     path: &str,
-) -> Option<(String, String)> {
-    if let Some(name) = helpers::repo_from_host(state, state.node_fqdn.as_deref(), headers) {
-        return Some((name, path.to_string()));
+) -> Result<(helpers::HostRoute, String), helpers::HostRouteError> {
+    match helpers::node_subdomain_route(state, state.node_fqdn.as_deref(), headers) {
+        Ok(Some(route)) => return Ok((route, path.to_string())),
+        Err(e) => return Err(e),
+        Ok(None) => {}
     }
     if let Some(name) = helpers::repo_from_parked_domain(state, headers) {
-        return Some((name, path.to_string()));
+        return Ok((
+            helpers::HostRoute {
+                repo: name,
+                host_branch: None,
+            },
+            path.to_string(),
+        ));
     }
     let names = crate::git::repo_names_for_state(state);
     let mut parts = path.splitn(2, '/');
     let first = parts.next().unwrap_or("");
     if !first.is_empty() && names.iter().any(|n| n == first) {
         let rest = parts.next().unwrap_or("").to_string();
-        return Some((first.to_string(), rest));
+        return Ok((
+            helpers::HostRoute {
+                repo: first.to_string(),
+                host_branch: None,
+            },
+            rest,
+        ));
     }
     let has_parked = state
         .parked_domains
@@ -124,9 +138,19 @@ fn resolve_query_repo_and_path(
         .map(|m| !m.is_empty())
         .unwrap_or(false);
     if has_parked && !helpers::host_is_node_apex(state.node_fqdn.as_deref(), headers) {
-        return None;
+        return Err(helpers::HostRouteError::NotFound);
     }
-    helpers::default_http_repo_from_apex(state).map(|name| (name, path.to_string()))
+    helpers::default_http_repo_from_apex(state)
+        .map(|name| {
+            (
+                helpers::HostRoute {
+                    repo: name,
+                    host_branch: None,
+                },
+                path.to_string(),
+            )
+        })
+        .ok_or(helpers::HostRouteError::NotFound)
 }
 
 pub async fn handle_query(
@@ -136,17 +160,14 @@ pub async fn handle_query(
     query: Option<Query<HashMap<String, String>>>,
     body: Option<Json<serde_json::Value>>,
 ) -> impl IntoResponse {
-    let (repo_name, path_rest) = match resolve_query_repo_and_path(&state, &headers, &path) {
-        Some(pair) => pair,
-        None => {
-            return (
-                StatusCode::BAD_REQUEST,
-                "Host must be {repo}.{RELAY_PUBLIC_HOSTNAME}, or path /{repo} on the node apex",
-            )
-                .into_response();
+    let (route, path_rest) = match resolve_query_repo_and_path(&state, &headers, &path) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return (e.status(), e.message()).into_response();
         }
     };
-    let branch = helpers::branch_for_request(&headers, &state, Some(repo_name.as_str()));
+    let repo_name = route.repo.clone();
+    let branch = helpers::branch_for_route(&headers, &state, &route);
 
     let path_query = if !path_rest.is_empty() && path_rest != "query" {
         Some(serde_json::Value::String(path_rest))

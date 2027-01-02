@@ -128,6 +128,7 @@ pub fn build_router(state: AppState) -> Router {
             get(handlers::api_mesh_sync)
                 .post(handlers::api_mesh_sync),
         )
+        .route("/api/vote", post(handlers::vote::execute_vote))
         .route("/git-pull", post(handlers::post_git_pull))
         .route("/hooks/peer", post(handlers::post_peer_hook))
         .route("/internal/irc/sync", post(crate::irc_mesh::post_internal_irc_sync))
