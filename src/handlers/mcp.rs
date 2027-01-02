@@ -274,6 +274,7 @@ fn schema_for_op(via: &str, op: &str) -> Value {
                 "name": { "type": "string" },
                 "description": { "type": "string" },
                 "expected_revision": { "type": "string", "description": "Revision from list_taste, or an empty string to create only" },
+                "batch_id": { "type": "string", "description": "Stable batch id for a scoped mobile save" },
                 "tracks": refs
             }
         }),
@@ -599,6 +600,14 @@ fn call_tool(
             }),
             Err(_) => json_tool_error("Music import could not be prepared. Check the source and track details."),
         });
+    }
+
+    if repo_name == "clevos-music-taste" && std::env::var("RELAY_MUSIC_STAGING").as_deref() == Ok("1")
+        && via == "taste_write" && !caller.gateway_grant.as_ref().is_some_and(|grant| grant.allows(
+            repo_name, branch, canonical, via, def.op.as_deref().unwrap_or(canonical),
+        ))
+    {
+        return json_tool_error("Staging playlist approval is required.".to_string());
     }
 
     if let Some(grant) = &caller.gateway_grant {

@@ -65,6 +65,11 @@ impl GatewayGrant {
                 && handler == "music_import" && op == tool && super::mcp_music_import::TOOLS.contains(&tool)
                 && self.tools.iter().any(|allowed| allowed == tool);
         }
+        if self.scope == "music.playlists.write" {
+            return repo == "clevos-music-taste" && branch == "main" && op == tool
+                && self.tools.iter().any(|allowed| allowed == tool)
+                && matches!((handler, op), ("taste_read", "list_taste") | ("taste_write", "save_playlist"));
+        }
         self.tool == tool && matches!(
                 (self.scope.as_str(), handler, op),
                 ("si.staging.smoke.write", "user_batch", "record_assistant_smoke")
@@ -349,6 +354,11 @@ pub fn taste_read(state: &AppState, repo: &str, branch: &str, op: &str, args: &V
         "list_taste" => {
             let user = arg_user(args, caller)?;
             let kind = args.get("kind").and_then(|v| v.as_str()).unwrap_or("playlists");
+            if caller.gateway_grant.as_ref().is_some_and(|grant| grant.scope == "music.playlists.write")
+                && kind != "playlists"
+            {
+                return Err(other("insufficient scope for this taste view"));
+            }
             match kind {
                 "playlists" => Ok(list_playlists(&store, &user)),
                 "profile" => Ok(read_profile(&store, &user).to_json()),
@@ -600,6 +610,11 @@ pub fn taste_write(state: &AppState, repo: &str, branch: &str, op: &str, args: &
     } else {
         None
     };
+    if caller.gateway_grant.as_ref().is_some_and(|grant| grant.scope == "music.playlists.write")
+        && args.get("expected_revision").is_none()
+    {
+        return Err(other("expected_revision is required"));
+    }
     let expected_tip = playlist_tip(&store, &caller.user, op, args)?;
     if let Err(retry_after_secs) = limiter.check(repo, &caller.user, now) {
         return Err(ToolFailure::RateLimited { retry_after_secs });
@@ -769,6 +784,23 @@ pub fn music_add_track(state: &AppState, repo: &str, branch: &str, args: &Value,
 mod tests {
     use super::*;
     use axum::http::HeaderMap;
+
+    #[test]
+    fn staging_playlist_grant_is_limited_to_list_and_conditional_save() {
+        let grant = GatewayGrant {
+            active: true, account: "clevertree".into(), repo: "clevos-music-taste".into(),
+            branch: "main".into(), tool: String::new(),
+            tools: vec!["list_taste".into(), "save_playlist".into(), "delete_playlist".into(), "batch_feedback".into()],
+            scope: "music.playlists.write".into(),
+        };
+        assert!(grant.allows("clevos-music-taste", "main", "list_taste", "taste_read", "list_taste"));
+        assert!(grant.allows("clevos-music-taste", "main", "save_playlist", "taste_write", "save_playlist"));
+        assert!(!grant.allows("clevos-music-taste", "main", "delete_playlist", "taste_write", "delete_playlist"));
+        assert!(!grant.allows("clevos-music-taste", "main", "batch_feedback", "taste_write", "batch_feedback"));
+        assert!(!grant.allows("clevos-music-taste", "other", "save_playlist", "taste_write", "save_playlist"));
+        assert!(!grant.allows("clevos-music", "main", "save_playlist", "taste_write", "save_playlist"));
+    }
+
 
     #[test]
     #[serial_test::serial]

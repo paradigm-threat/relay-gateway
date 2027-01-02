@@ -1,0 +1,6 @@
+name: "Philips staging fixture"
+description: "Synthetic track IDs for testing playlist order without playing media."
+tracks:
+  - clevos-music:1
+  - clevos-music:2
+  - clevos-music:3

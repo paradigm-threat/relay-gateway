@@ -1,0 +1,11 @@
+name: relay-music-playlist-staging
+version: "1"
+tools:
+  list_taste:
+    description: List account playlists and their revisions in Music staging.
+    via: taste_read
+    op: list_taste
+  save_playlist:
+    description: Save an account playlist if its revision still matches.
+    via: taste_write
+    op: save_playlist
