@@ -273,13 +273,17 @@ fn schema_for_op(via: &str, op: &str) -> Value {
                 "slug": { "type": "string" },
                 "name": { "type": "string" },
                 "description": { "type": "string" },
+                "expected_revision": { "type": "string", "description": "Revision from list_taste, or an empty string to create only" },
                 "tracks": refs
             }
         }),
         ("taste_write", "delete_playlist") => json!({
             "type": "object",
             "required": ["slug"],
-            "properties": { "slug": { "type": "string" } }
+            "properties": {
+                "slug": { "type": "string" },
+                "expected_revision": { "type": "string", "description": "Revision from list_taste" }
+            }
         }),
         ("taste_write", "set_filter_profile") => json!({
             "type": "object",
@@ -634,6 +638,11 @@ fn call_tool(
                 }],
                 "isError": true,
                 "structuredContent": { "error": "rate_limited", "retry_after_secs": retry_after_secs }
+            }),
+            Err(ToolFailure::Other(e)) if e.downcast_ref::<super::write::RefAdvanced>().is_some() => json!({
+                "isError": true,
+                "structuredContent": { "error": "playlist_revision_conflict" },
+                "content": [{ "type": "text", "text": "This playlist changed. Reload it before saving or deleting." }]
             }),
             Err(ToolFailure::Other(e)) => json_tool_error(e.to_string()),
         };

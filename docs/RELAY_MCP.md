@@ -80,6 +80,14 @@ tools:
 - **Limit.** Taste writes are limited to one commit per user per repo per hour (`RELAY_TASTE_MIN_COMMIT_INTERVAL_SECS`, default 3600; state in `<repos_root>/.taste-commits.json`). A write inside the window changes nothing and returns HTTP **429** with `Retry-After: <secs>` and a JSON-RPC result `{ isError: true, structuredContent: { error: "rate_limited", retry_after_secs } }`. In a JSON-RPC batch the 429 mapping does not apply; read `structuredContent` per result.
 - **Inline Filter rules.** `apply_filter` ignores `filter_rules` from a profile unless `RELAY_TASTE_ALLOW_INLINE_RULES=1`.
 
+### Editing an account playlist
+
+Read `list_taste` with `kind: "playlists"` to get the playlist and its opaque `revision`.
+Send that value as `expected_revision` with `save_playlist` or `delete_playlist`.
+Use an empty string with `save_playlist` to create a new slug without replacing one that already exists.
+On `playlist_revision_conflict`, reload the playlist before applying the edit again.
+Legacy calls that omit the field retain their behavior. A revision is a concurrency check and leaves existing write permissions in force.
+
 ## Cursor / HTTP client
 
 ```json
