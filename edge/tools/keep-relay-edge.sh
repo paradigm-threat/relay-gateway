@@ -17,6 +17,11 @@ fi
 if [ -x "$HOME/.relay-storage/start-replica.sh" ]; then
     "$HOME/.relay-storage/start-replica.sh" || echo "Storage replica watchdog failed." >&2
 fi
+# An opted-in public Georgia broadcaster waits for listeners before sending audio.
+if [ -x "$hub/bin/keep-relay-georgia.sh" ]; then
+    "$hub/bin/keep-relay-georgia.sh" --watchdog || echo 'Georgia radio watchdog failed.' >&2
+fi
+
 exe="$hub/bin/clevos-blobd"
 state="$hub/state"
 pidfile="$state/blobd.pid"
